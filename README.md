@@ -1,106 +1,154 @@
 # agent-crm
 
-`agent-crm` is a local command-line CRM built for AI agents that have shell access. It has no web UI, no MCP server, and no HTTP API on purpose. The CLI runs on Python 3 with the standard library only, stores all data in one local SQLite file, and makes no network calls. Only demo data ships in this repository. Every write records an audit entry that stores which actor changed what and when.
+This README defines the v1 CLI contract. The `./crm` script and `demo.json` land in the next PR, and this note will be removed when that PR merges.
+
+`agent-crm` is a local command-line CRM for AI agents that have shell access. It has no web UI, no MCP server, and no HTTP API. The CLI runs on Python 3 with the standard library only, stores all data in one local SQLite file, and makes no network calls. Only synthetic demo data belongs in v1. Every write command records an audit entry that stores which actor changed what and when.
 
 ## Install
 
-You need Python 3 with the standard `sqlite3` module, which is available on macOS and Linux developer machines with no package downloads.
+You need Python 3.9 or newer with the standard `sqlite3` module. On macOS, `/usr/bin/python3` may prompt to install Xcode Command Line Tools if Python 3 is not installed yet. The `./crm` script uses `#!/usr/bin/env python3` with the executable bit set, and `python3 crm` works as a fallback.
 
-Clone the repository and create the local database from the shipped demo data:
+Clone the repository and initialize the local database from `demo.json`:
 
 ```sh
-git clone <repo-url> agent-crm
+git clone https://github.com/oliverwiemers/agent-crm.git
 cd agent-crm
-./crm reset
+./crm init
 ```
+
+`./crm init` creates the database from `demo.json` only when the file does not exist. If an `agent-crm` database already exists, `./crm init` leaves it untouched and returns `created: false`.
 
 ## Run the CRM loop
 
-Every write command requires an actor name from `--actor <name>` or the `AGENT_CRM_ACTOR` environment variable. When both are set, `--actor` takes precedence. Read commands and `./crm reset` do not require an actor.
+Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When both are set, `--actor` takes precedence. Read commands (`contact show`, `followup due`, and `audit`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
 
-Run these commands top to bottom on a fresh clone against the demo data:
+Run these commands top to bottom after `./crm init`:
 
 ```sh
+set -eu
 export AGENT_CRM_ACTOR="outreach-agent"
 
-# 1. Add a contact. Use --kind person or --kind organization.
+# 1. Add a contact.
 CONTACT_ID=$(./crm contact add --kind person --name "Ada Lovelace" --email "ada@example.com" \
 	| python3 -c "import json, sys; print(json.load(sys.stdin)['data']['contact']['id'])")
 
-# 2. Log a note or interaction. Channel defaults to note, and accepts call, email, or meeting.
+# 2. Log a note or interaction.
 ./crm note add --contact "$CONTACT_ID" --channel email --body "Sent v1 project scope."
 
-# 3. Set a follow-up. Due accepts YYYY-MM-DD or YYYY-MM-DDTHH:MM:SSZ in UTC.
+# 3. Set a follow-up due today in UTC.
 FOLLOWUP_ID=$(./crm followup add --contact "$CONTACT_ID" --summary "Review scope reply" --due "$(date -u +%Y-%m-%d)" \
 	| python3 -c "import json, sys; print(json.load(sys.stdin)['data']['followup']['id'])")
 
-# 4. List follow-ups due now. Output includes due demo items and the follow-up above.
+# 4. List open follow-ups due now and inspect the contact with its notes and follow-ups.
 ./crm followup due
+./crm contact show "$CONTACT_ID"
 
 # 5. Close the follow-up. Pass --actor to override AGENT_CRM_ACTOR on one command.
 ./crm followup close "$FOLLOWUP_ID" --actor "triage-agent"
 ```
 
-A date-only `--due` value such as `2026-12-07` is stored as `2026-12-07T00:00:00Z`. Pass `--before <timestamp>` to `./crm followup due` to list open follow-ups due at or before another UTC date or timestamp.
+## Command reference
+
+Pass `--actor` after the subcommand on write commands, not before the subcommand.
+
+| Command | Arguments and defaults | Notes |
+| --- | --- | --- |
+| `init` | None | Creates database from `demo.json` if absent. Leaves an existing database untouched. |
+| `reset` | `--yes` (required), `--actor <name>` | Wipes prior records and audit history, reloads `demo.json`, writes one audit entry. |
+| `contact add` | `--kind` (`person` or `organization`, required), `--name` (required), `--email` (optional, default `null`), `--actor` | Duplicates are allowed. `id` is the only identity. |
+| `contact show <id>` | Positional `<id>` (required) | Returns contact, notes (`id` ascending), and follow-ups (`due_at` then `id` ascending). |
+| `note add` | `--contact <id>` (required), `--body` (required), `--channel` (`note`, `call`, `email`, or `meeting`, default `note`), `--actor` | Fails with `not_found` if contact is absent. |
+| `followup add` | `--contact <id>` (required), `--summary` (required), `--due <ts>` (required), `--actor` | Fails with `not_found` if contact is absent. |
+| `followup due` | `--as-of <ts>` (optional, default current UTC time) | Returns open follow-ups with `due_at <= as_of`, ordered by `due_at` then `id` ascending. |
+| `followup close <id>` | Positional `<id>` (required), `--actor` | Fails with `not_found` if absent or `already_closed` if closed. |
+| `audit` | `--by <actor>` (optional exact match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns entries newest first (`id` descending). |
+
+Shared validation rules apply across all commands:
+
+- Text arguments (`--name`, `--body`, `--summary`, `--email` when passed, `--actor`, `AGENT_CRM_ACTOR`, and `--by`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
+- All IDs (`<id>` and `--contact`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`.
+- Timestamps (`--due` and `--as-of`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
+- A date-only `--due` such as `2026-12-07` stores `2026-12-07T00:00:00Z`. A date-only `--as-of` such as `2026-12-07` evaluates as `2026-12-07T23:59:59Z`.
 
 ## Output contract
 
 ### Data shape
 
-The database stores four record types. All timestamps use UTC ISO 8601 format, such as `2026-12-07T15:00:00Z`.
+The database stores four record types. All timestamps use UTC ISO 8601 format (`YYYY-MM-DDTHH:MM:SSZ`).
 
 | Record | Fields |
 | --- | --- |
 | `contact` | `id` integer, `kind` `"person"` or `"organization"`, `name` string, `email` string or `null`, `created_at` string |
 | `note` | `id` integer, `contact_id` integer, `channel` `"note"`, `"call"`, `"email"`, or `"meeting"`, `body` string, `created_at` string |
 | `followup` | `id` integer, `contact_id` integer, `summary` string, `due_at` string, `status` `"open"` or `"closed"`, `created_at` string, `closed_at` string or `null` |
-| `audit_entry` | `id` integer, `actor` string, `action` string, `entity_type` `"contact"`, `"note"`, or `"followup"`, `entity_id` integer, `changes` object, `created_at` string |
+| `audit_entry` | `id` integer, `actor` string, `action` string, `entity_type` `"contact"`, `"note"`, `"followup"`, or `"database"`, `entity_id` integer or `null`, `changes` object, `created_at` string |
+
+Each item in `followup.due` includes all `followup` fields plus an embedded `contact` object with `id`, `kind`, and `name`.
+
+The `audit_entry.changes` object has a fixed shape per action:
+
+- `contact.add`, `note.add`, and `followup.add` store the created record object.
+- `followup.close` stores `{"status": {"from": "open", "to": "closed"}, "closed_at": {"from": null, "to": "<timestamp>"}}`.
+- `reset` stores integer counts loaded from `demo.json` as `{"contacts": <int>, "notes": <int>, "followups": <int>}`, with `entity_type` set to `"database"` and `entity_id` set to `null`.
 
 ### JSON envelope and exit codes
 
-Every command prints one JSON object to `stdout` and prints nothing else to `stdout`. Top-level keys are stable across all commands. Each write commits the record change and its `audit_entry` in one SQLite transaction.
+Every invocation prints one JSON object to `stdout` and nothing else to `stdout`, except `--help` or `-h`, which prints plain-text usage to `stdout` and exits `0`. Callers parse `stdout` only. `stderr` is not part of the contract. Each write command commits the record change and its `audit_entry` in one SQLite transaction.
 
-On success, the process exits with code `0`, sets `ok` to `true`, and puts the result in `data`:
+On success, the process exits `0`, sets `ok` to `true`, and puts the result in `data`. Example IDs and timestamps are illustrative:
 
 ```json
-{"ok": true, "command": "contact.add", "data": {"contact": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "audit_id": 7}}
+{"ok": true, "command": "contact.add", "data": {"contact": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "audit_id": 1}}
 ```
 
 Each command returns fixed keys inside `data`:
 
-- `reset` returns `db_path`, `contacts`, `notes`, `followups`, and `audit_entries`.
+- `init` returns `db_path` (string), `created` (boolean), and integer row counts `contacts`, `notes`, `followups`, and `audit_entries`.
+- `reset` returns `db_path` (string), integer row counts `contacts`, `notes`, `followups`, and `audit_entries`, and `audit_id` (integer).
 - `contact.add` returns `contact` and `audit_id`.
+- `contact.show` returns `contact`, `notes`, and `followups`.
 - `note.add` returns `note` and `audit_id`.
 - `followup.add` returns `followup` and `audit_id`.
 - `followup.due` returns `as_of` and `followups`.
 - `followup.close` returns `followup` and `audit_id`.
 - `audit` returns `entries`.
 
-On error, the process exits with a non-zero code, sets `ok` to `false`, and returns `error` with `code` and `message`:
+On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message`. If the subcommand is missing, unknown, or unparseable, `command` is `null`:
 
 ```json
 {"ok": false, "command": "contact.add", "error": {"code": "missing_actor", "message": "Provide --actor or set AGENT_CRM_ACTOR."}}
 ```
 
-Exit code `2` returns `invalid_args` or `missing_actor`. Exit code `1` returns `not_found`, `already_closed`, or `db_error`.
+Error codes map to two non-zero exit codes:
+
+- Exit code `2` returns `invalid_args` for bad flags, unknown subcommands, missing `--yes` on `reset`, invalid IDs, invalid timestamps, out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor.
+- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, or `db_error` for a missing database before `init`, a non-`agent-crm` target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another SQLite I/O failure.
 
 ## Audit trail
 
-Every write command appends one `audit_entry` whose `action` is `contact.add`, `note.add`, `followup.add`, or `followup.close`. Entries return newest first, from highest `id` to lowest `id`.
+Write commands append one `audit_entry` whose `action` is `contact.add`, `note.add`, `followup.add`, `followup.close`, or `reset`. `./crm init` seeds `demo.json` with zero audit entries. The actor is a self-asserted string and the SQLite file is user-writable, so the audit trail provides attribution by convention and is not tamper-evident.
 
 Read the 20 most recent entries or filter by actor and limit:
 
 ```sh
 ./crm audit
-./crm audit --actor outreach-agent --limit 10
+./crm audit --by outreach-agent --limit 10
+```
+
+An `audit` call returns entries in this shape:
+
+```json
+{"ok": true, "command": "audit", "data": {"entries": [{"id": 1, "actor": "outreach-agent", "action": "contact.add", "entity_type": "contact", "entity_id": 3, "changes": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "created_at": "2026-12-07T15:00:00Z"}]}}
 ```
 
 ## Storage and reset
 
-All data lives in one local SQLite file at `data/crm.db`, which Git ignores. Set `AGENT_CRM_DB` to another file path when you want to store personal data outside this repository.
+By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. Do not store real personal data in v1.
 
-Only synthetic demo records ship in `demo.json`. Run `./crm reset` at any time to replace the SQLite file with a fresh copy of `demo.json`:
+Commands other than `init` and `reset` require an existing `agent-crm` database and return `db_error` if it is absent. All commands return `db_error` without modifying the file if the target file exists and is not an `agent-crm` SQLite database containing the `contacts`, `notes`, `followups`, and `audit_entries` tables.
+
+`./crm reset` erases all existing contacts, notes, follow-ups, and the prior audit trail, then loads `demo.json` and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
 
 ```sh
-./crm reset
+./crm reset --yes --actor "triage-agent"
 ```
