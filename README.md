@@ -162,3 +162,8 @@ A zero-byte database file counts as absent. Commands other than `init` and `rese
 ```sh
 ./crm reset --yes --actor "triage-agent"
 ```
+
+## Verify
+
+Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` to exercise the CLI loop on an isolated temp copy and save the transcript under `/tmp`.
+See [`.agents/skills/verify-agent-crm/SKILL.md`](.agents/skills/verify-agent-crm/SKILL.md) and [`.agents/skills/verify-agent-crm/features/README.md`](.agents/skills/verify-agent-crm/features/README.md) for the full verification guide and feature map.
