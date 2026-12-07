@@ -9,8 +9,11 @@ import os
 from pathlib import Path
 import re
 import sqlite3
+import stat
 import sys
-from typing import Any, Callable, Dict, Iterator, List, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Literal, Optional, Sequence, Tuple
+from urllib.parse import quote
+import uuid
 
 
 SCRIPT_DIR = Path(__file__).resolve().parent
@@ -19,10 +22,43 @@ DEMO_SEED_PATH = SCRIPT_DIR / "demo.json"
 
 BUSY_TIMEOUT_MS = 5000
 SQLITE_MAX_INT = (1 << 63) - 1
+SCHEMA_VERSION = 2
 
 VALID_KINDS = ("person", "organization")
 VALID_CHANNELS = ("note", "call", "email", "meeting")
-REQUIRED_TABLES = frozenset({"contacts", "notes", "followups", "audit_entries"})
+VALID_MODES = ("demo", "real")
+
+Mode = Literal["demo", "real"]
+FileKind = Literal["absent", "legacy_v1", "current", "older", "newer", "damaged", "foreign"]
+
+V1_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    "contacts": frozenset({"id", "kind", "name", "email", "created_at"}),
+    "notes": frozenset({"id", "contact_id", "channel", "body", "created_at"}),
+    "followups": frozenset({"id", "contact_id", "summary", "due_at", "status", "created_at", "closed_at"}),
+    "audit_entries": frozenset({"id", "actor", "action", "entity_type", "entity_id", "changes", "created_at"}),
+}
+CRM_META_COLUMNS: FrozenSet[str] = frozenset({"id", "schema_version", "mode", "db_id", "created_at"})
+V2_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {**V1_TABLE_COLUMNS, "crm_meta": CRM_META_COLUMNS}
+
+V1_OBJECTS: FrozenSet[Tuple[str, str]] = frozenset({
+    ("table", "contacts"),
+    ("table", "notes"),
+    ("table", "followups"),
+    ("table", "audit_entries"),
+})
+V2_OBJECTS: FrozenSet[Tuple[str, str]] = V1_OBJECTS | frozenset({
+    ("table", "crm_meta"),
+    ("trigger", "crm_meta_no_second_insert"),
+    ("trigger", "crm_meta_immutable"),
+    ("trigger", "crm_meta_no_delete"),
+})
+SCHEMA_MANIFESTS: Dict[int, FrozenSet[Tuple[str, str]]] = {
+    2: V2_OBJECTS,
+}
+SCHEMA_TABLE_COLUMNS: Dict[int, Dict[str, FrozenSet[str]]] = {
+    2: V2_TABLE_COLUMNS,
+}
+CRM_OBJECT_NAMES: FrozenSet[str] = frozenset(name for _, name in V2_OBJECTS)
 
 ERROR_EXIT_CODES: Dict[str, int] = {
     "invalid_args": 2,
@@ -30,6 +66,7 @@ ERROR_EXIT_CODES: Dict[str, int] = {
     "not_found": 1,
     "already_closed": 1,
     "db_error": 1,
+    "refused": 1,
 }
 
 SCHEMA_STMTS: Tuple[str, ...] = (
@@ -66,6 +103,33 @@ SCHEMA_STMTS: Tuple[str, ...] = (
         changes TEXT NOT NULL,
         created_at TEXT NOT NULL
     )""",
+    """CREATE TABLE crm_meta (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        schema_version INTEGER NOT NULL CHECK (typeof(schema_version) = 'integer' AND schema_version >= 1),
+        mode TEXT NOT NULL CHECK (typeof(mode) = 'text' AND mode IN ('demo', 'real')),
+        db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) > 0),
+        created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0)
+    )""",
+    """CREATE TRIGGER crm_meta_no_second_insert
+    BEFORE INSERT ON crm_meta
+    WHEN (SELECT COUNT(*) FROM crm_meta) >= 1
+    BEGIN
+        SELECT RAISE(ABORT, 'crm_meta already initialized');
+    END""",
+    """CREATE TRIGGER crm_meta_immutable
+    BEFORE UPDATE ON crm_meta
+    WHEN NEW.id IS NOT OLD.id
+        OR NEW.mode IS NOT OLD.mode
+        OR NEW.db_id IS NOT OLD.db_id
+        OR NEW.created_at IS NOT OLD.created_at
+    BEGIN
+        SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, and created_at are immutable');
+    END""",
+    """CREATE TRIGGER crm_meta_no_delete
+    BEFORE DELETE ON crm_meta
+    BEGIN
+        SELECT RAISE(ABORT, 'crm_meta cannot be deleted');
+    END""",
 )
 
 DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
@@ -79,6 +143,20 @@ class CrmError(Exception):
         self.code = code
         self.message = message
         self.exit_code = ERROR_EXIT_CODES[code]
+
+
+@dataclass(frozen=True)
+class Target:
+    path: str
+    explicit: bool
+    path_ok_for_real: bool = False
+
+
+@dataclass(frozen=True)
+class DbInfo:
+    mode: Mode
+    schema_version: int
+    db_id: str
 
 
 @dataclass(frozen=True)
@@ -97,7 +175,7 @@ class CommandSpec:
     flags: Dict[str, FlagSpec]
     requires_actor: bool
     usage: str
-    handler: Callable[[Dict[str, Any], Optional[str], str], Dict[str, Any]]
+    handler: Callable[[Dict[str, Any], Optional[str], Target], Tuple[Optional[str], Dict[str, Any]]]
 
 
 def now_utc() -> str:
@@ -107,6 +185,40 @@ def now_utc() -> str:
 def resolve_db_path() -> str:
     env_db = os.environ.get("AGENT_CRM_DB")
     return os.path.abspath(env_db) if env_db else os.path.abspath(str(DEFAULT_DB_PATH))
+
+
+def resolve_target() -> Target:
+    env_db = os.environ.get("AGENT_CRM_DB")
+    return Target(path=resolve_db_path(), explicit=bool(env_db), path_ok_for_real=False)
+
+
+def get_expect_mode() -> Optional[str]:
+    return os.environ.get("AGENT_CRM_EXPECT_MODE")
+
+
+def expect_mode_ok(actual_mode: Optional[str]) -> bool:
+    expected = get_expect_mode()
+    if expected is None:
+        return True
+    if expected not in VALID_MODES:
+        return False
+    return actual_mode == expected
+
+
+def check_expect_mode(actual_mode: str) -> None:
+    expected = get_expect_mode()
+    if expected is None:
+        return
+    if expected not in VALID_MODES:
+        raise CrmError(
+            "refused",
+            f"Invalid AGENT_CRM_EXPECT_MODE={expected!r}; expected 'demo' or 'real'.",
+        )
+    if actual_mode != expected:
+        raise CrmError(
+            "refused",
+            f"Database mode is '{actual_mode}', but AGENT_CRM_EXPECT_MODE requires '{expected}'.",
+        )
 
 
 def check_utf8(raw: str, label: str) -> str:
@@ -184,55 +296,188 @@ def connect_sqlite(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def db_file_state(db_path: str) -> str:
-    if os.path.isdir(db_path):
-        raise CrmError("db_error", f"Database path is a directory: {db_path}")
-    return "absent" if not os.path.exists(db_path) or os.path.getsize(db_path) == 0 else "present"
-
-
-def ensure_agent_crm_tables(conn: sqlite3.Connection) -> None:
-    rows = conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-    missing = sorted(REQUIRED_TABLES - {row["name"] for row in rows})
-    if missing:
-        raise CrmError("db_error", f"Target database is missing required tables: {', '.join(missing)}.")
-
-
-def open_existing_db(db_path: str) -> sqlite3.Connection:
-    if db_file_state(db_path) == "absent":
-        raise CrmError("db_error", f"Database does not exist. Run './crm init' first: {db_path}")
-    conn = connect_sqlite(db_path)
-    try:
-        ensure_agent_crm_tables(conn)
-    except BaseException:
-        conn.close()
-        raise
+def connect_sqlite_ro(db_path: str) -> sqlite3.Connection:
+    uri = "file:" + quote(os.path.abspath(db_path), safe="/") + "?mode=ro"
+    conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     return conn
 
 
-@contextmanager
-def read_db(db_path: str) -> Iterator[sqlite3.Connection]:
-    conn = open_existing_db(db_path)
+def is_absent_path(db_path: str) -> bool:
     try:
-        yield conn
-    finally:
-        conn.close()
+        st = os.stat(db_path)
+    except FileNotFoundError:
+        return True
+    if stat.S_ISDIR(st.st_mode):
+        raise CrmError("db_error", f"Database path is a directory: {db_path}")
+    return st.st_size == 0
+
+
+def _table_columns(conn: sqlite3.Connection, table: str) -> FrozenSet[str]:
+    rows = conn.execute(f"PRAGMA table_info({table})").fetchall()
+    return frozenset(row[1] for row in rows)
+
+
+def _tables_match_columns(conn: sqlite3.Connection, expected: Dict[str, FrozenSet[str]]) -> bool:
+    return all(_table_columns(conn, table) == cols for table, cols in expected.items())
+
+
+def _read_meta_row(conn: sqlite3.Connection) -> Optional[Tuple[int, str, str]]:
+    cols = _table_columns(conn, "crm_meta")
+    if not CRM_META_COLUMNS <= cols:
+        return None
+    try:
+        rows = conn.execute(
+            "SELECT id, typeof(id), schema_version, typeof(schema_version), "
+            "mode, typeof(mode), db_id, typeof(db_id), created_at, typeof(created_at) "
+            "FROM crm_meta"
+        ).fetchall()
+    except sqlite3.OperationalError as exc:
+        if "Could not decode" in str(exc):
+            return None
+        raise
+    if len(rows) != 1:
+        return None
+    row = rows[0]
+    if row[1] != "integer" or row[0] != 1:
+        return None
+    if row[3] != "integer" or row[2] < 1:
+        return None
+    if row[5] != "text" or not row[4]:
+        return None
+    if row[7] != "text" or not row[6]:
+        return None
+    if row[9] != "text" or not row[8]:
+        return None
+    return (int(row[2]), str(row[4]), str(row[6]))
+
+
+def classify(conn: sqlite3.Connection) -> FileKind:
+    try:
+        rows = conn.execute(
+            "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+        ).fetchall()
+    except sqlite3.DatabaseError as exc:
+        if isinstance(exc, sqlite3.OperationalError):
+            raise
+        return "foreign"
+
+    objects = frozenset((row[0], row[1]) for row in rows)
+    if not any(name in CRM_OBJECT_NAMES for _, name in objects):
+        return "foreign"
+
+    if ("table", "crm_meta") not in objects:
+        if objects == V1_OBJECTS and _tables_match_columns(conn, V1_TABLE_COLUMNS):
+            return "legacy_v1"
+        return "damaged"
+
+    meta = _read_meta_row(conn)
+    if meta is None:
+        return "damaged"
+    schema_version, mode, _db_id = meta
+
+    if schema_version > SCHEMA_VERSION:
+        return "newer"
+
+    expected_objects = SCHEMA_MANIFESTS.get(schema_version)
+    expected_cols = SCHEMA_TABLE_COLUMNS.get(schema_version)
+    if expected_objects is None or expected_cols is None:
+        return "damaged"
+    if objects != expected_objects or not _tables_match_columns(conn, expected_cols):
+        return "damaged"
+
+    if mode not in VALID_MODES:
+        return "newer"
+
+    if schema_version < SCHEMA_VERSION:
+        return "older"
+    return "current"
+
+
+def read_db_info(conn: sqlite3.Connection) -> DbInfo:
+    meta = _read_meta_row(conn)
+    assert meta is not None and meta[1] in VALID_MODES
+    mode: Mode = "demo" if meta[1] == "demo" else "real"
+    return DbInfo(mode=mode, schema_version=meta[0], db_id=meta[2])
+
+
+def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) -> CrmError:
+    if kind == "legacy_v1":
+        return CrmError(
+            "db_error",
+            f"Database uses legacy schema v1. Run './crm reset --yes --actor <name>' to rebuild to v{SCHEMA_VERSION}: {db_path}",
+        )
+    if kind == "older":
+        info = read_db_info(conn)
+        if info.mode == "demo":
+            return CrmError(
+                "db_error",
+                f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION}. "
+                f"Run './crm reset --yes --actor <name>' to rebuild: {db_path}",
+            )
+        return CrmError(
+            "db_error",
+            f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration: {db_path}",
+        )
+    if kind == "newer":
+        return CrmError(
+            "db_error",
+            f"Database schema or mode is newer than supported by this crm (v{SCHEMA_VERSION}); upgrade crm: {db_path}",
+        )
+    if kind == "damaged":
+        return CrmError(
+            "db_error",
+            f"Database is damaged or has an unrecognized schema: {db_path}",
+        )
+    return CrmError(
+        "db_error",
+        f"Target file is not an agent-crm database: {db_path}",
+    )
 
 
 @contextmanager
-def write_tx(db_path: str) -> Iterator[sqlite3.Connection]:
-    conn = open_existing_db(db_path)
+def open_db(target: Target, write: bool) -> Iterator[Tuple[sqlite3.Connection, DbInfo]]:
+    if is_absent_path(target.path):
+        raise CrmError("db_error", f"Database does not exist. Run './crm init' first: {target.path}")
+    conn = connect_sqlite(target.path)
+    in_tx = False
     try:
-        conn.execute("BEGIN IMMEDIATE")
-        yield conn
-        conn.execute("COMMIT")
+        if write:
+            conn.execute("BEGIN IMMEDIATE")
+            in_tx = True
+        kind = classify(conn)
+        if kind != "current":
+            raise db_error_for_kind(kind, conn, target.path)
+        info = read_db_info(conn)
+        check_expect_mode(info.mode)
+        yield conn, info
+        if in_tx:
+            conn.execute("COMMIT")
+            in_tx = False
     except BaseException:
-        try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         raise
     finally:
         conn.close()
+
+
+def create_schema(conn: sqlite3.Connection, mode: Mode, db_id: str) -> None:
+    for stmt in SCHEMA_STMTS:
+        conn.execute(stmt)
+    conn.execute(
+        "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, ?, ?, ?, ?)",
+        (SCHEMA_VERSION, mode, db_id, now_utc()),
+    )
+
+
+def drop_crm_tables(conn: sqlite3.Connection) -> None:
+    for table in ("followups", "notes", "contacts", "audit_entries", "crm_meta"):
+        conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
 def query_counts(conn: sqlite3.Connection) -> Dict[str, int]:
@@ -240,6 +485,16 @@ def query_counts(conn: sqlite3.Connection) -> Dict[str, int]:
         table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
         for table in ("contacts", "notes", "followups", "audit_entries")
     }
+
+
+def safe_query_counts(conn: sqlite3.Connection) -> Dict[str, Optional[int]]:
+    counts: Dict[str, Optional[int]] = {}
+    for table in ("contacts", "notes", "followups", "audit_entries"):
+        try:
+            counts[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
+        except sqlite3.Error:
+            counts[table] = None
+    return counts
 
 
 def fetch_by_id(conn: sqlite3.Connection, sql: str, row_id: int, label: str) -> sqlite3.Row:
@@ -285,51 +540,57 @@ def insert_audit_entry(
     return int(cursor.lastrowid)
 
 
-def seed_db(db_path: str, reset_actor: Optional[str] = None) -> Dict[str, Any]:
-    state = db_file_state(db_path)
-    if state == "present" and reset_actor is None:
+def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    db_path = target.path
+    if not is_absent_path(db_path):
         conn = connect_sqlite(db_path)
         try:
-            conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-            if os.path.getsize(db_path) > 0:
-                ensure_agent_crm_tables(conn)
-                return {"db_path": db_path, "created": False, **query_counts(conn)}
+            try:
+                conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
+            except sqlite3.DatabaseError as exc:
+                if isinstance(exc, sqlite3.OperationalError):
+                    raise
+            if not is_absent_path(db_path):
+                kind = classify(conn)
+                if kind != "current":
+                    raise db_error_for_kind(kind, conn, db_path)
+                info = read_db_info(conn)
+                check_expect_mode(info.mode)
+                return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}
         finally:
             conn.close()
-        state = "absent"
 
     seed = load_demo_seed()
+    check_expect_mode("demo")
     existed = os.path.exists(db_path)
-    if state == "absent":
-        os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
 
     conn = connect_sqlite(db_path)
+    in_tx = False
     try:
         conn.execute("BEGIN IMMEDIATE")
-        if os.path.getsize(db_path) == 0:
-            for stmt in SCHEMA_STMTS:
-                conn.execute(stmt)
-        else:
-            ensure_agent_crm_tables(conn)
-            if reset_actor is None:
-                counts = query_counts(conn)
-                conn.execute("ROLLBACK")
-                return {"db_path": db_path, "created": False, **counts}
-            for table in ("followups", "notes", "contacts", "audit_entries"):
-                conn.execute(f"DELETE FROM {table}")
-
+        in_tx = True
+        if os.path.getsize(db_path) > 0:
+            kind = classify(conn)
+            if kind != "current":
+                raise db_error_for_kind(kind, conn, db_path)
+            info = read_db_info(conn)
+            check_expect_mode(info.mode)
+            counts = query_counts(conn)
+            conn.execute("ROLLBACK")
+            in_tx = False
+            return info.mode, {"db_path": db_path, "created": False, **counts}
+        create_schema(conn, "demo", str(uuid.uuid4()))
         insert_seed_rows(conn, seed)
-        audit_id: Optional[int] = None
-        if reset_actor is not None:
-            changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}
-            audit_id = insert_audit_entry(conn, reset_actor, "reset", "database", None, changes, now_utc())
         counts = query_counts(conn)
         conn.execute("COMMIT")
+        in_tx = False
     except BaseException:
-        try:
-            conn.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
         conn.close()
         if not existed:
             try:
@@ -341,14 +602,128 @@ def seed_db(db_path: str, reset_actor: Optional[str] = None) -> Dict[str, Any]:
     else:
         conn.close()
 
-    if reset_actor is None:
-        return {"db_path": db_path, "created": True, **counts}
-    return {"db_path": db_path, **counts, "audit_id": audit_id}
+    return "demo", {"db_path": db_path, "created": True, **counts}
 
 
-def handle_contact_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:
+def handle_reset(_args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     assert actor is not None
-    with write_tx(db_path) as conn:
+    db_path = target.path
+    absent = is_absent_path(db_path)
+    seed = load_demo_seed()
+    if absent:
+        check_expect_mode("demo")
+        existed = os.path.exists(db_path)
+        os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
+    else:
+        existed = True
+
+    conn = connect_sqlite(db_path)
+    in_tx = False
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        if os.path.getsize(db_path) > 0:
+            kind = classify(conn)
+            if kind == "legacy_v1":
+                check_expect_mode("demo")
+            elif kind in ("current", "older"):
+                info = read_db_info(conn)
+                if info.mode != "demo":
+                    raise CrmError("refused", f"Cannot reset a '{info.mode}' database.")
+                check_expect_mode(info.mode)
+            else:
+                raise db_error_for_kind(kind, conn, db_path)
+            drop_crm_tables(conn)
+        else:
+            check_expect_mode("demo")
+
+        create_schema(conn, "demo", str(uuid.uuid4()))
+        insert_seed_rows(conn, seed)
+        changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}
+        audit_id = insert_audit_entry(conn, actor, "reset", "database", None, changes, now_utc())
+        counts = query_counts(conn)
+        conn.execute("COMMIT")
+        in_tx = False
+    except BaseException:
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        conn.close()
+        if not existed:
+            try:
+                if os.path.exists(db_path) and os.path.getsize(db_path) == 0:
+                    os.unlink(db_path)
+            except OSError:
+                pass
+        raise
+    else:
+        conn.close()
+
+    return "demo", {"db_path": db_path, **counts, "audit_id": audit_id}
+
+
+def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    if is_absent_path(target.path):
+        mode: Optional[str] = None
+        return mode, {
+            "db_path": target.path,
+            "kind": "absent",
+            "mode": None,
+            "schema_version": None,
+            "db_id": None,
+            "contacts": None,
+            "notes": None,
+            "followups": None,
+            "audit_entries": None,
+            "expect_mode_ok": expect_mode_ok(None),
+        }
+
+    conn = connect_sqlite_ro(target.path)
+    try:
+        kind = classify(conn)
+        mode = None
+        schema_version: Optional[int] = None
+        db_id: Optional[str] = None
+        counts: Dict[str, Optional[int]] = {
+            "contacts": None,
+            "notes": None,
+            "followups": None,
+            "audit_entries": None,
+        }
+
+        if kind in ("current", "older"):
+            info = read_db_info(conn)
+            mode = info.mode
+            schema_version = info.schema_version
+            db_id = info.db_id
+            counts = safe_query_counts(conn)
+        elif kind == "legacy_v1":
+            schema_version = 1
+            counts = safe_query_counts(conn)
+        elif kind in ("newer", "damaged"):
+            meta = _read_meta_row(conn)
+            if meta is not None:
+                schema_version, mode, db_id = meta
+            counts = safe_query_counts(conn)
+    finally:
+        conn.close()
+
+    return mode, {
+        "db_path": target.path,
+        "kind": kind,
+        "mode": mode,
+        "schema_version": schema_version,
+        "db_id": db_id,
+        **counts,
+        "expect_mode_ok": expect_mode_ok(mode),
+    }
+
+
+def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    assert actor is not None
+    with open_db(target, write=True) as (conn, info):
         created_at = now_utc()
         cursor = conn.execute(
             "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
@@ -359,11 +734,11 @@ def handle_contact_add(args: Dict[str, Any], actor: Optional[str], db_path: str)
             "name": args["name"], "email": args["email"], "created_at": created_at,
         }
         audit_id = insert_audit_entry(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)
-    return {"contact": contact, "audit_id": audit_id}
+    return info.mode, {"contact": contact, "audit_id": audit_id}
 
 
-def handle_contact_list(args: Dict[str, Any], _actor: Optional[str], db_path: str) -> Dict[str, Any]:
-    with read_db(db_path) as conn:
+def handle_contact_list(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    with open_db(target, write=False) as (conn, info):
         sql = "SELECT id, kind, name, email, created_at FROM contacts"
         params: List[Any] = []
         if args["name"] is not None:
@@ -371,12 +746,12 @@ def handle_contact_list(args: Dict[str, Any], _actor: Optional[str], db_path: st
             sql += " WHERE contains_ci(name, ?)"
             params.append(args["name"])
         rows = conn.execute(sql + " ORDER BY id ASC LIMIT ?", [*params, args["limit"]]).fetchall()
-    return {"contacts": [dict(row) for row in rows]}
+    return info.mode, {"contacts": [dict(row) for row in rows]}
 
 
-def handle_contact_show(args: Dict[str, Any], _actor: Optional[str], db_path: str) -> Dict[str, Any]:
+def handle_contact_show(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     contact_id = args["id"]
-    with read_db(db_path) as conn:
+    with open_db(target, write=False) as (conn, info):
         row = fetch_by_id(
             conn, "SELECT id, kind, name, email, created_at FROM contacts WHERE id = ?", contact_id, "Contact",
         )
@@ -389,17 +764,17 @@ def handle_contact_show(args: Dict[str, Any], _actor: Optional[str], db_path: st
             "WHERE contact_id = ? ORDER BY due_at ASC, id ASC",
             (contact_id,),
         ).fetchall()
-    return {
+    return info.mode, {
         "contact": dict(row),
         "notes": [dict(r) for r in note_rows],
         "followups": [dict(r) for r in followup_rows],
     }
 
 
-def handle_note_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:
+def handle_note_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     assert actor is not None
     contact_id = args["contact"]
-    with write_tx(db_path) as conn:
+    with open_db(target, write=True) as (conn, info):
         fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")
         created_at = now_utc()
         cursor = conn.execute(
@@ -411,13 +786,13 @@ def handle_note_add(args: Dict[str, Any], actor: Optional[str], db_path: str) ->
             "channel": args["channel"], "body": args["body"], "created_at": created_at,
         }
         audit_id = insert_audit_entry(conn, actor, "note.add", "note", note["id"], note, created_at)
-    return {"note": note, "audit_id": audit_id}
+    return info.mode, {"note": note, "audit_id": audit_id}
 
 
-def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:
+def handle_followup_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     assert actor is not None
     contact_id = args["contact"]
-    with write_tx(db_path) as conn:
+    with open_db(target, write=True) as (conn, info):
         fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")
         created_at = now_utc()
         cursor = conn.execute(
@@ -430,12 +805,12 @@ def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str
             "due_at": args["due"], "status": "open", "created_at": created_at, "closed_at": None,
         }
         audit_id = insert_audit_entry(conn, actor, "followup.add", "followup", followup["id"], followup, created_at)
-    return {"followup": followup, "audit_id": audit_id}
+    return info.mode, {"followup": followup, "audit_id": audit_id}
 
 
-def handle_followup_due(args: Dict[str, Any], _actor: Optional[str], db_path: str) -> Dict[str, Any]:
+def handle_followup_due(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     as_of = args["as_of"] if args["as_of"] is not None else now_utc()
-    with read_db(db_path) as conn:
+    with open_db(target, write=False) as (conn, info):
         rows = conn.execute(
             "SELECT f.id, f.contact_id, f.summary, f.due_at, f.status, f.created_at, f.closed_at, "
             "c.kind AS contact_kind, c.name AS contact_name "
@@ -452,13 +827,13 @@ def handle_followup_due(args: Dict[str, Any], _actor: Optional[str], db_path: st
             "name": item.pop("contact_name"),
         }
         followups.append(item)
-    return {"as_of": as_of, "followups": followups}
+    return info.mode, {"as_of": as_of, "followups": followups}
 
 
-def handle_followup_close(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:
+def handle_followup_close(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     assert actor is not None
     followup_id = args["id"]
-    with write_tx(db_path) as conn:
+    with open_db(target, write=True) as (conn, info):
         row = fetch_by_id(
             conn,
             "SELECT id, contact_id, summary, due_at, status, created_at, closed_at FROM followups WHERE id = ?",
@@ -472,11 +847,11 @@ def handle_followup_close(args: Dict[str, Any], actor: Optional[str], db_path: s
         followup = {**dict(row), "status": "closed", "closed_at": closed_at}
         changes = {"status": {"from": "open", "to": "closed"}, "closed_at": {"from": None, "to": closed_at}}
         audit_id = insert_audit_entry(conn, actor, "followup.close", "followup", followup["id"], changes, closed_at)
-    return {"followup": followup, "audit_id": audit_id}
+    return info.mode, {"followup": followup, "audit_id": audit_id}
 
 
-def handle_audit(args: Dict[str, Any], _actor: Optional[str], db_path: str) -> Dict[str, Any]:
-    with read_db(db_path) as conn:
+def handle_audit(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    with open_db(target, write=False) as (conn, info):
         sql = "SELECT id, actor, action, entity_type, entity_id, changes, created_at FROM audit_entries"
         params: List[Any] = []
         if args["by"] is not None:
@@ -487,19 +862,22 @@ def handle_audit(args: Dict[str, Any], _actor: Optional[str], db_path: str) -> D
         entries = [{**dict(row), "changes": json.loads(row["changes"])} for row in rows]
     except (TypeError, ValueError) as exc:
         raise CrmError("db_error", f"Corrupted audit entry: {exc}") from exc
-    return {"entries": entries}
+    return info.mode, {"entries": entries}
 
 
 ACTOR_FLAG = FlagSpec("actor")
 
 COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
     ("init",): CommandSpec(
-        "init", None, {}, False, "crm init", lambda _a, _act, db: seed_db(db),
+        "init", None, {}, False, "crm init", handle_init,
+    ),
+    ("status",): CommandSpec(
+        "status", None, {}, False, "crm status", handle_status,
     ),
     ("reset",): CommandSpec(
         "reset", None,
         {"--yes": FlagSpec("yes", required=True, takes_value=False), "--actor": ACTOR_FLAG},
-        True, "crm reset --yes [--actor <name>]", lambda _a, act, db: seed_db(db, reset_actor=act),
+        True, "crm reset --yes [--actor <name>]", handle_reset,
     ),
     ("contact", "add"): CommandSpec(
         "contact.add", None,
@@ -579,8 +957,9 @@ def format_help(prefix: Optional[Tuple[str, ...]] = None) -> str:
     lines.extend([
         "",
         "Environment:",
-        "  AGENT_CRM_DB     Alternate SQLite database path (default: data/crm.db)",
-        "  AGENT_CRM_ACTOR  Default actor name for write commands",
+        "  AGENT_CRM_DB           Alternate SQLite database path (default: data/crm.db)",
+        "  AGENT_CRM_ACTOR        Default actor name for write commands",
+        "  AGENT_CRM_EXPECT_MODE  Require database mode ('demo' or 'real')",
     ])
     return "\n".join(lines)
 
@@ -696,8 +1075,8 @@ def main(argv: Sequence[str]) -> int:
 
         validated_args = validate_command_args(spec, positional_raw, raw_flags)
         actor = resolve_actor(raw_flags) if spec.requires_actor else None
-        data = spec.handler(validated_args, actor, resolve_db_path())
-        output = json.dumps({"ok": True, "command": spec.name, "data": data})
+        mode, data = spec.handler(validated_args, actor, resolve_target())
+        output = json.dumps({"ok": True, "command": spec.name, "mode": mode, "data": data})
     except CrmError as exc:
         return emit_error(spec.name, exc.code, exc.message)
     except (sqlite3.Error, OSError) as exc:

@@ -18,7 +18,7 @@ cd agent-crm
 
 ## Run the CRM loop
 
-Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, and `audit`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
+Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `audit`, and `status`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
 
 Run these commands top to bottom after `./crm init`:
 
@@ -51,8 +51,9 @@ Pass `--actor` after the subcommand on write commands, not before the subcommand
 
 | Command | Arguments and defaults | Notes |
 | --- | --- | --- |
-| `init` | None | Creates database from `demo.json` if absent or zero bytes. Leaves an existing database untouched. |
-| `reset` | `--yes` (required), `--actor <name>` | Wipes prior records and audit history, reloads `demo.json`, writes one audit entry. |
+| `init` | None | Creates a schema v2 `demo` database from `demo.json` if absent or zero bytes. Leaves an existing database untouched and keeps its existing mode. |
+| `status` | None | Read-only inspection (`mode=ro`, never creates a file). Reports `kind`, `mode`, `schema_version`, `db_id`, table counts, and `expect_mode_ok`. Exempt from `AGENT_CRM_EXPECT_MODE` refusal. |
+| `reset` | `--yes` (required), `--actor <name>` | Allowed only for absent, `demo`, or legacy v1 databases (`refused` for `real` databases). Rebuilds schema v2 in one transaction, reloads `demo.json`, and writes one `reset` audit entry. |
 | `contact add` | `--kind` (`person` or `organization`, required), `--name` (required), `--email` (optional, default `null`), `--actor` | Duplicates are allowed. `id` is the only identity. |
 | `contact list` | `--name <substring>` (optional, case-insensitive substring match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns contacts ordered by `id` ascending. No pagination in v1. |
 | `contact show <id>` | Positional `<id>` (required) | Returns contact, notes (`id` ascending), and follow-ups (`due_at` then `id` ascending). |
@@ -95,15 +96,16 @@ The `audit_entry.changes` object has a fixed shape per action:
 
 Every invocation prints one JSON object to `stdout` and nothing else to `stdout`, except `--help` or `-h`, which prints plain-text usage to `stdout` and exits `0`. Callers parse `stdout` only. `stderr` is not part of the contract. Each write command commits its record change and `audit_entry` in one SQLite transaction. `init` and `reset` are each atomic, so an interrupted run never leaves partial tables or seed rows.
 
-On success, the process exits `0`, sets `ok` to `true`, and puts the result in `data`. Example IDs and timestamps are illustrative:
+On success, the process exits `0`, sets `ok` to `true`, includes a top-level `mode` (`"demo"`, `"real"`, or `null` on `status` when unavailable), and puts the result in `data`. Example IDs and timestamps are illustrative:
 
 ```json
-{"ok": true, "command": "contact.add", "data": {"contact": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "audit_id": 1}}
+{"ok": true, "command": "contact.add", "mode": "demo", "data": {"contact": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "audit_id": 1}}
 ```
 
 Each command returns fixed keys inside `data`:
 
 - `init` returns `db_path` (string), `created` (boolean), and integer row counts `contacts`, `notes`, `followups`, and `audit_entries`.
+- `status` returns `db_path` (string), `kind` (`"absent"`, `"legacy_v1"`, `"current"`, `"older"`, `"newer"`, `"damaged"`, or `"foreign"`), `mode` (string or `null`), `schema_version` (integer or `null`), `db_id` (string or `null`), table counts `contacts`, `notes`, `followups`, and `audit_entries` (integers or `null`), and `expect_mode_ok` (boolean).
 - `reset` returns `db_path` (string), integer row counts `contacts`, `notes`, `followups`, and `audit_entries`, and `audit_id` (integer).
 - `contact.add` returns `contact` and `audit_id`.
 - `contact.list` returns `contacts`.
@@ -125,14 +127,15 @@ If the subcommand is missing, unknown, or unparseable, `command` is `null`.
 Error codes map to two non-zero exit codes:
 
 - Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
-- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, or `db_error` for a missing database before `init`, a non-`agent-crm` target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
+- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, `refused` when a mode rule or `AGENT_CRM_EXPECT_MODE` check fails (such as `reset` on a `real` database or an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value), or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
 
 When multiple errors apply, checks run in this order:
 
 1. Argument parsing and validation return `invalid_args`.
 2. Actor resolution returns `missing_actor`.
 3. Database and `demo.json` checks return `db_error`.
-4. Record lookup and state checks return `not_found` or `already_closed`.
+4. Mode and `AGENT_CRM_EXPECT_MODE` rules return `refused`.
+5. Record lookup and state checks return `not_found` or `already_closed`.
 
 ## Audit trail
 
@@ -148,16 +151,22 @@ Write commands append one `audit_entry` whose `action` is `contact.add`, `note.a
 An `audit` call returns entries in this shape:
 
 ```json
-{"ok": true, "command": "audit", "data": {"entries": [{"id": 1, "actor": "outreach-agent", "action": "contact.add", "entity_type": "contact", "entity_id": 3, "changes": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "created_at": "2026-12-07T15:00:00Z"}]}}
+{"ok": true, "command": "audit", "mode": "demo", "data": {"entries": [{"id": 1, "actor": "outreach-agent", "action": "contact.add", "entity_type": "contact", "entity_id": 3, "changes": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "created_at": "2026-12-07T15:00:00Z"}]}}
 ```
 
 ## Storage and reset
 
 By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/` and `*.db`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. `init` and `reset` create missing parent directories for the database path. Do not store real personal data in v1.
 
-A zero-byte database file counts as absent. Commands other than `init` and `reset` require an existing `agent-crm` database and return `db_error` when the database file is absent. If the target file is non-empty and is not an `agent-crm` SQLite database containing the `contacts`, `notes`, `followups`, and `audit_entries` tables, every command returns `db_error` without modifying the file.
+A zero-byte database file counts as absent. Schema v2 stores `schema_version` (`2`), `mode` (`demo` or `real`), `db_id`, and `created_at` in `crm_meta`, protected by SQLite triggers that block inserting a second row (including `INSERT OR REPLACE`), changing `mode`/`db_id`/`id`/`created_at`, or deleting the row.
 
-`./crm reset` erases all existing contacts, notes, follow-ups, and the prior audit trail, then loads `demo.json` and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
+Set `AGENT_CRM_EXPECT_MODE` to `demo` or `real` to require that the target database matches that mode. On commands that create a database (`init` or `reset` on an absent file, or `reset` on a legacy v1 file), the check compares against the mode about to be created (`demo`). A mismatch or any value other than `demo` or `real` returns `refused` (exit `1`) without modifying or creating the file. `status` is exempt from `AGENT_CRM_EXPECT_MODE` refusal and reports `expect_mode_ok` instead.
+
+Commands other than `init`, `reset`, and `status` require a current schema v2 `agent-crm` database and fail closed with `db_error` when the file is absent, foreign, legacy v1, older, newer, unknown-mode, or damaged (for example, missing or extra schema objects, zero-row or wrong-typed `crm_meta`, or `schema_version` disagreeing with the objects present). Legacy v1 files return `db_error` with a hint to run `./crm reset --yes`; newer and unknown-mode files tell you to upgrade `crm`; damaged and foreign files fail closed without modification.
+
+`./crm status` opens an existing file read-only (`file:...?mode=ro`) so it never creates or modifies a database. It answers for every file kind (`absent`, `legacy_v1`, `current`, `older`, `newer`, `damaged`, `foreign`), reporting `null` for metadata and counts on `absent` and `foreign` files.
+
+`./crm reset` is allowed only on an absent, `demo`, or legacy v1 database (and older `demo` databases). On a `real` database it returns `refused` (exit `1`) before any DDL with the file bytes unchanged; on foreign, damaged, newer, or unknown-mode files it returns `db_error` unchanged. When allowed, `reset` runs inside one `BEGIN IMMEDIATE` transaction, refuses unknown objects, drops tables children first, recreates schema v2 in `demo` mode with a new `db_id`, loads `demo.json`, and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
 
 ```sh
 ./crm reset --yes --actor "triage-agent"
