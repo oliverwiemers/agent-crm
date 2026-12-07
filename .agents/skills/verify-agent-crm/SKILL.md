@@ -31,11 +31,11 @@ Harness property: `data/crm.db` in the source checkout is unchanged (or still ab
 - Non-integer or negative `--limit` values, `--limit 1`, and `audit --limit 0` (covered in `tests/test_crm.py`).
 - `db_error` > `already_closed` precedence (pre-init `followup close`).
 - Missing or corrupt `demo.json` rollback (manual recipe in [`features/init-reset-safety.md`](features/init-reset-safety.md); covered in `tests/test_crm.py`).
-- Invalid `--contact` on `followup add`, and empty IDs (covered in `tests/test_crm.py`).
+- Invalid IDs on entry points other than the probes listed above, and empty IDs (covered in `tests/test_crm.py`).
 - Acceptance of `--channel call` and `--channel meeting` (not tested anywhere).
 - Non-CRM file protection on `reset` and other non-`init` commands, and SQLite files with unrelated tables (covered in `tests/test_crm.py`).
 - Empty `--body`, `--summary`, `--by`, and `contact list --name` returning `invalid_args`.
-- Read commands ignoring `AGENT_CRM_ACTOR`.
+- Read commands and `init` ignoring `AGENT_CRM_ACTOR`.
 - `reset` on an absent DB creating missing parent directories (covered in `tests/test_crm.py`).
 - Mid-transaction crash atomicity.
 - 5-second SQLite busy-timeout lock contention.
@@ -267,5 +267,5 @@ Set `VERIFY_EVIDENCE_DIR=/tmp/my-evidence-dir` to control the parent directory f
 Keep `features/` and `scripts/verify-loop.sh` synchronized with `README.md` and `crm` whenever commands, flags, defaults, or error codes change:
 
 1. Diff the CLI contract in `README.md` and `crm` against `### Guarantees` and the sub-features and recipes in `features/*.md`.
-2. When `README.md` adds a promise to verify black-box, add it to `### Guarantees` (and affected `features/*.md`) first, then add the `scripts/verify-loop.sh` check and a mutant in `scripts/mutation-check.sh`. Every README behavior is either driven by the loop or listed under `### Does not guarantee`. When a new mutant survives, either drive that behavior (and summarize it under `### Guarantees`) or list the behavior under `### Does not guarantee`; do not add loop steps for behaviors the README does not promise.
+2. When `README.md` adds a promise to verify black-box, add it to `### Guarantees` (and affected `features/*.md`) first, then add the `scripts/verify-loop.sh` check and a mutant in `scripts/mutation-check.sh`. Every README behavior must be either driven by the loop or listed under `### Does not guarantee`. When a new mutant survives, either drive that behavior (and summarize it under `### Guarantees`) or list the behavior under `### Does not guarantee`; do not add loop steps for behaviors the README does not promise.
 3. Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` and `.agents/skills/verify-agent-crm/scripts/mutation-check.sh` to confirm the helper passes on clean `crm` and catches broken behavior on the expected step.
