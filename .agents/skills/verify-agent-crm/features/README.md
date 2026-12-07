@@ -44,6 +44,6 @@ Keep internal code details out of the map. Name only CLI commands, flags, enviro
 - [Notes](./notes.md) covers `note add` with explicit and default channels and contact validation.
 - [Follow-ups](./followups.md) covers `followup add`, `followup due`, and `followup close`.
 - [Audit trail](./audit-trail.md) covers `audit` ordering, actor filtering, limits, and change payloads.
-- [Status](./status.md) covers `status` inspection across all file kinds (never creating a database file; `mode=rw` retry may create SQLite `-wal`/`-shm` sidecars and rolls back a hot journal) and `AGENT_CRM_EXPECT_MODE` exemption.
+- [Status](./status.md) covers `status` inspection across all file kinds (never creating a database file; opening a WAL database may create SQLite `-wal`/`-shm` sidecars, and the `mode=rw` retry rolls back a hot journal) and `AGENT_CRM_EXPECT_MODE` exemption.
 - [Init and reset safety](./init-reset-safety.md) covers idempotent `init`, `reset --yes`, legacy v1 rebuild, real-mode refusal, `crm_meta` triggers, `AGENT_CRM_EXPECT_MODE`, non-CRM file protection, and seed validation.
 - [Error envelope](./error-envelope.md) covers JSON error shapes, exit codes `1` and `2`, flag rules, and error precedence.
