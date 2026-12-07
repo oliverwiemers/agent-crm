@@ -474,6 +474,219 @@ def mut_audit_default_limit_7(src: str) -> str:
     )
 
 
+# --- Round 3 mutants (22, covering all review-verify-3 gaps) ---
+
+def mut_contact_show_followups_id_desc(src: str) -> str:
+    return replace_once(
+        src,
+        '"WHERE contact_id = ? ORDER BY due_at ASC, id ASC",',
+        '"WHERE contact_id = ? ORDER BY id DESC",',
+    )
+
+
+def mut_contact_show_followups_tiebreak_id_desc(src: str) -> str:
+    return replace_once(
+        src,
+        '"WHERE contact_id = ? ORDER BY due_at ASC, id ASC",',
+        '"WHERE contact_id = ? ORDER BY due_at ASC, id DESC",',
+    )
+
+
+def mut_contact_show_followups_id_asc(src: str) -> str:
+    return replace_once(
+        src,
+        '"WHERE contact_id = ? ORDER BY due_at ASC, id ASC",',
+        '"WHERE contact_id = ? ORDER BY id ASC",',
+    )
+
+
+def mut_followup_due_tiebreak_id_desc(src: str) -> str:
+    return replace_once(
+        src,
+        '"WHERE f.status = \'open\' AND f.due_at <= ? ORDER BY f.due_at ASC, f.id ASC",',
+        '"WHERE f.status = \'open\' AND f.due_at <= ? ORDER BY f.due_at ASC, f.id DESC",',
+    )
+
+
+def mut_note_add_created_at_hardcoded(src: str) -> str:
+    return replace_once(
+        src,
+        'def handle_note_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        '    assert actor is not None\n'
+        '    contact_id = args["contact"]\n'
+        '    with write_tx(db_path) as conn:\n'
+        '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
+        '        created_at = now_utc()',
+        'def handle_note_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        '    assert actor is not None\n'
+        '    contact_id = args["contact"]\n'
+        '    with write_tx(db_path) as conn:\n'
+        '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
+        '        created_at = "2020-01-01T00:00:00Z"',
+    )
+
+
+def mut_followup_add_created_at_hardcoded(src: str) -> str:
+    return replace_once(
+        src,
+        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        '    assert actor is not None\n'
+        '    contact_id = args["contact"]\n'
+        '    with write_tx(db_path) as conn:\n'
+        '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
+        '        created_at = now_utc()',
+        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        '    assert actor is not None\n'
+        '    contact_id = args["contact"]\n'
+        '    with write_tx(db_path) as conn:\n'
+        '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
+        '        created_at = "2020-01-01T00:00:00Z"',
+    )
+
+
+def mut_followup_close_closed_at_hardcoded(src: str) -> str:
+    return replace_once(
+        src,
+        '        closed_at = now_utc()\n'
+        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+        '        closed_at = "2020-01-01T00:00:00Z"\n'
+        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+    )
+
+
+def mut_followup_close_before_created_at(src: str) -> str:
+    return replace_once(
+        src,
+        '        closed_at = now_utc()\n'
+        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+        '        from datetime import timedelta\n'
+        '        closed_at = (datetime.strptime(row["created_at"], "%Y-%m-%dT%H:%M:%SZ") - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")\n'
+        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+    )
+
+
+def mut_audit_created_at_hardcoded(src: str) -> str:
+    return replace_once(
+        src,
+        '        (actor, action, entity_type, entity_id, json.dumps(changes), created_at),',
+        '        (actor, action, entity_type, entity_id, json.dumps(changes), "2020-01-01T00:00:00Z"),',
+    )
+
+
+def mut_reset_audit_created_at_hardcoded(src: str) -> str:
+    return replace_once(
+        src,
+        '            audit_id = insert_audit_entry(conn, reset_actor, "reset", "database", None, changes, now_utc())',
+        '            audit_id = insert_audit_entry(conn, reset_actor, "reset", "database", None, changes, "2020-01-01T00:00:00Z")',
+    )
+
+
+def mut_no_args_prints_help(src: str) -> str:
+    return replace_once(
+        src,
+        '    if not argv:\n        return emit_error(None, "invalid_args", "Missing subcommand. Run with --help.")',
+        '    if not argv:\n        print(format_help())\n        return 0',
+    )
+
+
+def mut_bare_group_prints_help(src: str) -> str:
+    return replace_once(
+        src,
+        '        if len(argv) == 1:\n            return emit_error(None, "invalid_args", f"Missing subcommand after \'{argv[0]}\'.")',
+        '        if len(argv) == 1:\n            print(format_help((argv[0],)))\n            return 0',
+    )
+
+
+def mut_non_int_id_not_found(src: str) -> str:
+    return replace_once(
+        src,
+        'def parse_positive_int(raw: str, label: str) -> int:\n'
+        '    digits = raw.lstrip("0")\n'
+        '    if not BASE10_INT_RE.fullmatch(raw) or not digits:\n'
+        '        raise CrmError("invalid_args", f"{label} must be a positive base-10 integer.")',
+        'def parse_positive_int(raw: str, label: str) -> int:\n'
+        '    digits = raw.lstrip("0")\n'
+        '    if not BASE10_INT_RE.fullmatch(raw) or not digits:\n'
+        '        raise CrmError("not_found", f"{label} was not found.")',
+    )
+
+
+def mut_zero_id_accepted(src: str) -> str:
+    return replace_once(
+        src,
+        '    if not BASE10_INT_RE.fullmatch(raw) or not digits:\n'
+        '        raise CrmError("invalid_args", f"{label} must be a positive base-10 integer.")\n'
+        '    return SQLITE_MAX_INT + 1 if len(digits) > 19 else int(digits)',
+        '    if not BASE10_INT_RE.fullmatch(raw):\n'
+        '        raise CrmError("invalid_args", f"{label} must be a positive base-10 integer.")\n'
+        '    return 0 if not digits else (SQLITE_MAX_INT + 1 if len(digits) > 19 else int(digits))',
+    )
+
+
+def mut_extra_positional_ignored(src: str) -> str:
+    return replace_once(
+        src,
+        '    if len(positionals) > 1:\n        raise CrmError("invalid_args", f"Unexpected positional argument: {positionals[1]}")',
+        '    if len(positionals) > 1:\n        pass',
+    )
+
+
+def mut_actor_accepted_on_init(src: str) -> str:
+    return replace_once(
+        src,
+        '    ("init",): CommandSpec(\n        "init", None, {}, False, "crm init", lambda _a, _act, db: seed_db(db),\n    ),',
+        '    ("init",): CommandSpec(\n        "init", None, {"--actor": ACTOR_FLAG}, False, "crm init", lambda _a, _act, db: seed_db(db),\n    ),',
+    )
+
+
+def mut_actor_accepted_on_followup_due(src: str) -> str:
+    return replace_once(
+        src,
+        '        {"--as-of": FlagSpec("as_of", parse_timestamp("T23:59:59Z"))},',
+        '        {"--as-of": FlagSpec("as_of", parse_timestamp("T23:59:59Z")), "--actor": ACTOR_FLAG},',
+    )
+
+
+def mut_actor_accepted_on_contact_show(src: str) -> str:
+    return replace_once(
+        src,
+        '        "contact.show", "id", {}, False, "crm contact show <id>", handle_contact_show,',
+        '        "contact.show", "id", {"--actor": ACTOR_FLAG}, False, "crm contact show <id>", handle_contact_show,',
+    )
+
+
+def mut_actor_accepted_on_audit(src: str) -> str:
+    return replace_once(
+        src,
+        '        {"--by": FlagSpec("by", parse_text), "--limit": FlagSpec("limit", parse_limit, default=20)},',
+        '        {"--by": FlagSpec("by", parse_text), "--limit": FlagSpec("limit", parse_limit, default=20), "--actor": ACTOR_FLAG},',
+    )
+
+
+def mut_name_filter_prefix_only(src: str) -> str:
+    return replace_once(
+        src,
+        '            conn.create_function("contains_ci", 2, lambda text, sub: sub.casefold() in text.casefold())',
+        '            conn.create_function("contains_ci", 2, lambda text, sub: text.casefold().startswith(sub.casefold()))',
+    )
+
+
+def mut_blank_email_accepted(src: str) -> str:
+    return replace_once(
+        src,
+        '            "--email": FlagSpec("email", parse_text),',
+        '            "--email": FlagSpec("email", lambda raw, label: check_utf8(raw, label).strip()),',
+    )
+
+
+def mut_relative_db_from_script_dir(src: str) -> str:
+    return replace_once(
+        src,
+        '    return os.path.abspath(env_db) if env_db else os.path.abspath(str(DEFAULT_DB_PATH))',
+        '    return os.path.abspath(str(SCRIPT_DIR / env_db)) if env_db else os.path.abspath(str(DEFAULT_DB_PATH))',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     # 17 round-1 previously-missed mutants
@@ -519,9 +732,32 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("round2-new", "subcommand_help_broken", "preinit.help_subcommand", mut_subcommand_help_broken),
     ("round2-new", "contact_add_created_at_hardcoded", "contact.add", mut_contact_add_created_at_hardcoded),
     ("round2-new", "contact_list_default_limit_500", "default_limit.twenty", mut_contact_list_default_limit_500),
-    ("round2-new", "contact_list_default_limit_7", "contact.list.all", mut_contact_list_default_limit_7),
+    ("round2-new", "contact_list_default_limit_7", "default_limit.twenty", mut_contact_list_default_limit_7),
     ("round2-new", "audit_default_limit_500", "default_limit.twenty", mut_audit_default_limit_500),
     ("round2-new", "audit_default_limit_7", "audit.all", mut_audit_default_limit_7),
+    # 22 round-3 mutants from review-verify-3.txt
+    ("round3-new", "contact_show_followups_id_desc", "contact.show.before_close", mut_contact_show_followups_id_desc),
+    ("round3-new", "contact_show_followups_tiebreak_id_desc", "contact.show.before_close", mut_contact_show_followups_tiebreak_id_desc),
+    ("round3-new", "contact_show_followups_id_asc", "contact.show.before_close", mut_contact_show_followups_id_asc),
+    ("round3-new", "followup_due_tiebreak_id_desc", "followup.due.before_close", mut_followup_due_tiebreak_id_desc),
+    ("round3-new", "note_add_created_at_hardcoded", "note.add.email", mut_note_add_created_at_hardcoded),
+    ("round3-new", "followup_add_created_at_hardcoded", "followup.add.full_timestamp", mut_followup_add_created_at_hardcoded),
+    ("round3-new", "followup_close_closed_at_hardcoded", "followup.close", mut_followup_close_closed_at_hardcoded),
+    ("round3-new", "followup_close_before_created_at", "followup.close", mut_followup_close_before_created_at),
+    ("round3-new", "audit_created_at_hardcoded", "audit.all", mut_audit_created_at_hardcoded),
+    ("round3-new", "reset_audit_created_at_hardcoded", "reset.audit_verify", mut_reset_audit_created_at_hardcoded),
+    ("round3-new", "no_args_prints_help", "preinit.missing_subcommand", mut_no_args_prints_help),
+    ("round3-new", "bare_group_prints_help", "preinit.missing_subcommand", mut_bare_group_prints_help),
+    ("round3-new", "non_int_id_not_found", "guard.invalid_id", mut_non_int_id_not_found),
+    ("round3-new", "zero_id_accepted", "guard.invalid_id", mut_zero_id_accepted),
+    ("round3-new", "extra_positional_ignored", "guard.extra_positional", mut_extra_positional_ignored),
+    ("round3-new", "actor_accepted_on_init", "guard.actor_on_read", mut_actor_accepted_on_init),
+    ("round3-new", "actor_accepted_on_followup_due", "guard.actor_on_read", mut_actor_accepted_on_followup_due),
+    ("round3-new", "actor_accepted_on_contact_show", "guard.actor_on_read", mut_actor_accepted_on_contact_show),
+    ("round3-new", "actor_accepted_on_audit", "guard.actor_on_read", mut_actor_accepted_on_audit),
+    ("round3-new", "name_filter_prefix_only", "contact.list.filter_midstring", mut_name_filter_prefix_only),
+    ("round3-new", "blank_email_accepted", "guard.blank_email", mut_blank_email_accepted),
+    ("round3-new", "relative_db_from_script_dir", "init.relative_db_cwd", mut_relative_db_from_script_dir),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")

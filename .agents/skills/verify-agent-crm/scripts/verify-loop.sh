@@ -19,6 +19,7 @@ fi
 
 RUN_STAMP="$(date -u +%Y%m%dT%H%M%SZ)"
 EVIDENCE_DIR=""
+RAW_WORK_DIR=""
 WORK_DIR=""
 TRANSCRIPT=""
 SUMMARY_JSON=""
@@ -30,22 +31,23 @@ cleanup() {
         wait "$CHILD_PID" 2>/dev/null || true
         CHILD_PID=""
     fi
-    if [ -n "${WORK_DIR:-}" ]; then
-        case "$WORK_DIR" in
+    local target_work="${WORK_DIR:-${RAW_WORK_DIR:-}}"
+    if [ -n "$target_work" ]; then
+        case "$target_work" in
             */verify-agent-crm-work.*)
-                case "$(basename "$WORK_DIR")" in
+                case "$(basename "$target_work")" in
                     verify-agent-crm-work.*)
-                        if [ -d "$WORK_DIR" ]; then
-                            rm -rf "$WORK_DIR"
+                        if [ -d "$target_work" ]; then
+                            rm -rf "$target_work"
                         fi
                         ;;
                     *)
-                        echo "REFUSE: unexpected WORK_DIR, not removing: $WORK_DIR" >&2
+                        echo "REFUSE: unexpected WORK_DIR, not removing: $target_work" >&2
                         ;;
                 esac
                 ;;
             *)
-                echo "REFUSE: unexpected WORK_DIR, not removing: $WORK_DIR" >&2
+                echo "REFUSE: unexpected WORK_DIR, not removing: $target_work" >&2
                 ;;
         esac
     fi
@@ -275,6 +277,7 @@ def run_crm(
     actor_env: Optional[str] = None,
     db_env: Optional[str] = None,
     expect_json: bool = True,
+    cwd: Optional[str] = None,
 ) -> Tuple[int, Any]:
     global active_proc
     env = base_env.copy()
@@ -286,16 +289,20 @@ def run_crm(
         env["AGENT_CRM_ACTOR"] = actor_env
         env_parts.append(f"AGENT_CRM_ACTOR={shlex.quote(actor_env)}")
 
-    cmd = ["./crm", *argv]
+    run_cwd = work_dir if cwd is None else cwd
+    cmd = ["./crm", *argv] if cwd is None else [os.path.join(work_dir, "crm"), *argv]
     entry_point = derive_entry_point(argv)
     prefix = (" ".join(env_parts) + " ") if env_parts else ""
     transcript_lines.append(f"## {step_name} [feature={feature_id}] [entry={entry_point}]")
-    transcript_lines.append(f"$ {prefix}{shlex.join(cmd)}")
+    if cwd is None:
+        transcript_lines.append(f"$ {prefix}{shlex.join(cmd)}")
+    else:
+        transcript_lines.append(f"$ (cd {shlex.quote(run_cwd)} && {prefix}{shlex.join(cmd)})")
     flush_evidence("INCOMPLETE", False, "run did not complete")
 
     proc = subprocess.Popen(
         cmd,
-        cwd=work_dir,
+        cwd=run_cwd,
         env=env,
         stdout=subprocess.PIPE,
         stderr=subprocess.PIPE,
@@ -419,6 +426,14 @@ try:
     check_error(rc, res, 2, "invalid_args", None, current_step)
     record_step(current_step, current_feature, current_entry, True, "unknown subcommand returned command=null and invalid_args")
 
+    current_step, current_feature, current_entry = "preinit.missing_subcommand", "error-unknown-command", "./crm"
+    rc, res = run_crm(current_step, current_feature, [])
+    check_error(rc, res, 2, "invalid_args", None, "no args")
+    for grp in ("contact", "note", "followup"):
+        rc, res = run_crm(current_step, current_feature, [grp])
+        check_error(rc, res, 2, "invalid_args", None, f"bare group {grp}")
+    record_step(current_step, current_feature, current_entry, True, "no-args and bare group commands exited 2 with invalid_args and command=null")
+
     current_step, current_feature, current_entry = "preinit.help_long", "help-exception", "./crm --help"
     rc, help_out = run_crm(current_step, current_feature, ["--help"], expect_json=False)
     check(rc == 0 and help_out.startswith("Usage:"), f"expected Usage text on --help, got rc={rc} out={help_out!r}")
@@ -459,6 +474,32 @@ try:
     check(nested_db.is_file(), f"nested parent dirs DB not created: {nested_db}")
     record_step(current_step, current_feature, current_entry, True, "init created missing parent directories for AGENT_CRM_DB")
 
+    current_step, current_feature, current_entry = "init.relative_db_cwd", "init-parent-dirs", "./crm init"
+    alt_cwd = Path(work_dir) / "alt-cwd"
+    alt_cwd.mkdir()
+    rel_db = os.path.join("rel", "custom.db")
+    expected_rel_db = alt_cwd / "rel" / "custom.db"
+    wrong_script_rel_db = Path(work_dir) / "rel" / "custom.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=rel_db, cwd=str(alt_cwd))
+    check(rc == 0 and res.get("ok") is True and res["data"]["created"] is True, f"relative AGENT_CRM_DB init failed: rc={rc} res={res}")
+    check(expected_rel_db.is_file(), f"relative AGENT_CRM_DB not created under cwd: {expected_rel_db}")
+    check(not wrong_script_rel_db.exists(), f"relative AGENT_CRM_DB resolved from script dir instead of cwd: {wrong_script_rel_db}")
+    check(
+        os.path.realpath(res["data"]["db_path"]) == os.path.realpath(str(expected_rel_db)),
+        f"relative AGENT_CRM_DB db_path mismatch: got {res['data']['db_path']}, expected {expected_rel_db}",
+    )
+    if seed["contacts"]:
+        first_seed_id = seed["contacts"][0]["id"]
+        rc, res_rel_read = run_crm(current_step, current_feature, ["contact", "show", str(first_seed_id)], db_env=rel_db, cwd=str(alt_cwd))
+        check(
+            rc == 0 and res_rel_read.get("ok") is True and res_rel_read["data"]["contact"]["id"] == first_seed_id,
+            f"relative AGENT_CRM_DB read failed: {res_rel_read}",
+        )
+    else:
+        rc, res_rel_read = run_crm(current_step, current_feature, ["audit"], db_env=rel_db, cwd=str(alt_cwd))
+        check(rc == 0 and res_rel_read.get("ok") is True, f"relative AGENT_CRM_DB read failed: {res_rel_read}")
+    record_step(current_step, current_feature, current_entry, True, "relative AGENT_CRM_DB resolved from current working directory instead of script directory")
+
     current_step, current_feature, current_entry = "init.zero_byte", "init-create-and-idempotent", "./crm init"
     zero_db = Path(work_dir) / "zero_byte.db"
     zero_db.write_bytes(b"")
@@ -487,7 +528,9 @@ try:
     check(empty_sqlite.read_bytes() == empty_bytes, "zero-table SQLite file was modified by init")
     record_step(current_step, current_feature, current_entry, True, "init refused non-SQLite and zero-table SQLite files without modifying bytes")
 
-    # Phase 3: Core CRM loop, post-write init idempotency, decoy org, 2 notes, 2 follow-ups, boundary checks.
+    # Phase 3: Core CRM loop, post-write init idempotency, decoy org, 2 notes, 3 follow-ups for (due_at, id), boundary checks.
+    audit_windows: Dict[int, Tuple[datetime, datetime]] = {}
+
     current_step, current_feature, current_entry = "contact.add", "contact-add", "./crm contact add"
     before_add = datetime.now(timezone.utc)
     rc, res = run_crm(
@@ -506,6 +549,7 @@ try:
     check(contact["email"] == "ada@example.com", f"email was not trimmed: {contact}")
     check_utc_recent(contact["created_at"], before_add, after_add, "contact.created_at")
     check(res["data"]["audit_id"] == 1, f"expected audit_id=1, got {res['data']}")
+    audit_windows[1] = (before_add, after_add)
     record_step(current_step, current_feature, current_entry, True, f"created trimmed contact id={contact_id} with current created_at, audit_id=1")
 
     current_step, current_feature, current_entry = "init.idempotent", "init-create-and-idempotent", "./crm init"
@@ -524,103 +568,151 @@ try:
     record_step(current_step, current_feature, current_entry, True, f"post-write init returned created=false and preserved added contact id={contact_id} and audit_entries=1")
 
     current_step, current_feature, current_entry = "contact.add.duplicates", "contact-add-duplicates", "./crm contact add"
+    before_org1 = datetime.now(timezone.utc)
     rc, res1 = run_crm(
         current_step, current_feature,
         ["contact", "add", "--kind", "organization", "--name", "100% Real_Corp"],
         actor_env="outreach-agent",
     )
+    after_org1 = datetime.now(timezone.utc)
     check(rc == 0 and res1.get("ok") is True, f"first org add failed: {res1}")
     org1 = res1["data"]["contact"]
     check(org1["email"] is None and res1["data"]["audit_id"] == 2, f"unexpected org1: {res1}")
+    check_utc_recent(org1["created_at"], before_org1, after_org1, "org1.created_at")
+    audit_windows[2] = (before_org1, after_org1)
+    before_org2 = datetime.now(timezone.utc)
     rc, res2 = run_crm(
         current_step, current_feature,
         ["contact", "add", "--kind", "organization", "--name", "100% Real_Corp"],
         actor_env="outreach-agent",
     )
+    after_org2 = datetime.now(timezone.utc)
     check(rc == 0 and res2.get("ok") is True, f"second org add failed: {res2}")
     org2 = res2["data"]["contact"]
     check(org2["id"] > org1["id"] and org2["email"] is None and res2["data"]["audit_id"] == 3, f"unexpected org2: {res2}")
+    check_utc_recent(org2["created_at"], before_org2, after_org2, "org2.created_at")
+    audit_windows[3] = (before_org2, after_org2)
+    before_decoy = datetime.now(timezone.utc)
     rc, res_decoy = run_crm(
         current_step, current_feature,
         ["contact", "add", "--kind", "organization", "--name", "100x RealXCorp"],
         actor_env="outreach-agent",
     )
+    after_decoy = datetime.now(timezone.utc)
     check(rc == 0 and res_decoy.get("ok") is True, f"decoy org add failed: {res_decoy}")
     decoy_org = res_decoy["data"]["contact"]
     check(decoy_org["id"] > org2["id"] and decoy_org["email"] is None and res_decoy["data"]["audit_id"] == 4, f"unexpected decoy_org: {res_decoy}")
+    check_utc_recent(decoy_org["created_at"], before_decoy, after_decoy, "decoy_org.created_at")
+    audit_windows[4] = (before_decoy, after_decoy)
     record_step(current_step, current_feature, current_entry, True, f"created duplicate orgs ids=[{org1['id']}, {org2['id']}] and LIKE decoy id={decoy_org['id']} with email=null")
 
     current_step, current_feature, current_entry = "note.add.email", "note-add-channel", "./crm note add"
+    before_note1 = datetime.now(timezone.utc)
     rc, res = run_crm(
         current_step,
         current_feature,
         ["note", "add", "--contact", str(contact_id), "--channel", "email", "--body", "  Sent v1 project scope.  "],
         actor_env="outreach-agent",
     )
+    after_note1 = datetime.now(timezone.utc)
     check(rc == 0 and res.get("ok") is True and res.get("command") == "note.add", f"note add failed: {res}")
     note1 = res["data"]["note"]
     note1_id = note1["id"]
     check(isinstance(note1_id, int) and note1_id > 0, f"invalid note id: {note1_id!r}")
     check(note1["contact_id"] == contact_id and note1["channel"] == "email", f"unexpected note1: {note1}")
     check(note1["body"] == "Sent v1 project scope.", f"note body not trimmed: {note1}")
-    check_utc(note1["created_at"], "note1.created_at")
+    check_utc_recent(note1["created_at"], before_note1, after_note1, "note1.created_at")
     check(res["data"]["audit_id"] == 5, f"expected audit_id=5, got {res['data']}")
+    audit_windows[5] = (before_note1, after_note1)
     record_step(current_step, current_feature, current_entry, True, f"created email note id={note1_id} on contact id={contact_id}")
 
     current_step, current_feature, current_entry = "note.add.default", "note-add-default", "./crm note add"
+    before_note2 = datetime.now(timezone.utc)
     rc, res = run_crm(
         current_step,
         current_feature,
         ["note", "add", "--contact", str(contact_id), "--body", "Follow-up call prep."],
         actor_env="outreach-agent",
     )
+    after_note2 = datetime.now(timezone.utc)
     check(rc == 0 and res.get("ok") is True and res.get("command") == "note.add", f"default note add failed: {res}")
     note2 = res["data"]["note"]
     note2_id = note2["id"]
     check(note2_id > note1_id and note2["channel"] == "note" and note2["body"] == "Follow-up call prep.", f"unexpected note2: {note2}")
-    check_utc(note2["created_at"], "note2.created_at")
+    check_utc_recent(note2["created_at"], before_note2, after_note2, "note2.created_at")
     check(res["data"]["audit_id"] == 6, f"expected audit_id=6, got {res['data']}")
+    audit_windows[6] = (before_note2, after_note2)
     record_step(current_step, current_feature, current_entry, True, f"created default-channel note id={note2_id} on contact id={contact_id}")
 
-    current_step, current_feature, current_entry = "followup.add", "followup-add", "./crm followup add"
-    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
-    rc, res = run_crm(
-        current_step,
-        current_feature,
-        ["followup", "add", "--contact", str(contact_id), "--summary", "  Review scope reply  ", "--due", today_utc],
-        actor_env="outreach-agent",
-    )
-    check(rc == 0 and res.get("ok") is True and res.get("command") == "followup.add", f"followup add failed: {res}")
-    followup = res["data"]["followup"]
-    followup_id = followup["id"]
-    check(isinstance(followup_id, int) and followup_id > 0, f"invalid followup id: {followup_id!r}")
-    check(followup["contact_id"] == contact_id, f"followup contact_id mismatch: {followup}")
-    check(followup["summary"] == "Review scope reply", f"followup summary not trimmed: {followup}")
-    check(followup["due_at"] == f"{today_utc}T00:00:00Z", f"unexpected due_at: {followup}")
-    check(followup["status"] == "open" and followup["closed_at"] is None, f"unexpected followup status: {followup}")
-    check_utc(followup["created_at"], "followup.created_at")
-    check(res["data"]["audit_id"] == 7, f"expected audit_id=7, got {res['data']}")
-    record_step(current_step, current_feature, current_entry, True, f"created date-only followup id={followup_id} due {followup['due_at']}")
-
+    # Create 3 follow-ups on contact_id to verify full (due_at ASC, id ASC) ordering:
+    # - followup_early1 (lowest id, earlier due_at) and followup (middle id, today due_at): id order == due_at order
+    # - followup (middle id, today due_at) and followup_early2 (highest id, earlier due_at): id order opposite to due_at order
+    # - followup_early1 and followup_early2 share due_at: tests id ASC tie-break
     current_step, current_feature, current_entry = "followup.add.full_timestamp", "followup-add", "./crm followup add"
     probe_due_ts = "2025-03-15T14:30:00Z"
+    before_fup1 = datetime.now(timezone.utc)
     rc, res = run_crm(
         current_step,
         current_feature,
         ["followup", "add", "--contact", str(contact_id), "--summary", "Check exact boundary", "--due", probe_due_ts],
         actor_env="  outreach-agent  ",
     )
+    after_fup1 = datetime.now(timezone.utc)
     check(rc == 0 and res.get("ok") is True and res.get("command") == "followup.add", f"full-timestamp followup add failed: {res}")
-    followup2 = res["data"]["followup"]
-    followup2_id = followup2["id"]
-    check(followup2_id > followup_id, f"expected followup2 id > {followup_id}, got {followup2_id}")
-    check(followup2["due_at"] == probe_due_ts, f"full-timestamp --due was altered: got {followup2['due_at']!r}, expected {probe_due_ts!r}")
-    check(followup2["status"] == "open" and followup2["closed_at"] is None, f"unexpected followup2 status: {followup2}")
-    check_utc(followup2["created_at"], "followup2.created_at")
-    check(res["data"]["audit_id"] == 8, f"expected audit_id=8, got {res['data']}")
-    record_step(current_step, current_feature, current_entry, True, f"created full-timestamp followup id={followup2_id} due {probe_due_ts}")
+    followup_early1 = res["data"]["followup"]
+    followup_early1_id = followup_early1["id"]
+    check(isinstance(followup_early1_id, int) and followup_early1_id > 0, f"invalid followup_early1 id: {followup_early1_id!r}")
+    check(followup_early1["due_at"] == probe_due_ts, f"full-timestamp --due was altered: got {followup_early1['due_at']!r}, expected {probe_due_ts!r}")
+    check(followup_early1["status"] == "open" and followup_early1["closed_at"] is None, f"unexpected followup_early1 status: {followup_early1}")
+    check_utc_recent(followup_early1["created_at"], before_fup1, after_fup1, "followup_early1.created_at")
+    check(res["data"]["audit_id"] == 7, f"expected audit_id=7, got {res['data']}")
+    audit_windows[7] = (before_fup1, after_fup1)
+    record_step(current_step, current_feature, current_entry, True, f"created full-timestamp followup id={followup_early1_id} due {probe_due_ts}")
 
-    all_followups_open = list(seed["followups"]) + [followup, followup2]
+    current_step, current_feature, current_entry = "followup.add", "followup-add", "./crm followup add"
+    today_utc = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    before_fup2 = datetime.now(timezone.utc)
+    rc, res = run_crm(
+        current_step,
+        current_feature,
+        ["followup", "add", "--contact", str(contact_id), "--summary", "  Review scope reply  ", "--due", today_utc],
+        actor_env="outreach-agent",
+    )
+    after_fup2 = datetime.now(timezone.utc)
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "followup.add", f"followup add failed: {res}")
+    followup = res["data"]["followup"]
+    followup_id = followup["id"]
+    check(followup_id > followup_early1_id, f"expected followup id > {followup_early1_id}, got {followup_id}")
+    check(followup["contact_id"] == contact_id, f"followup contact_id mismatch: {followup}")
+    check(followup["summary"] == "Review scope reply", f"followup summary not trimmed: {followup}")
+    check(followup["due_at"] == f"{today_utc}T00:00:00Z", f"unexpected due_at: {followup}")
+    check(followup["status"] == "open" and followup["closed_at"] is None, f"unexpected followup status: {followup}")
+    followup_created_dt = check_utc_recent(followup["created_at"], before_fup2, after_fup2, "followup.created_at")
+    check(res["data"]["audit_id"] == 8, f"expected audit_id=8, got {res['data']}")
+    audit_windows[8] = (before_fup2, after_fup2)
+    record_step(current_step, current_feature, current_entry, True, f"created date-only followup id={followup_id} due {followup['due_at']}")
+
+    current_step, current_feature, current_entry = "followup.add.tiebreak", "followup-add", "./crm followup add"
+    before_fup3 = datetime.now(timezone.utc)
+    rc, res = run_crm(
+        current_step,
+        current_feature,
+        ["followup", "add", "--contact", str(contact_id), "--summary", "Tie-break same due_at", "--due", probe_due_ts],
+        actor_env="outreach-agent",
+    )
+    after_fup3 = datetime.now(timezone.utc)
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "followup.add", f"tiebreak followup add failed: {res}")
+    followup_early2 = res["data"]["followup"]
+    followup_early2_id = followup_early2["id"]
+    check(followup_early2_id > followup_id, f"expected followup_early2 id > {followup_id}, got {followup_early2_id}")
+    check(followup_early2["due_at"] == probe_due_ts, f"tiebreak --due mismatch: {followup_early2}")
+    check(followup_early2["status"] == "open" and followup_early2["closed_at"] is None, f"unexpected followup_early2 status: {followup_early2}")
+    check_utc_recent(followup_early2["created_at"], before_fup3, after_fup3, "followup_early2.created_at")
+    check(res["data"]["audit_id"] == 9, f"expected audit_id=9, got {res['data']}")
+    audit_windows[9] = (before_fup3, after_fup3)
+    record_step(current_step, current_feature, current_entry, True, f"created tie-break followup id={followup_early2_id} sharing due_at={probe_due_ts} with id={followup_early1_id}")
+
+    all_followups_open = list(seed["followups"]) + [followup_early1, followup, followup_early2]
 
     def expected_due_ids_at(cutoff_ts: str, followups_pool: List[Dict[str, Any]]) -> List[int]:
         matching = [f for f in followups_pool if f["status"] == "open" and f["due_at"] <= cutoff_ts]
@@ -638,13 +730,20 @@ try:
     due_ids = [item["id"] for item in due_items]
     expected_due_before_close = expected_due_ids_at(as_of, all_followups_open)
     check(due_ids == expected_due_before_close, f"due list mismatch: got {due_ids}, expected {expected_due_before_close}")
-    check(followup_id in due_ids and followup2_id in due_ids, f"new followups missing from due list: {due_ids}")
+    check(
+        followup_early1_id in due_ids and followup_early2_id in due_ids and followup_id in due_ids,
+        f"new followups missing from due list: {due_ids}",
+    )
+    check(
+        due_ids.index(followup_early1_id) < due_ids.index(followup_early2_id) < due_ids.index(followup_id),
+        f"due list did not preserve (due_at ASC, id ASC) for probe followups: {due_ids}",
+    )
     new_due_item = next(item for item in due_items if item["id"] == followup_id)
     check(
         new_due_item["contact"] == {"id": contact_id, "kind": "person", "name": "Ada Lovelace"},
         f"embedded contact mismatch in due list: {new_due_item}",
     )
-    record_step(current_step, current_feature, current_entry, True, f"due list verified against UTC clock (as_of={as_of}, ids={due_ids})")
+    record_step(current_step, current_feature, current_entry, True, f"due list verified (due_at, id) ascending against UTC clock (as_of={as_of}, ids={due_ids})")
 
     current_step, current_feature, current_entry = "followup.due.date_only_as_of", "followup-due", "./crm followup due"
     rc, res = run_crm(current_step, current_feature, ["followup", "due", "--as-of", "2025-03-15"])
@@ -653,7 +752,7 @@ try:
     cutoff_ids = [item["id"] for item in res["data"]["followups"]]
     expected_date_cutoff = expected_due_ids_at("2025-03-15T23:59:59Z", all_followups_open)
     check(cutoff_ids == expected_date_cutoff, f"date-only --as-of IDs mismatch: got {cutoff_ids}, expected {expected_date_cutoff}")
-    check(followup2_id in cutoff_ids, f"followup2 ({probe_due_ts}) missing from date-only --as-of 2025-03-15: {cutoff_ids}")
+    check(followup_early1_id in cutoff_ids and followup_early2_id in cutoff_ids, f"probe followups ({probe_due_ts}) missing from date-only --as-of 2025-03-15: {cutoff_ids}")
     record_step(current_step, current_feature, current_entry, True, f"date-only --as-of normalized to 23:59:59Z and matched seed-derived IDs {cutoff_ids}")
 
     current_step, current_feature, current_entry = "followup.due.exact_boundary", "followup-due", "./crm followup due"
@@ -662,14 +761,20 @@ try:
     check(res_eq["data"]["as_of"] == probe_due_ts, f"full-timestamp --as-of altered: got {res_eq['data']['as_of']!r}, expected {probe_due_ts!r}")
     eq_ids = [item["id"] for item in res_eq["data"]["followups"]]
     expected_eq_ids = expected_due_ids_at(probe_due_ts, all_followups_open)
-    check(eq_ids == expected_eq_ids and followup2_id in eq_ids, f"due_at == as_of boundary failed: got {eq_ids}, expected {expected_eq_ids}")
+    check(
+        eq_ids == expected_eq_ids and followup_early1_id in eq_ids and followup_early2_id in eq_ids,
+        f"due_at == as_of boundary failed: got {eq_ids}, expected {expected_eq_ids}",
+    )
     one_sec_before = "2025-03-15T14:29:59Z"
     rc, res_lt = run_crm(current_step, current_feature, ["followup", "due", "--as-of", one_sec_before])
     check(rc == 0 and res_lt.get("ok") is True, f"pre-boundary --as-of failed: {res_lt}")
     check(res_lt["data"]["as_of"] == one_sec_before, f"full-timestamp --as-of altered: got {res_lt['data']['as_of']!r}, expected {one_sec_before!r}")
     lt_ids = [item["id"] for item in res_lt["data"]["followups"]]
     expected_lt_ids = expected_due_ids_at(one_sec_before, all_followups_open)
-    check(lt_ids == expected_lt_ids and followup2_id not in lt_ids, f"due_at > as_of leaked into results: got {lt_ids}, expected {expected_lt_ids}")
+    check(
+        lt_ids == expected_lt_ids and followup_early1_id not in lt_ids and followup_early2_id not in lt_ids,
+        f"due_at > as_of leaked into results: got {lt_ids}, expected {expected_lt_ids}",
+    )
     record_step(current_step, current_feature, current_entry, True, f"full-timestamp --as-of preserved exact timestamp and included due_at == as_of ({probe_due_ts}) while excluding +1s")
 
     current_step, current_feature, current_entry = "contact.show.before_close", "contact-show", "./crm contact show"
@@ -678,32 +783,36 @@ try:
     check(res["data"]["contact"] == contact, f"contact show record mismatch: {res['data']['contact']}")
     check([n["id"] for n in res["data"]["notes"]] == [note1_id, note2_id], f"notes not ordered ascending [{note1_id}, {note2_id}]: {res['data']['notes']}")
     check(
-        [f["id"] for f in res["data"]["followups"]] == [followup2_id, followup_id],
-        f"followups not ordered by (due_at ASC, id ASC) [{followup2_id}, {followup_id}]: {res['data']['followups']}",
+        [f["id"] for f in res["data"]["followups"]] == [followup_early1_id, followup_early2_id, followup_id],
+        f"followups not ordered by (due_at ASC, id ASC) [{followup_early1_id}, {followup_early2_id}, {followup_id}]: {res['data']['followups']}",
     )
     check(all(f["status"] == "open" for f in res["data"]["followups"]), f"expected open followups before close: {res['data']['followups']}")
-    record_step(current_step, current_feature, current_entry, True, f"contact id={contact_id} shows ascending notes [{note1_id}, {note2_id}] and due_at-ascending followups [{followup2_id}, {followup_id}]")
+    record_step(current_step, current_feature, current_entry, True, f"contact id={contact_id} shows ascending notes [{note1_id}, {note2_id}] and (due_at, id)-ascending followups [{followup_early1_id}, {followup_early2_id}, {followup_id}]")
 
     current_step, current_feature, current_entry = "followup.close", "followup-close", "./crm followup close"
+    before_close = datetime.now(timezone.utc)
     rc, res = run_crm(
         current_step,
         current_feature,
         ["followup", "close", str(followup_id), "--actor", "  triage-agent  "],
         actor_env="outreach-agent",
     )
+    after_close = datetime.now(timezone.utc)
     check(rc == 0 and res.get("ok") is True and res.get("command") == "followup.close", f"followup close failed: {res}")
     closed_followup = res["data"]["followup"]
     check(closed_followup["id"] == followup_id and closed_followup["status"] == "closed", f"unexpected closed followup: {closed_followup}")
-    check_utc(closed_followup["closed_at"], "followup.closed_at")
-    check(res["data"]["audit_id"] == 9, f"expected audit_id=9, got {res['data']}")
+    closed_dt = check_utc_recent(closed_followup["closed_at"], before_close, after_close, "followup.closed_at")
+    check(closed_dt >= followup_created_dt, f"followup.closed_at ({closed_followup['closed_at']}) < created_at ({followup['created_at']})")
+    check(res["data"]["audit_id"] == 10, f"expected audit_id=10, got {res['data']}")
+    audit_windows[10] = (before_close, after_close)
     closed_at = closed_followup["closed_at"]
-    record_step(current_step, current_feature, current_entry, True, f"closed followup id={followup_id} at {closed_at} with padded --actor override")
+    record_step(current_step, current_feature, current_entry, True, f"closed followup id={followup_id} at {closed_at} (>= created_at) with padded --actor override")
 
     current_step, current_feature, current_entry = "followup.due.after_close", "followup-due", "./crm followup due"
     rc, res = run_crm(current_step, current_feature, ["followup", "due"])
     check(rc == 0 and res.get("ok") is True, f"followup due after close failed: {res}")
     due_after_ids = [item["id"] for item in res["data"]["followups"]]
-    expected_after_close = expected_due_ids_at(res["data"]["as_of"], list(seed["followups"]) + [followup2])
+    expected_after_close = expected_due_ids_at(res["data"]["as_of"], list(seed["followups"]) + [followup_early1, followup_early2])
     check(followup_id not in due_after_ids, f"closed followup id={followup_id} still in due list: {due_after_ids}")
     check(due_after_ids == expected_after_close, f"due list after close mismatch: got {due_after_ids}, expected {expected_after_close}")
     record_step(current_step, current_feature, current_entry, True, f"closed followup id={followup_id} removed from due list")
@@ -713,10 +822,11 @@ try:
     check(rc == 0 and res.get("ok") is True, f"contact show after close failed: {res}")
     persisted_followups = res["data"]["followups"]
     check(
-        [f["id"] for f in persisted_followups] == [followup2_id, followup_id]
+        [f["id"] for f in persisted_followups] == [followup_early1_id, followup_early2_id, followup_id]
         and persisted_followups[0]["status"] == "open"
-        and persisted_followups[1]["status"] == "closed"
-        and persisted_followups[1]["closed_at"] == closed_at,
+        and persisted_followups[1]["status"] == "open"
+        and persisted_followups[2]["status"] == "closed"
+        and persisted_followups[2]["closed_at"] == closed_at,
         f"followup close did not persist in DB: {persisted_followups}",
     )
     record_step(current_step, current_feature, current_entry, True, f"contact show confirmed persisted status=closed and closed_at={closed_at}")
@@ -730,9 +840,9 @@ try:
     check_error(rc, res, 1, "already_closed", "followup.close", current_step)
     record_step(current_step, current_feature, current_entry, True, "closing an already-closed followup returned exit 1 and already_closed")
 
-    # Phase 4: List and filter checks (with LIKE decoy exclusion and seed-derived limit IDs).
+    # Phase 4: List and filter checks (full list via --limit 500, LIKE decoy exclusion, mid-string probe, seed-derived limit IDs).
     current_step, current_feature, current_entry = "contact.list.all", "contact-list", "./crm contact list"
-    rc, res = run_crm(current_step, current_feature, ["contact", "list"])
+    rc, res = run_crm(current_step, current_feature, ["contact", "list", "--limit", "500"])
     check(rc == 0 and res.get("ok") is True and res.get("command") == "contact.list", f"contact list failed: {res}")
     all_contacts = res["data"]["contacts"]
     all_ids = [c["id"] for c in all_contacts]
@@ -740,7 +850,7 @@ try:
     check(all_ids == sorted(all_ids), f"contact list not sorted ascending: {all_ids}")
     for cid in (contact_id, org1["id"], org2["id"], decoy_org["id"]):
         check(cid in all_ids, f"added contact id={cid} missing from contact list: {all_ids}")
-    record_step(current_step, current_feature, current_entry, True, f"contact list returned {len(all_contacts)} contacts in ascending id order")
+    record_step(current_step, current_feature, current_entry, True, f"contact list --limit 500 returned {len(all_contacts)} contacts in ascending id order")
 
     current_step, current_feature, current_entry = "contact.list.filter", "contact-list", "./crm contact list"
     rc, res = run_crm(current_step, current_feature, ["contact", "list", "--name", "100% real_"])
@@ -749,6 +859,18 @@ try:
     filtered_ids = [c["id"] for c in filtered_contacts]
     check(filtered_ids == [org1["id"], org2["id"]] and decoy_org["id"] not in filtered_ids, f"literal substring filter mismatch (decoy id={decoy_org['id']}): {filtered_contacts}")
     record_step(current_step, current_feature, current_entry, True, f"contact list --name matched literal % and _ case-insensitively and excluded decoy id={decoy_org['id']} ('100x RealXCorp')")
+
+    current_step, current_feature, current_entry = "contact.list.filter_midstring", "contact-list", "./crm contact list"
+    rc, res = run_crm(current_step, current_feature, ["contact", "list", "--name", "lovelace", "--limit", "500"])
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "contact.list", f"mid-string filter failed: {res}")
+    expected_mid_ids = [c["id"] for c in all_contacts if "lovelace" in c["name"].casefold()]
+    mid_ids = [c["id"] for c in res["data"]["contacts"]]
+    check(mid_ids == expected_mid_ids and contact_id in mid_ids, f"mid-string --name 'lovelace' mismatch: got {mid_ids}, expected {expected_mid_ids}")
+    rc, res_mid_org = run_crm(current_step, current_feature, ["contact", "list", "--name", "real_c", "--limit", "500"])
+    check(rc == 0 and res_mid_org.get("ok") is True, f"mid-string org filter failed: {res_mid_org}")
+    mid_org_ids = [c["id"] for c in res_mid_org["data"]["contacts"]]
+    check(mid_org_ids == [org1["id"], org2["id"]] and decoy_org["id"] not in mid_org_ids, f"mid-string --name 'real_c' mismatch: {mid_org_ids}")
+    record_step(current_step, current_feature, current_entry, True, f"mid-string --name probes ('lovelace', 'real_c') matched non-prefix substrings")
 
     current_step, current_feature, current_entry = "contact.list.limit", "contact-list", "./crm contact list"
     rc, res = run_crm(current_step, current_feature, ["contact", "list", "--limit", "2"])
@@ -759,7 +881,7 @@ try:
 
     # Phase 5: Error envelopes and guard checks on initialized DB.
     missing_contact_id = max(all_ids, default=0) + 9000
-    missing_followup_id = max([f["id"] for f in seed["followups"]] + [followup_id, followup2_id], default=0) + 9000
+    missing_followup_id = max([f["id"] for f in seed["followups"]] + [followup_early1_id, followup_id, followup_early2_id], default=0) + 9000
 
     current_step, current_feature, current_entry = "guard.missing_actor", "error-exit-mapping", "./crm contact add"
     rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "No Actor"])
@@ -792,6 +914,49 @@ try:
     )
     check_error(rc, res, 2, "invalid_args", "contact.add", current_step)
     record_step(current_step, current_feature, current_entry, True, "invalid --kind exited 2 with invalid_args")
+
+    current_step, current_feature, current_entry = "guard.blank_email", "contact-add", "./crm contact add"
+    rc, res = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "Blank Email", "--email", "   "],
+        actor_env="outreach-agent",
+    )
+    check_error(rc, res, 2, "invalid_args", "contact.add", "whitespace --email")
+    rc, res = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "Empty Email", "--email", ""],
+        actor_env="outreach-agent",
+    )
+    check_error(rc, res, 2, "invalid_args", "contact.add", "empty --email")
+    record_step(current_step, current_feature, current_entry, True, "blank and empty --email exited 2 with invalid_args")
+
+    current_step, current_feature, current_entry = "guard.invalid_id", "error-exit-mapping", "./crm contact show"
+    rc, res = run_crm(current_step, current_feature, ["contact", "show", "abc"])
+    check_error(rc, res, 2, "invalid_args", "contact.show", "contact show abc")
+    rc, res = run_crm(current_step, current_feature, ["contact", "show", "0"])
+    check_error(rc, res, 2, "invalid_args", "contact.show", "contact show 0")
+    rc, res = run_crm(current_step, current_feature, ["contact", "show", "-1"])
+    check_error(rc, res, 2, "invalid_args", "contact.show", "contact show -1")
+    rc, res = run_crm(
+        current_step, current_feature,
+        ["note", "add", "--contact", "0", "--body", "Zero id"],
+        actor_env="outreach-agent",
+    )
+    check_error(rc, res, 2, "invalid_args", "note.add", "note add --contact 0")
+    rc, res = run_crm(current_step, current_feature, ["followup", "close", "abc", "--actor", "triage-agent"])
+    check_error(rc, res, 2, "invalid_args", "followup.close", "followup close abc")
+    rc, res = run_crm(current_step, current_feature, ["followup", "close", "0", "--actor", "triage-agent"])
+    check_error(rc, res, 2, "invalid_args", "followup.close", "followup close 0")
+    record_step(current_step, current_feature, current_entry, True, "non-integer, zero, and negative IDs exited 2 with invalid_args")
+
+    current_step, current_feature, current_entry = "guard.extra_positional", "error-flag-strictness", "./crm contact show"
+    rc, res = run_crm(current_step, current_feature, ["contact", "show", str(contact_id), "extra"])
+    check_error(rc, res, 2, "invalid_args", "contact.show", "contact show extra positional")
+    rc, res = run_crm(current_step, current_feature, ["contact", "list", "extra"])
+    check_error(rc, res, 2, "invalid_args", "contact.list", "contact list extra positional")
+    rc, res = run_crm(current_step, current_feature, ["followup", "close", str(followup_id), "extra", "--actor", "triage-agent"])
+    check_error(rc, res, 2, "invalid_args", "followup.close", "followup close extra positional")
+    record_step(current_step, current_feature, current_entry, True, "extra positional arguments exited 2 with invalid_args")
 
     current_step, current_feature, current_entry = "guard.invalid_channel", "note-add-channel", "./crm note add"
     rc, res = run_crm(
@@ -862,9 +1027,16 @@ try:
     record_step(current_step, current_feature, current_entry, True, "--flag=value syntax exited 2 with invalid_args")
 
     current_step, current_feature, current_entry = "guard.actor_on_read", "error-flag-strictness", "./crm contact list"
-    rc, res = run_crm(current_step, current_feature, ["contact", "list", "--actor", "a"])
-    check_error(rc, res, 2, "invalid_args", "contact.list", current_step)
-    record_step(current_step, current_feature, current_entry, True, "--actor on read command exited 2 with invalid_args")
+    for label, argv, expected_cmd in (
+        ("contact list --actor", ["contact", "list", "--actor", "a"], "contact.list"),
+        ("contact show --actor", ["contact", "show", str(contact_id), "--actor", "a"], "contact.show"),
+        ("followup due --actor", ["followup", "due", "--actor", "a"], "followup.due"),
+        ("audit --actor", ["audit", "--actor", "a"], "audit"),
+        ("init --actor", ["init", "--actor", "a"], "init"),
+    ):
+        rc, res = run_crm(current_step, current_feature, argv)
+        check_error(rc, res, 2, "invalid_args", expected_cmd, label)
+    record_step(current_step, current_feature, current_entry, True, "--actor rejected with exit 2 and invalid_args on all read commands and init")
 
     current_step, current_feature, current_entry = "guard.limit_bounds", "error-exit-mapping", "./crm contact list"
     rc, res = run_crm(current_step, current_feature, ["contact", "list", "--limit", "501"])
@@ -875,17 +1047,18 @@ try:
     check_error(rc, res, 2, "invalid_args", "audit", "audit --limit 501")
     record_step(current_step, current_feature, current_entry, True, "out-of-range --limit (0, 501) exited 2 with invalid_args")
 
-    # Phase 6: Audit trail verification (trimmed actors, changes payloads, zero failed-write entries, --by exact match, --limit).
+    # Phase 6: Audit trail verification (trimmed actors, changes payloads, clock-checked timestamps, zero failed-write entries, --by exact match, --limit).
     current_step, current_feature, current_entry = "audit.all", "audit-write-attribution", "./crm audit"
     rc, res = run_crm(current_step, current_feature, ["audit"])
     check(rc == 0 and res.get("ok") is True and res.get("command") == "audit", f"audit failed: {res}")
     entries = res["data"]["entries"]
-    check(len(entries) == 9, f"expected exactly 9 audit entries (0 from failed writes), got {len(entries)}: {entries}")
-    check([e["id"] for e in entries] == [9, 8, 7, 6, 5, 4, 3, 2, 1], f"audit entries not newest-first [9..1]: {entries}")
+    check(len(entries) == 10, f"expected exactly 10 audit entries (0 from failed writes), got {len(entries)}: {entries}")
+    check([e["id"] for e in entries] == [10, 9, 8, 7, 6, 5, 4, 3, 2, 1], f"audit entries not newest-first [10..1]: {entries}")
     expected_audit = [
         ("triage-agent", "followup.close", "followup", followup_id, {"status": {"from": "open", "to": "closed"}, "closed_at": {"from": None, "to": closed_at}}),
-        ("outreach-agent", "followup.add", "followup", followup2_id, followup2),
+        ("outreach-agent", "followup.add", "followup", followup_early2_id, followup_early2),
         ("outreach-agent", "followup.add", "followup", followup_id, followup),
+        ("outreach-agent", "followup.add", "followup", followup_early1_id, followup_early1),
         ("outreach-agent", "note.add", "note", note2_id, note2),
         ("outreach-agent", "note.add", "note", note1_id, note1),
         ("outreach-agent", "contact.add", "contact", decoy_org["id"], decoy_org),
@@ -899,8 +1072,9 @@ try:
         check(entry["entity_type"] == exp_type, f"audit entity_type mismatch: {entry}")
         check(entry["entity_id"] == exp_id, f"audit entity_id mismatch: {entry}")
         check(entry["changes"] == exp_changes, f"audit changes mismatch for {exp_action}: got {entry['changes']!r}, expected {exp_changes!r}")
-        check_utc(entry["created_at"], f"audit[{entry['id']}].created_at")
-    record_step(current_step, current_feature, current_entry, True, "verified 9 audit entries with trimmed actors, entity IDs, changes payloads, and zero failed-write entries")
+        win_before, win_after = audit_windows[entry["id"]]
+        check_utc_recent(entry["created_at"], win_before, win_after, f"audit[{entry['id']}].created_at")
+    record_step(current_step, current_feature, current_entry, True, "verified 10 audit entries with trimmed actors, entity IDs, changes payloads, current UTC timestamps, and zero failed-write entries")
 
     current_step, current_feature, current_entry = "audit.by_exact", "audit-filter-and-limit", "./crm audit"
     rc, res = run_crm(current_step, current_feature, ["audit", "--by", "  triage-agent  "])
@@ -921,8 +1095,8 @@ try:
     current_step, current_feature, current_entry = "audit.limit", "audit-filter-and-limit", "./crm audit"
     rc, res = run_crm(current_step, current_feature, ["audit", "--limit", "2"])
     check(rc == 0 and res.get("ok") is True, f"audit --limit 2 failed: {res}")
-    check([e["id"] for e in res["data"]["entries"]] == [9, 8], f"audit --limit 2 mismatch: {res['data']['entries']}")
-    record_step(current_step, current_feature, current_entry, True, "audit --limit 2 returned IDs [9, 8]")
+    check([e["id"] for e in res["data"]["entries"]] == [10, 9], f"audit --limit 2 mismatch: {res['data']['entries']}")
+    record_step(current_step, current_feature, current_entry, True, "audit --limit 2 returned IDs [10, 9]")
 
     # Phase 6b: Default --limit 20 verification on both contact list and audit (>20 rows in DB).
     current_step, current_feature, current_entry = "default_limit.twenty", "contact-list", "./crm contact list"
@@ -964,7 +1138,9 @@ try:
     record_step(current_step, current_feature, current_entry, True, "contact remained intact after rejected reset calls")
 
     current_step, current_feature, current_entry = "reset.execute", "reset-wipe-and-audit", "./crm reset"
+    before_reset = datetime.now(timezone.utc)
     rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"])
+    after_reset = datetime.now(timezone.utc)
     check(rc == 0 and res.get("ok") is True and res.get("command") == "reset", f"reset failed: {res}")
     reset_data = res["data"]
     for key, count in expected_seed_counts.items():
@@ -1002,7 +1178,8 @@ try:
         and re0["changes"] == expected_seed_counts,
         f"unexpected reset audit entry: {re0}",
     )
-    record_step(current_step, current_feature, current_entry, True, "audit after reset contains only the reset database entry")
+    check_utc_recent(re0["created_at"], before_reset, after_reset, "reset.audit.created_at")
+    record_step(current_step, current_feature, current_entry, True, "audit after reset contains only the reset database entry with current UTC timestamp")
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"

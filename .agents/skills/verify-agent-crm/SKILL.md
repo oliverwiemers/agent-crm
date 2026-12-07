@@ -23,15 +23,19 @@ case "$WORK_DIR" in
   */verify-agent-crm-work.*) ;;
   *) echo "Refusing unexpected WORK_DIR: $WORK_DIR" >&2; unset WORK_DIR; return 1 2>/dev/null || exit 1 ;;
 esac
-if [ -n "${VERIFY_EVIDENCE_DIR:-}" ]; then
-  mkdir -p "$VERIFY_EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
-  RAW_EVIDENCE_DIR="$(mktemp -d "$VERIFY_EVIDENCE_DIR/run.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+if [ -z "${VERIFY_EVIDENCE_DIR:-}" ]; then
+  unset VERIFY_EVIDENCE_ROOT
+elif [ "$VERIFY_EVIDENCE_DIR" != "${EVIDENCE_DIR:-}" ]; then
+  export VERIFY_EVIDENCE_ROOT="$VERIFY_EVIDENCE_DIR"
+fi
+if [ -n "${VERIFY_EVIDENCE_ROOT:-}" ]; then
+  mkdir -p "$VERIFY_EVIDENCE_ROOT" || { return 1 2>/dev/null || exit 1; }
+  RAW_EVIDENCE_DIR="$(mktemp -d "$VERIFY_EVIDENCE_ROOT/run.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
 else
   RAW_EVIDENCE_DIR="$(mktemp -d "/tmp/verify-agent-crm-evidence.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
 fi
 [ -d "$RAW_EVIDENCE_DIR" ] || { return 1 2>/dev/null || exit 1; }
 export EVIDENCE_DIR="$(cd "$RAW_EVIDENCE_DIR" && pwd -P)"
-mkdir -p "$EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
 export VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR"
 cp crm demo.json "$WORK_DIR/"
 chmod +x "$WORK_DIR/crm"
@@ -53,15 +57,19 @@ case "$DB_DIR" in
   *) echo "Refusing unexpected DB_DIR: $DB_DIR" >&2; unset DB_DIR AGENT_CRM_DB; return 1 2>/dev/null || exit 1 ;;
 esac
 export AGENT_CRM_DB="$DB_DIR/crm.db"
-if [ -n "${VERIFY_EVIDENCE_DIR:-}" ]; then
-  mkdir -p "$VERIFY_EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
-  RAW_EVIDENCE_DIR="$(mktemp -d "$VERIFY_EVIDENCE_DIR/run.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+if [ -z "${VERIFY_EVIDENCE_DIR:-}" ]; then
+  unset VERIFY_EVIDENCE_ROOT
+elif [ "$VERIFY_EVIDENCE_DIR" != "${EVIDENCE_DIR:-}" ]; then
+  export VERIFY_EVIDENCE_ROOT="$VERIFY_EVIDENCE_DIR"
+fi
+if [ -n "${VERIFY_EVIDENCE_ROOT:-}" ]; then
+  mkdir -p "$VERIFY_EVIDENCE_ROOT" || { return 1 2>/dev/null || exit 1; }
+  RAW_EVIDENCE_DIR="$(mktemp -d "$VERIFY_EVIDENCE_ROOT/run.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
 else
   RAW_EVIDENCE_DIR="$(mktemp -d "/tmp/verify-agent-crm-evidence.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
 fi
 [ -d "$RAW_EVIDENCE_DIR" ] || { return 1 2>/dev/null || exit 1; }
 export EVIDENCE_DIR="$(cd "$RAW_EVIDENCE_DIR" && pwd -P)"
-mkdir -p "$EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
 export VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR"
 : "${AGENT_CRM_DB:?}"
 ./crm init
@@ -161,7 +169,7 @@ case "${WORK_DIR:-}" in
     ;;
   *) echo "Refusing unexpected WORK_DIR: ${WORK_DIR:-<empty>}" >&2; return 1 2>/dev/null || exit 1 ;;
 esac
-test -s "$EVIDENCE_DIR/transcript.log"
+test -s "$EVIDENCE_DIR/transcript.log" || [ -n "$(find "$EVIDENCE_DIR" -maxdepth 2 -path "$EVIDENCE_DIR/run.*/transcript.log" -size +0c 2>/dev/null)" ]
 ```
 
 If you used `AGENT_CRM_DB` mode instead of `$WORK_DIR`, remove only `$DB_DIR` (which also removes `crm.db` and any `-journal`, `-wal`, or `-shm` sidecars inside it) after checking its pattern:
@@ -176,7 +184,7 @@ case "${DB_DIR:-}" in
     ;;
   *) echo "Refusing unexpected DB_DIR: ${DB_DIR:-<empty>}" >&2; return 1 2>/dev/null || exit 1 ;;
 esac
-test -s "$EVIDENCE_DIR/transcript.log"
+test -s "$EVIDENCE_DIR/transcript.log" || [ -n "$(find "$EVIDENCE_DIR" -maxdepth 2 -path "$EVIDENCE_DIR/run.*/transcript.log" -size +0c 2>/dev/null)" ]
 ```
 
 After cleanup, verify that this run's `transcript.log` (either `$EVIDENCE_DIR/transcript.log` for manual runs or the `Transcript file:` printed by `scripts/verify-loop.sh`) still exists and is non-empty.
@@ -186,15 +194,15 @@ After cleanup, verify that this run's `transcript.log` (either `$EVIDENCE_DIR/tr
 This skill ships two executable scripts under `scripts/`:
 
 - `scripts/verify-loop.sh`: runs the README CRM loop and black-box contract checks on an isolated temp copy, deriving expected seed IDs and rows from `demo.json`:
-  - Pre-init guards, error envelopes, precedence, and `--help` / `-h` / subcommand help plain-text exemptions.
-  - `init` creation, zero-byte DB seeding, missing parent directory creation, non-SQLite and zero-table SQLite protection, and post-write `init` idempotency (verifying `created: false`, post-write counts, and persisted row read-back).
-  - `contact add` trimming, current UTC `created_at` clock check, duplicate organizations, LIKE wildcard decoy (`100x RealXCorp`) excluded by `--name "100% real_"`, and seed-derived `--limit 2`.
-  - Two notes ordered by `id` ascending and two follow-ups ordered by `(due_at, id)` ascending in `contact show`, date-only and full-timestamp `--due` and `--as-of`, exact `due_at == as_of` boundary inclusion vs `-1s` exclusion, UTC clock-checked default `as_of`, close persistence, and double-close `already_closed`.
-  - Input and actor guards: invalid `--kind`, invalid `--channel`, duplicate flags, invalid calendar date (`2026-02-30`), abbreviated flags, `--flag=value`, `--actor` on reads, `--limit` bounds (`0`, `501`), missing contact on `note add` and `followup add` (`not_found`), missing ID on `followup close` and `contact show` (`not_found`), whitespace-only `AGENT_CRM_ACTOR` and `--actor` (`missing_actor`), and trimmed actor attribution.
-  - Full `audit` payload and zero failed-write assertions, exact `--by`, default `--limit 20` verified with `>20` rows on both `contact list` and `audit`, `reset` guards, full-row `reset` read-back against every row in `demo.json`, and before/after working-tree DB stat isolation.
-  - Operational safety: fails closed if `mktemp -d` fails, guards `rm -rf` against unexpected paths, always writes to a fresh per-run `run.<timestamp>.XXXXXX` subdirectory when `VERIFY_EVIDENCE_DIR` is set, flushes `INCOMPLETE` evidence before setup and after every step, enforces a 30s per-command timeout, and traps `INT`/`TERM` to terminate its Python driver and `./crm` child before cleanup.
-  - Gaps not driven black-box by `verify-loop.sh`: missing/corrupt `demo.json` rollback (manual recipe in [`features/init-reset-safety.md`](features/init-reset-safety.md)), mid-transaction crash atomicity (requires fault injection), 5-second SQLite busy-timeout lock contention, arbitrary filesystem/SQLite I/O failures, and 501-row max `--limit 500` saturation (covered in `tests/test_crm.py`).
-- `scripts/mutation-check.sh`: applies 43 contract-breaking mutants (22 round-1 + 21 round-2) to temporary copies of `crm` and proves `verify-loop.sh` exits non-zero on each at its exact expected failing step while exiting `0` on the unmutated control copy.
+  - Pre-init guards, error envelopes, precedence, no-args (`./crm`) and bare-group (`./crm contact`, `./crm note`, `./crm followup`) `invalid_args` with `command: null`, and `--help` / `-h` / subcommand help plain-text exemptions.
+  - `init` creation, zero-byte DB seeding, missing parent directory creation, relative `AGENT_CRM_DB` resolution from another working directory, non-SQLite and zero-table SQLite protection, and post-write `init` idempotency (verifying `created: false`, post-write counts, and persisted row read-back).
+  - `contact add` trimming, duplicate organizations, full-list reads via `--limit 500`, LIKE wildcard decoy (`100x RealXCorp`) excluded by `--name "100% real_"`, mid-string non-prefix `--name` probes (`"lovelace"`, `"real_c"`), and seed-derived `--limit 2`.
+  - Two notes ordered by `id` ascending and three follow-ups on the probe contact (one pair with id order matching `due_at` order, one pair with id order opposing `due_at` order, and a tie-break pair sharing `due_at`) verifying `(due_at, id)` ascending in both `contact show` and `followup due`, date-only and full-timestamp `--due` and `--as-of`, exact `due_at == as_of` boundary inclusion vs `-1s` exclusion, UTC clock-checked default `as_of`, clock-checked `created_at` and `closed_at >= created_at` on every write, close persistence, and double-close `already_closed`.
+  - Input and actor guards: invalid `--kind`, blank/empty `--email`, non-integer/zero/negative IDs, extra positional arguments, invalid `--channel`, duplicate flags, invalid calendar date (`2026-02-30`), abbreviated flags, `--flag=value`, `--actor` rejected on all four read commands and `init`, `--limit` bounds (`0`, `501`), missing contact on `note add` and `followup add` (`not_found`), missing ID on `followup close` and `contact show` (`not_found`), whitespace-only `AGENT_CRM_ACTOR` and `--actor` (`missing_actor`), and trimmed actor attribution.
+  - Full `audit` payload, clock-checked audit timestamps, and zero failed-write assertions, exact `--by`, default `--limit 20` verified with `>20` rows on both `contact list` and `audit`, `reset` guards, full-row `reset` read-back against every row in `demo.json` with clock-checked `reset` audit timestamp, and before/after working-tree DB stat isolation.
+  - Operational safety: fails closed if `mktemp -d` fails, guards `rm -rf` against unexpected paths (including `RAW_WORK_DIR` on early signals), always writes to a fresh per-run `run.<timestamp>.XXXXXX` subdirectory when `VERIFY_EVIDENCE_DIR` is set, flushes `INCOMPLETE` evidence before setup and after every step, enforces a 30s per-command timeout, and traps `INT`/`TERM` to terminate its Python driver and `./crm` child before cleanup.
+  - Known gaps not driven black-box by `verify-loop.sh` (not an exhaustive list): missing/corrupt `demo.json` rollback (manual recipe in [`features/init-reset-safety.md`](features/init-reset-safety.md)), mid-transaction crash atomicity (requires fault injection), 5-second SQLite busy-timeout lock contention, arbitrary filesystem/SQLite I/O failures, invalid UTF-8 / >64-bit integer boundaries, and 501-row max `--limit 500` saturation (covered in `tests/test_crm.py`).
+- `scripts/mutation-check.sh`: regression check applying 65 targeted contract-breaking mutants (22 round-1 + 21 round-2 + 22 round-3) to temporary copies of `crm` and proving `verify-loop.sh` exits non-zero on each at its expected failing step while exiting `0` on the unmutated control copy. Passing 65/65 proves detection of those specific regressions, not exhaustive contract coverage.
 
 Invoke `verify-loop.sh` from the repository root:
 
