@@ -3,16 +3,20 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
+import re
 import shutil
 import sqlite3
 import subprocess
+import sys
 import tempfile
+import time
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 CRM_BIN = REPO_ROOT / "crm"
 DEMO_JSON = REPO_ROOT / "demo.json"
+UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 
 
 class CrmCliTest(unittest.TestCase):
@@ -23,16 +27,14 @@ class CrmCliTest(unittest.TestCase):
     def tearDown(self) -> None:
         self.tmpdir.cleanup()
 
-    def run_crm(
+    def build_env(
         self,
-        *args: str,
         env_extra: dict | None = None,
-        cwd: str | None = None,
-        crm_bin: Path = CRM_BIN,
         clear_actor: bool = True,
-    ) -> tuple[int, dict, str]:
+        db_path: str | None = None,
+    ) -> dict:
         env = os.environ.copy()
-        env["AGENT_CRM_DB"] = self.db_path
+        env["AGENT_CRM_DB"] = db_path or self.db_path
         if clear_actor:
             env.pop("AGENT_CRM_ACTOR", None)
         if env_extra:
@@ -41,7 +43,29 @@ class CrmCliTest(unittest.TestCase):
                     env.pop(key, None)
                 else:
                     env[key] = value
+        return env
 
+    def parse_single_json_stdout(self, raw_stdout: str, stderr: str) -> dict:
+        lines = [line for line in raw_stdout.splitlines() if line.strip()]
+        self.assertEqual(
+            len(lines),
+            1,
+            f"Expected single JSON object on stdout, got: {raw_stdout!r} (stderr={stderr!r})",
+        )
+        payload = json.loads(raw_stdout)
+        self.assertIsInstance(payload, dict)
+        return payload
+
+    def run_crm(
+        self,
+        *args: str,
+        env_extra: dict | None = None,
+        cwd: str | None = None,
+        crm_bin: Path = CRM_BIN,
+        clear_actor: bool = True,
+        db_path: str | None = None,
+    ) -> tuple[int, dict, str]:
+        env = self.build_env(env_extra=env_extra, clear_actor=clear_actor, db_path=db_path)
         proc = subprocess.run(
             [str(crm_bin), *args],
             capture_output=True,
@@ -49,22 +73,38 @@ class CrmCliTest(unittest.TestCase):
             env=env,
             cwd=cwd or str(REPO_ROOT),
         )
-        raw_stdout = proc.stdout
-        lines = [line for line in raw_stdout.splitlines() if line.strip()]
-        self.assertEqual(
-            len(lines),
-            1,
-            f"Expected single JSON object on stdout, got: {raw_stdout!r} (stderr={proc.stderr!r})",
-        )
-        payload = json.loads(raw_stdout)
-        self.assertIsInstance(payload, dict)
-        return proc.returncode, payload, raw_stdout
+        payload = self.parse_single_json_stdout(proc.stdout, proc.stderr)
+        return proc.returncode, payload, proc.stdout
 
-    def init_db(self) -> dict:
-        code, payload, _ = self.run_crm("init")
+    def init_db(self, db_path: str | None = None) -> dict:
+        code, payload, _ = self.run_crm("init", db_path=db_path)
         self.assertEqual(code, 0)
         self.assertTrue(payload["ok"])
         return payload["data"]
+
+    def assert_utc_timestamp(self, value: object) -> None:
+        self.assertIsInstance(value, str)
+        self.assertRegex(value, UTC_TS_RE)
+
+    def create_contact(self, name: str = "Test Contact", kind: str = "person", actor: str = "fixture") -> dict:
+        code, res, _ = self.run_crm(
+            "contact", "add", "--kind", kind, "--name", name, "--actor", actor,
+        )
+        self.assertEqual(code, 0)
+        return res["data"]["contact"]
+
+    def create_followup(
+        self, contact_id: int, summary: str, due: str, actor: str = "fixture",
+    ) -> dict:
+        code, res, _ = self.run_crm(
+            "followup", "add",
+            "--contact", str(contact_id),
+            "--summary", summary,
+            "--due", due,
+            "--actor", actor,
+        )
+        self.assertEqual(code, 0)
+        return res["data"]["followup"]
 
     def test_help_prints_plain_text_and_exits_zero(self) -> None:
         for flag in ("--help", "-h"):
@@ -79,18 +119,25 @@ class CrmCliTest(unittest.TestCase):
             with self.assertRaises(json.JSONDecodeError):
                 json.loads(proc.stdout)
 
-        proc = subprocess.run(
-            [str(CRM_BIN), "contact", "add", "--help"],
-            capture_output=True,
-            text=True,
-            cwd=str(REPO_ROOT),
-        )
-        self.assertEqual(proc.returncode, 0)
-        self.assertIn("contact add", proc.stdout)
+        for argv, expected in (
+            (("contact", "--help"), "contact list"),
+            (("note", "--help"), "note add"),
+            (("followup", "-h"), "followup due"),
+            (("contact", "add", "--help"), "contact add"),
+        ):
+            proc = subprocess.run(
+                [str(CRM_BIN), *argv],
+                capture_output=True,
+                text=True,
+                cwd=str(REPO_ROOT),
+            )
+            self.assertEqual(proc.returncode, 0, f"argv={argv}")
+            self.assertIn(expected, proc.stdout)
+            with self.assertRaises(json.JSONDecodeError):
+                json.loads(proc.stdout)
 
     def test_init_idempotency_and_zero_byte_handling(self) -> None:
         seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
-        # Zero-byte file counts as absent.
         Path(self.db_path).write_bytes(b"")
 
         code, first, _ = self.run_crm("init")
@@ -109,19 +156,7 @@ class CrmCliTest(unittest.TestCase):
             },
         )
 
-        # Add a contact, then run init again; existing DB must remain untouched.
-        code, added, _ = self.run_crm(
-            "contact",
-            "add",
-            "--kind",
-            "person",
-            "--name",
-            "Grace Hopper",
-            "--actor",
-            "seed-checker",
-        )
-        self.assertEqual(code, 0)
-        self.assertTrue(added["ok"])
+        self.create_contact(name="Grace Hopper", actor="seed-checker")
 
         code, second, _ = self.run_crm("init")
         self.assertEqual(code, 0)
@@ -166,14 +201,10 @@ class CrmCliTest(unittest.TestCase):
 
         # 1. Add a contact (with surrounding whitespace to verify trimming).
         code, c_res, _ = self.run_crm(
-            "contact",
-            "add",
-            "--kind",
-            "person",
-            "--name",
-            "  Ada Lovelace  ",
-            "--email",
-            "  ada@example.com  ",
+            "contact", "add",
+            "--kind", "person",
+            "--name", "  Ada Lovelace  ",
+            "--email", "  ada@example.com  ",
             env_extra=env,
         )
         self.assertEqual(code, 0)
@@ -183,50 +214,43 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(contact["kind"], "person")
         self.assertEqual(contact["name"], "Ada Lovelace")
         self.assertEqual(contact["email"], "ada@example.com")
+        self.assert_utc_timestamp(contact["created_at"])
         self.assertEqual(c_res["data"]["audit_id"], 1)
 
-        # 2. Log a note (including default channel check on a second note).
+        # 2. Log notes (explicit channel + default channel).
         code, n_res, _ = self.run_crm(
-            "note",
-            "add",
-            "--contact",
-            str(contact_id),
-            "--channel",
-            "email",
-            "--body",
-            "Sent v1 project scope.",
+            "note", "add",
+            "--contact", str(contact_id),
+            "--channel", "email",
+            "--body", "Sent v1 project scope.",
             env_extra=env,
         )
         self.assertEqual(code, 0)
         self.assertEqual(n_res["command"], "note.add")
-        note = n_res["data"]["note"]
-        self.assertEqual(note["channel"], "email")
-        self.assertEqual(note["body"], "Sent v1 project scope.")
+        note1 = n_res["data"]["note"]
+        self.assertEqual(note1["channel"], "email")
+        self.assertEqual(note1["body"], "Sent v1 project scope.")
+        self.assert_utc_timestamp(note1["created_at"])
         self.assertEqual(n_res["data"]["audit_id"], 2)
 
         code, n2_res, _ = self.run_crm(
-            "note",
-            "add",
-            "--contact",
-            str(contact_id),
-            "--body",
-            "-h",
+            "note", "add",
+            "--contact", str(contact_id),
+            "--body", "Default channel check.",
             env_extra=env,
         )
         self.assertEqual(code, 0)
-        self.assertEqual(n2_res["data"]["note"]["channel"], "note")
-        self.assertEqual(n2_res["data"]["note"]["body"], "-h")
+        note2 = n2_res["data"]["note"]
+        self.assertEqual(note2["channel"], "note")
+        self.assertEqual(note2["body"], "Default channel check.")
+        self.assert_utc_timestamp(note2["created_at"])
 
-        # 3. Add a follow-up with date-only --due.
+        # 3. Add follow-ups: one past-due (date-only) and one far-future.
         code, f_res, _ = self.run_crm(
-            "followup",
-            "add",
-            "--contact",
-            str(contact_id),
-            "--summary",
-            "Review scope reply",
-            "--due",
-            "2026-01-15",
+            "followup", "add",
+            "--contact", str(contact_id),
+            "--summary", "Review scope reply",
+            "--due", "2026-01-15",
             env_extra=env,
         )
         self.assertEqual(code, 0)
@@ -235,12 +259,28 @@ class CrmCliTest(unittest.TestCase):
         followup_id = followup["id"]
         self.assertEqual(followup["due_at"], "2026-01-15T00:00:00Z")
         self.assertEqual(followup["status"], "open")
+        self.assert_utc_timestamp(followup["created_at"])
         self.assertIsNone(followup["closed_at"])
 
-        # 4. List due follow-ups and show contact.
+        future_followup = self.create_followup(
+            contact_id, "Far future check-in", "2099-01-01T00:00:00Z", actor="outreach-agent",
+        )
+
+        # 4a. List due follow-ups using default "now" (no --as-of).
+        code, due_now, _ = self.run_crm("followup", "due")
+        self.assertEqual(code, 0)
+        self.assertEqual(due_now["command"], "followup.due")
+        self.assert_utc_timestamp(due_now["data"]["as_of"])
+        due_now_ids = [item["id"] for item in due_now["data"]["followups"]]
+        self.assertIn(followup_id, due_now_ids)
+        self.assertNotIn(future_followup["id"], due_now_ids)
+        for item in due_now["data"]["followups"]:
+            self.assertEqual(item["status"], "open")
+            self.assertLessEqual(item["due_at"], due_now["data"]["as_of"])
+
+        # 4b. List due follow-ups with explicit --as-of and inspect contact.
         code, due_res, _ = self.run_crm("followup", "due", "--as-of", "2026-01-15")
         self.assertEqual(code, 0)
-        self.assertEqual(due_res["command"], "followup.due")
         self.assertEqual(due_res["data"]["as_of"], "2026-01-15T23:59:59Z")
         matching = [item for item in due_res["data"]["followups"] if item["id"] == followup_id]
         self.assertEqual(len(matching), 1)
@@ -253,65 +293,60 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(show_res["command"], "contact.show")
         self.assertEqual(show_res["data"]["contact"], contact)
-        self.assertEqual([n["id"] for n in show_res["data"]["notes"]], [note["id"], n2_res["data"]["note"]["id"]])
-        self.assertEqual([f["id"] for f in show_res["data"]["followups"]], [followup_id])
+        self.assertEqual([n["id"] for n in show_res["data"]["notes"]], [note1["id"], note2["id"]])
+        self.assertEqual([f["id"] for f in show_res["data"]["followups"]], [followup_id, future_followup["id"]])
 
         # 5. Close the follow-up with --actor overriding AGENT_CRM_ACTOR.
         code, close_res, _ = self.run_crm(
-            "followup",
-            "close",
-            str(followup_id),
-            "--actor",
-            "triage-agent",
-            env_extra=env,
+            "followup", "close", str(followup_id), "--actor", "triage-agent", env_extra=env,
         )
         self.assertEqual(code, 0)
         self.assertEqual(close_res["command"], "followup.close")
         closed = close_res["data"]["followup"]
         self.assertEqual(closed["status"], "closed")
-        self.assertIsNotNone(closed["closed_at"])
+        self.assert_utc_timestamp(closed["closed_at"])
 
         # Closed follow-up no longer appears in due list.
         code, due_after, _ = self.run_crm("followup", "due", "--as-of", "2026-01-15")
         self.assertEqual(code, 0)
         self.assertNotIn(followup_id, [item["id"] for item in due_after["data"]["followups"]])
 
-        # Verify audit trail newest first and exact change shapes.
+        # Verify audit trail newest first, timestamps, and exact change shapes for every action.
         code, audit_res, _ = self.run_crm("audit")
         self.assertEqual(code, 0)
         entries = audit_res["data"]["entries"]
-        self.assertEqual(len(entries), 5)
-        self.assertEqual([e["id"] for e in entries], [5, 4, 3, 2, 1])
+        self.assertEqual(len(entries), 6)
+        self.assertEqual([e["id"] for e in entries], [6, 5, 4, 3, 2, 1])
+        for entry in entries:
+            self.assert_utc_timestamp(entry["created_at"])
 
-        close_entry = entries[0]
-        self.assertEqual(close_entry["actor"], "triage-agent")
-        self.assertEqual(close_entry["action"], "followup.close")
-        self.assertEqual(close_entry["entity_type"], "followup")
-        self.assertEqual(close_entry["entity_id"], followup_id)
-        self.assertEqual(
-            close_entry["changes"],
-            {
-                "status": {"from": "open", "to": "closed"},
-                "closed_at": {"from": None, "to": closed["closed_at"]},
-            },
-        )
-
-        contact_entry = entries[-1]
-        self.assertEqual(contact_entry["actor"], "outreach-agent")
-        self.assertEqual(contact_entry["action"], "contact.add")
-        self.assertEqual(contact_entry["entity_type"], "contact")
-        self.assertEqual(contact_entry["entity_id"], contact_id)
-        self.assertEqual(contact_entry["changes"], contact)
+        expected_entries = [
+            (
+                "triage-agent", "followup.close", "followup", followup_id,
+                {"status": {"from": "open", "to": "closed"}, "closed_at": {"from": None, "to": closed["closed_at"]}},
+            ),
+            ("outreach-agent", "followup.add", "followup", future_followup["id"], future_followup),
+            ("outreach-agent", "followup.add", "followup", followup_id, followup),
+            ("outreach-agent", "note.add", "note", note2["id"], note2),
+            ("outreach-agent", "note.add", "note", note1["id"], note1),
+            ("outreach-agent", "contact.add", "contact", contact_id, contact),
+        ]
+        for entry, (actor, action, entity_type, entity_id, changes) in zip(entries, expected_entries):
+            self.assertEqual(entry["actor"], actor)
+            self.assertEqual(entry["action"], action)
+            self.assertEqual(entry["entity_type"], entity_type)
+            self.assertEqual(entry["entity_id"], entity_id)
+            self.assertEqual(entry["changes"], changes)
 
         # Verify --by and --limit filters on audit.
         code, by_res, _ = self.run_crm("audit", "--by", "  triage-agent  ", "--limit", "5")
         self.assertEqual(code, 0)
         self.assertEqual(len(by_res["data"]["entries"]), 1)
-        self.assertEqual(by_res["data"]["entries"][0]["id"], close_entry["id"])
+        self.assertEqual(by_res["data"]["entries"][0]["id"], entries[0]["id"])
 
         code, lim_res, _ = self.run_crm("audit", "--limit", "2")
         self.assertEqual(code, 0)
-        self.assertEqual([e["id"] for e in lim_res["data"]["entries"]], [5, 4])
+        self.assertEqual([e["id"] for e in lim_res["data"]["entries"]], [6, 5])
 
     def test_contact_list_filtering_ordering_and_duplicates(self) -> None:
         self.init_db()
@@ -320,13 +355,7 @@ class CrmCliTest(unittest.TestCase):
         # Duplicates allowed, email defaults to null.
         for _ in range(2):
             code, res, _ = self.run_crm(
-                "contact",
-                "add",
-                "--kind",
-                "organization",
-                "--name",
-                "100% Real_Corp",
-                env_extra=env,
+                "contact", "add", "--kind", "organization", "--name", "100% Real_Corp", env_extra=env,
             )
             self.assertEqual(code, 0)
             self.assertIsNone(res["data"]["contact"]["email"])
@@ -338,16 +367,23 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(len(contacts), 2)
         self.assertLess(contacts[0]["id"], contacts[1]["id"])
 
-        # --limit caps results in ascending id order.
+        # --limit caps results in ascending id order, independent of seed IDs.
+        code, all_res, _ = self.run_crm("contact", "list", "--limit", "500")
+        self.assertEqual(code, 0)
+        all_ids = [c["id"] for c in all_res["data"]["contacts"]]
+        self.assertEqual(all_ids, sorted(all_ids))
+        self.assertGreaterEqual(len(all_ids), 2)
+
         code, lim, _ = self.run_crm("contact", "list", "--limit", "2")
         self.assertEqual(code, 0)
-        self.assertEqual([c["id"] for c in lim["data"]["contacts"]], [1, 2])
+        self.assertEqual([c["id"] for c in lim["data"]["contacts"]], all_ids[:2])
 
     def test_due_ordering_ties_and_as_of_boundaries(self) -> None:
         self.init_db()
-        env = {"AGENT_CRM_ACTOR": "planner"}
+        contact = self.create_contact(name="Ordering Fixture", actor="planner")
+        cid = contact["id"]
 
-        # Add follow-ups with out-of-order due times and identical due_at ties.
+        # Add follow-ups with out-of-order due times and identical due_at ties on a fresh contact.
         specs = [
             ("Later same day", "2026-06-10T23:59:59Z"),
             ("Next second", "2026-06-11T00:00:00Z"),
@@ -355,44 +391,39 @@ class CrmCliTest(unittest.TestCase):
             ("Tie B", "2026-06-10T12:00:00Z"),
             ("Date only midnight", "2026-06-10"),
         ]
-        created_ids = {}
-        for summary, due in specs:
-            code, res, _ = self.run_crm(
-                "followup",
-                "add",
-                "--contact",
-                "1",
-                "--summary",
-                summary,
-                "--due",
-                due,
-                env_extra=env,
-            )
-            self.assertEqual(code, 0)
-            created_ids[summary] = res["data"]["followup"]["id"]
+        created_ids = {
+            summary: self.create_followup(cid, summary, due, actor="planner")["id"]
+            for summary, due in specs
+        }
 
         # Date-only --as-of evaluates as 23:59:59Z, including Later same day, excluding Next second.
         code, due_res, _ = self.run_crm("followup", "due", "--as-of", "2026-06-10")
         self.assertEqual(code, 0)
         self.assertEqual(due_res["data"]["as_of"], "2026-06-10T23:59:59Z")
-        returned_ids = [f["id"] for f in due_res["data"]["followups"]]
+        all_due = due_res["data"]["followups"]
+        self.assertEqual(
+            [(f["due_at"], f["id"]) for f in all_due],
+            sorted((f["due_at"], f["id"]) for f in all_due),
+        )
 
-        # Seed open follow-ups due in 2025 come first, followed by 2026-06-10 ordered by due_at then id.
-        expected_tail = [
-            created_ids["Date only midnight"],
-            created_ids["Tie A"],
-            created_ids["Tie B"],
-            created_ids["Later same day"],
-        ]
-        self.assertEqual(returned_ids[-4:], expected_tail)
-        self.assertNotIn(created_ids["Next second"], returned_ids)
+        contact_due_ids = [f["id"] for f in all_due if f["contact_id"] == cid]
+        self.assertEqual(
+            contact_due_ids,
+            [
+                created_ids["Date only midnight"],
+                created_ids["Tie A"],
+                created_ids["Tie B"],
+                created_ids["Later same day"],
+            ],
+        )
+        self.assertNotIn(created_ids["Next second"], [f["id"] for f in all_due])
 
-        # Contact show also orders follow-ups by due_at then id ascending.
-        code, show_res, _ = self.run_crm("contact", "show", "1")
+        # Contact show orders this contact's follow-ups by due_at then id ascending.
+        code, show_res, _ = self.run_crm("contact", "show", str(cid))
         self.assertEqual(code, 0)
         show_ids = [f["id"] for f in show_res["data"]["followups"]]
         self.assertEqual(
-            show_ids[:5],
+            show_ids,
             [
                 created_ids["Date only midnight"],
                 created_ids["Tie A"],
@@ -425,17 +456,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(err["error"]["code"], "missing_actor")
 
         # Mutate DB before resetting.
-        code, _, _ = self.run_crm(
-            "contact",
-            "add",
-            "--kind",
-            "person",
-            "--name",
-            "Temporary Contact",
-            "--actor",
-            "temp-agent",
-        )
-        self.assertEqual(code, 0)
+        self.create_contact(name="Temporary Contact", actor="temp-agent")
 
         code, res, _ = self.run_crm("reset", "--yes", "--actor", "triage-agent")
         self.assertEqual(code, 0)
@@ -462,6 +483,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(entries[0]["action"], "reset")
         self.assertEqual(entries[0]["entity_type"], "database")
         self.assertIsNone(entries[0]["entity_id"])
+        self.assert_utc_timestamp(entries[0]["created_at"])
         self.assertEqual(
             entries[0]["changes"],
             {
@@ -494,34 +516,32 @@ class CrmCliTest(unittest.TestCase):
 
         # Explicitly empty --actor returns missing_actor without falling back to AGENT_CRM_ACTOR.
         code, err, _ = self.run_crm(
-            "contact",
-            "add",
-            "--kind",
-            "person",
-            "--name",
-            "Ada",
-            "--actor",
-            "   ",
+            "contact", "add", "--kind", "person", "--name", "Ada", "--actor", "   ",
             env_extra={"AGENT_CRM_ACTOR": "fallback-agent"},
         )
         self.assertEqual(code, 2)
         self.assertEqual(err["error"]["code"], "missing_actor")
 
-        # Precedence 3 vs 4: db_error (absent DB) beats not_found.
-        code, err, _ = self.run_crm("contact", "show", "999")
-        self.assertEqual(code, 1)
-        self.assertEqual(err["command"], "contact.show")
-        self.assertEqual(err["error"]["code"], "db_error")
-        self.assertFalse(os.path.exists(self.db_path))
+        # Precedence 3 vs 4: db_error (absent DB) beats not_found (including oversized IDs).
+        for missing_id in ("999", "99999999999999999999999"):
+            code, err, _ = self.run_crm("contact", "show", missing_id)
+            self.assertEqual(code, 1)
+            self.assertEqual(err["command"], "contact.show")
+            self.assertEqual(err["error"]["code"], "db_error")
+            self.assertFalse(os.path.exists(self.db_path))
 
         # Initialize DB for remaining error checks.
         self.init_db()
 
-        # Abbreviated flags rejected.
-        code, err, _ = self.run_crm("contact", "list", "--lim", "5")
-        self.assertEqual(code, 2)
-        self.assertEqual(err["command"], "contact.list")
-        self.assertEqual(err["error"]["code"], "invalid_args")
+        # Abbreviated and undocumented flag syntax rejected.
+        for argv in (
+            ("contact", "list", "--lim", "5"),
+            ("contact", "add", "--kind=person", "--name=eq", "--actor=a"),
+            ("contact", "show", "--", "1"),
+        ):
+            code, err, _ = self.run_crm(*argv)
+            self.assertEqual(code, 2, f"argv={argv}")
+            self.assertEqual(err["error"]["code"], "invalid_args")
 
         # Read commands and init reject --actor, ignore AGENT_CRM_ACTOR.
         for argv in (
@@ -539,19 +559,41 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(res["ok"])
 
-        # Invalid IDs.
+        # Non-UTF-8 argv bytes and env actor return invalid_args (exit 2), not db_error.
+        bad_utf8 = os.fsdecode(b"\xff")
+        for argv, extra in (
+            (("contact", "add", "--kind", "person", "--name", bad_utf8, "--actor", "a"), None),
+            (("contact", "add", "--kind", "person", "--name", "Ada", "--actor", bad_utf8), None),
+            (("contact", "add", "--kind", "person", "--name", "Ada"), {"AGENT_CRM_ACTOR": bad_utf8}),
+        ):
+            code, err, _ = self.run_crm(*argv, env_extra=extra)
+            self.assertEqual(code, 2, f"argv={argv}")
+            self.assertEqual(err["error"]["code"], "invalid_args")
+
+        # Invalid IDs across every ID entry point.
         for bad_id in ("", "0", "-1", "+1", "1.5", "abc"):
-            code, err, _ = self.run_crm("contact", "show", bad_id)
-            self.assertEqual(code, 2, f"bad_id={bad_id!r}")
-            self.assertEqual(err["error"]["code"], "invalid_args")
+            for argv in (
+                ("contact", "show", bad_id),
+                ("note", "add", "--contact", bad_id, "--body", "hi", "--actor", "a"),
+                ("followup", "add", "--contact", bad_id, "--summary", "hi", "--due", "2026-12-07", "--actor", "a"),
+                ("followup", "close", bad_id, "--actor", "a"),
+            ):
+                code, err, _ = self.run_crm(*argv)
+                self.assertEqual(code, 2, f"argv={argv}")
+                self.assertEqual(err["error"]["code"], "invalid_args")
 
-        # Invalid --limit values.
-        for bad_limit in ("0", "501", "-1", "abc", ""):
-            code, err, _ = self.run_crm("audit", "--limit", bad_limit)
-            self.assertEqual(code, 2, f"bad_limit={bad_limit!r}")
-            self.assertEqual(err["error"]["code"], "invalid_args")
+        # --limit boundaries (1 and 500 accepted; bad values rejected on both contact list and audit).
+        for cmd in (("contact", "list"), ("audit",)):
+            for ok_limit in ("1", "500"):
+                code, res, _ = self.run_crm(*cmd, "--limit", ok_limit)
+                self.assertEqual(code, 0, f"cmd={cmd}, limit={ok_limit}")
+                self.assertTrue(res["ok"])
+            for bad_limit in ("0", "501", "-1", "abc", ""):
+                code, err, _ = self.run_crm(*cmd, "--limit", bad_limit)
+                self.assertEqual(code, 2, f"cmd={cmd}, bad_limit={bad_limit!r}")
+                self.assertEqual(err["error"]["code"], "invalid_args")
 
-        # Invalid timestamps (offsets, lowercase z, fractional seconds, invalid calendar date).
+        # Invalid timestamps on both --as-of and --due.
         for bad_ts in (
             "2026-12-07t12:00:00Z",
             "2026-12-07T12:00:00z",
@@ -561,9 +603,13 @@ class CrmCliTest(unittest.TestCase):
             "2026-13-01",
             "not-a-date",
         ):
-            code, err, _ = self.run_crm("followup", "due", "--as-of", bad_ts)
-            self.assertEqual(code, 2, f"bad_ts={bad_ts!r}")
-            self.assertEqual(err["error"]["code"], "invalid_args")
+            for argv in (
+                ("followup", "due", "--as-of", bad_ts),
+                ("followup", "add", "--contact", "1", "--summary", "hi", "--due", bad_ts, "--actor", "a"),
+            ):
+                code, err, _ = self.run_crm(*argv)
+                self.assertEqual(code, 2, f"argv={argv}")
+                self.assertEqual(err["error"]["code"], "invalid_args")
 
         # Empty optional text flags return invalid_args.
         for argv in (
@@ -575,51 +621,52 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(code, 2, f"argv={argv}")
             self.assertEqual(err["error"]["code"], "invalid_args")
 
-        # not_found (exit 1) and no audit entry created on failed writes.
-        code, err, _ = self.run_crm("contact", "show", "9999")
-        self.assertEqual(code, 1)
-        self.assertEqual(err["error"]["code"], "not_found")
-
-        code, err, _ = self.run_crm("note", "add", "--contact", "9999", "--body", "hi", "--actor", "a")
-        self.assertEqual(code, 1)
-        self.assertEqual(err["error"]["code"], "not_found")
-
-        code, err, _ = self.run_crm(
-            "followup", "add", "--contact", "9999", "--summary", "hi", "--due", "2026-12-07", "--actor", "a"
+        # Build self-contained fixture for already_closed without relying on demo.json rows.
+        fixture_contact = self.create_contact(name="Close Fixture", actor="setup")
+        fixture_followup = self.create_followup(
+            fixture_contact["id"], "Close twice test", "2026-12-07", actor="setup",
         )
-        self.assertEqual(code, 1)
-        self.assertEqual(err["error"]["code"], "not_found")
+        code, _, _ = self.run_crm("followup", "close", str(fixture_followup["id"]), "--actor", "setup")
+        self.assertEqual(code, 0)
 
-        code, err, _ = self.run_crm("followup", "close", "9999", "--actor", "a")
-        self.assertEqual(code, 1)
-        self.assertEqual(err["error"]["code"], "not_found")
+        code, audit_before, _ = self.run_crm("audit", "--limit", "500")
+        self.assertEqual(code, 0)
+        count_before = len(audit_before["data"]["entries"])
 
-        # already_closed (exit 1) on demo.json's closed follow-up (id=4).
-        code, err, _ = self.run_crm("followup", "close", "4", "--actor", "a")
+        # not_found (exit 1), including IDs exceeding signed 64-bit SQLite INTEGER.
+        for missing_id in ("9999", "9223372036854775808", "99999999999999999999999"):
+            for argv in (
+                ("contact", "show", missing_id),
+                ("note", "add", "--contact", missing_id, "--body", "hi", "--actor", "a"),
+                ("followup", "add", "--contact", missing_id, "--summary", "hi", "--due", "2026-12-07", "--actor", "a"),
+                ("followup", "close", missing_id, "--actor", "a"),
+            ):
+                code, err, _ = self.run_crm(*argv)
+                self.assertEqual(code, 1, f"argv={argv}")
+                self.assertEqual(err["error"]["code"], "not_found")
+
+        # already_closed (exit 1) when closing the already-closed fixture follow-up.
+        code, err, _ = self.run_crm("followup", "close", str(fixture_followup["id"]), "--actor", "a")
         self.assertEqual(code, 1)
         self.assertEqual(err["error"]["code"], "already_closed")
 
-        # Confirm failed writes left audit_entries at 0.
-        code, audit_res, _ = self.run_crm("audit")
+        # Confirm failed writes created zero additional audit entries.
+        code, audit_after, _ = self.run_crm("audit", "--limit", "500")
         self.assertEqual(code, 0)
-        self.assertEqual(audit_res["data"]["entries"], [])
+        self.assertEqual(len(audit_after["data"]["entries"]), count_before)
 
     def test_non_agent_crm_target_file_is_never_modified(self) -> None:
         # 1. Plain non-SQLite file.
         original_bytes = b"not a sqlite file\n"
         Path(self.db_path).write_bytes(original_bytes)
 
-        for argv in (
-            ("init",),
-            ("reset", "--yes", "--actor", "ops"),
-            ("contact", "list"),
-        ):
+        for argv in (("init",), ("reset", "--yes", "--actor", "ops"), ("contact", "list")):
             code, err, _ = self.run_crm(*argv)
             self.assertEqual(code, 1, f"argv={argv}")
             self.assertEqual(err["error"]["code"], "db_error")
             self.assertEqual(Path(self.db_path).read_bytes(), original_bytes)
 
-        # 2. Valid SQLite DB missing agent-crm tables.
+        # 2. Valid SQLite DB missing agent-crm tables (with unrelated table).
         os.unlink(self.db_path)
         conn = sqlite3.connect(self.db_path)
         conn.execute("CREATE TABLE unrelated (x INTEGER)")
@@ -627,15 +674,27 @@ class CrmCliTest(unittest.TestCase):
         conn.close()
         before_bytes = Path(self.db_path).read_bytes()
 
-        for argv in (
-            ("init",),
-            ("reset", "--yes", "--actor", "ops"),
-            ("audit",),
-        ):
+        for argv in (("init",), ("reset", "--yes", "--actor", "ops"), ("audit",)):
             code, err, _ = self.run_crm(*argv)
             self.assertEqual(code, 1, f"argv={argv}")
             self.assertEqual(err["error"]["code"], "db_error")
             self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
+
+        # 3. Non-empty valid SQLite DB with zero tables (table created then dropped).
+        os.unlink(self.db_path)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("CREATE TABLE tmp (x INTEGER)")
+        conn.execute("DROP TABLE tmp")
+        conn.commit()
+        conn.close()
+        empty_db_bytes = Path(self.db_path).read_bytes()
+        self.assertGreater(len(empty_db_bytes), 0)
+
+        for argv in (("init",), ("reset", "--yes", "--actor", "ops"), ("contact", "list")):
+            code, err, _ = self.run_crm(*argv)
+            self.assertEqual(code, 1, f"argv={argv}")
+            self.assertEqual(err["error"]["code"], "db_error")
+            self.assertEqual(Path(self.db_path).read_bytes(), empty_db_bytes)
 
     def test_missing_or_invalid_demo_json_returns_db_error(self) -> None:
         copy_dir = Path(self.tmpdir.name) / "isolated-repo"
@@ -655,6 +714,171 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err["error"]["code"], "db_error")
         self.assertFalse(os.path.exists(self.db_path))
+
+        # Schema-violating demo.json (bad FK) -> atomic rollback, no partial DB left behind.
+        bad_seed = {
+            "contacts": [
+                {"id": 1, "kind": "person", "name": "Valid", "email": None, "created_at": "2025-01-01T00:00:00Z"},
+            ],
+            "notes": [
+                {"id": 1, "contact_id": 9999, "channel": "note", "body": "Orphan", "created_at": "2025-01-01T00:00:00Z"},
+            ],
+            "followups": [],
+        }
+        (copy_dir / "demo.json").write_text(json.dumps(bad_seed), encoding="utf-8")
+        code, err, _ = self.run_crm("init", crm_bin=copied_crm)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertFalse(os.path.exists(self.db_path))
+
+    def test_hot_journal_recovery_on_all_commands(self) -> None:
+        base_db = os.path.join(self.tmpdir.name, "hot_base.db")
+        init_data = self.init_db(db_path=base_db)
+        initial_contacts = init_data["contacts"]
+
+        # Spawn a writer that spills dirty pages in an uncommitted transaction, then SIGKILL it.
+        writer_code = (
+            "import sqlite3, sys\n"
+            "conn = sqlite3.connect(sys.argv[1], isolation_level=None)\n"
+            "conn.execute('PRAGMA cache_size = 10')\n"
+            "conn.execute('PRAGMA cache_spill = 10')\n"
+            "conn.execute('BEGIN IMMEDIATE')\n"
+            "for i in range(1, 200):\n"
+            "    conn.execute("
+            "        'INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)',"
+            "        ('person', f'Crashed {i} ' + 'x' * 500, None, '2026-01-01T00:00:00Z')"
+            "    )\n"
+            "print('READY', flush=True)\n"
+            "sys.stdin.read()\n"
+        )
+        with subprocess.Popen(
+            [sys.executable, "-c", writer_code, base_db],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            text=True,
+        ) as proc:
+            assert proc.stdout is not None
+            self.assertEqual(proc.stdout.readline().strip(), "READY")
+            proc.kill()
+            proc.wait()
+
+        base_journal = base_db + "-journal"
+        self.assertTrue(os.path.exists(base_journal))
+        self.assertGreater(os.path.getsize(base_journal), 0)
+
+        # Confirm the fixture is a genuine hot journal that bricks a read-only connection.
+        ro_conn = sqlite3.connect(Path(base_db).as_uri() + "?mode=ro", uri=True, isolation_level=None)
+        try:
+            with self.assertRaises(sqlite3.OperationalError):
+                ro_conn.execute("SELECT COUNT(*) FROM contacts").fetchall()
+        finally:
+            ro_conn.close()
+
+        commands = [
+            ("contact", "list", "--limit", "500"),
+            ("audit",),
+            ("init",),
+            ("contact", "add", "--kind", "person", "--name", "After Crash", "--actor", "recovery"),
+            ("reset", "--yes", "--actor", "recovery"),
+        ]
+        for idx, argv in enumerate(commands):
+            case_db = os.path.join(self.tmpdir.name, f"hot_case_{idx}.db")
+            shutil.copy2(base_db, case_db)
+            shutil.copy2(base_journal, case_db + "-journal")
+
+            code, payload, _ = self.run_crm(*argv, db_path=case_db)
+            self.assertEqual(code, 0, f"argv={argv} payload={payload}")
+            self.assertTrue(payload["ok"])
+            self.assertFalse(os.path.exists(case_db + "-journal"), f"journal not cleared for {argv}")
+
+            # Crashed uncommitted inserts must be rolled back.
+            if argv[0] == "contact" and argv[1] == "list":
+                self.assertEqual(len(payload["data"]["contacts"]), initial_contacts)
+            elif argv[0] == "init":
+                self.assertFalse(payload["data"]["created"])
+                self.assertEqual(payload["data"]["contacts"], initial_contacts)
+
+    def test_concurrent_init_creates_once_without_clobbering(self) -> None:
+        for attempt in range(3):
+            race_db = os.path.join(self.tmpdir.name, f"race_{attempt}.db")
+            env = self.build_env(db_path=race_db)
+            p1 = subprocess.Popen(
+                [str(CRM_BIN), "init"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            p2 = subprocess.Popen(
+                [str(CRM_BIN), "init"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+            )
+            out1, err1 = p1.communicate(timeout=15)
+            out2, err2 = p2.communicate(timeout=15)
+
+            self.assertEqual(p1.returncode, 0, f"p1 failed: {out1} {err1}")
+            self.assertEqual(p2.returncode, 0, f"p2 failed: {out2} {err2}")
+            r1 = self.parse_single_json_stdout(out1, err1)
+            r2 = self.parse_single_json_stdout(out2, err2)
+            self.assertEqual(sorted([r1["data"]["created"], r2["data"]["created"]]), [False, True])
+
+    def test_write_and_audit_atomicity(self) -> None:
+        self.init_db()
+        contact = self.create_contact(name="Atomicity Target", actor="setup")
+        followup = self.create_followup(contact["id"], "Stay open on rollback", "2026-12-07", actor="setup")
+
+        def table_snapshot() -> tuple[int, int, int, int, str]:
+            conn = sqlite3.connect(self.db_path)
+            try:
+                counts = tuple(
+                    conn.execute(f"SELECT COUNT(*) FROM {t}").fetchone()[0]
+                    for t in ("contacts", "notes", "followups", "audit_entries")
+                )
+                status = conn.execute("SELECT status FROM followups WHERE id = ?", (followup["id"],)).fetchone()[0]
+                return (*counts, status)
+            finally:
+                conn.close()
+
+        before = table_snapshot()
+
+        # Force every audit insert to fail inside the transaction.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "CREATE TRIGGER fail_audit BEFORE INSERT ON audit_entries "
+            "BEGIN SELECT RAISE(ABORT, 'forced audit failure'); END"
+        )
+        conn.commit()
+        conn.close()
+
+        write_cmds = [
+            ("contact", "add", "--kind", "person", "--name", "Should Rollback", "--actor", "a"),
+            ("note", "add", "--contact", str(contact["id"]), "--body", "Should Rollback", "--actor", "a"),
+            ("followup", "add", "--contact", str(contact["id"]), "--summary", "Should Rollback", "--due", "2026-12-07", "--actor", "a"),
+            ("followup", "close", str(followup["id"]), "--actor", "a"),
+            ("reset", "--yes", "--actor", "a"),
+        ]
+        for argv in write_cmds:
+            code, err, _ = self.run_crm(*argv)
+            self.assertEqual(code, 1, f"argv={argv}")
+            self.assertEqual(err["error"]["code"], "db_error")
+            self.assertEqual(table_snapshot(), before, f"partial write leaked for argv={argv}")
+
+    def test_busy_timeout_returns_db_error(self) -> None:
+        self.init_db()
+        lock_conn = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            lock_conn.execute("BEGIN IMMEDIATE")
+            start = time.monotonic()
+            code, err, _ = self.run_crm(
+                "contact", "add", "--kind", "person", "--name", "Blocked Write", "--actor", "a",
+            )
+            elapsed = time.monotonic() - start
+        finally:
+            try:
+                lock_conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            lock_conn.close()
+
+        self.assertEqual(code, 1)
+        self.assertEqual(err["command"], "contact.add")
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertGreaterEqual(elapsed, 4.5)
 
 
 if __name__ == "__main__":
