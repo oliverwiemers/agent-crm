@@ -1,7 +1,5 @@
 # agent-crm
 
-This README defines the v1 CLI contract. The `./crm` script and `demo.json` land in the next PR, and this note will be removed when that PR merges.
-
 `agent-crm` is a local command-line CRM for AI agents that have shell access. It has no web UI, no MCP server, and no HTTP API. The CLI runs on Python 3 with the standard library only, stores all data in one local SQLite file, and makes no network calls. Only synthetic demo data belongs in v1. Every write command records an audit entry that stores which actor changed what and when.
 
 ## Install
