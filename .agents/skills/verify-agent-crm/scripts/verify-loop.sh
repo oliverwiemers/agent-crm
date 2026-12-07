@@ -1198,7 +1198,7 @@ try:
     check(st_data["kind"] == "current", f"expected kind='current', got {st_data}")
     check(st_data["mode"] == "demo", f"expected data.mode='demo', got {st_data}")
     check(st_data["schema_version"] == 2, f"expected schema_version=2, got {st_data}")
-    check(isinstance(st_data["db_id"], str) and len(st_data["db_id"]) > 0, f"missing db_id: {st_data}")
+    check(isinstance(st_data["db_id"], str) and bool(re.fullmatch(r"[0-9a-f]{32}", st_data["db_id"])), f"invalid db_id: {st_data}")
     for key, count in expected_seed_counts.items():
         check(st_data[key] == count, f"status {key}={st_data[key]}, expected {count}")
     check(st_data["audit_entries"] == 1, f"expected audit_entries=1 after reset, got {st_data}")
@@ -1216,8 +1216,15 @@ try:
         and abs_data["notes"] is None
         and abs_data["followups"] is None
         and abs_data["audit_entries"] is None
-        and abs_data["expect_mode_ok"] is True,
+        and abs_data["expect_mode_ok"] is None,
         f"unexpected absent status payload: {abs_data}",
+    )
+    rc_abs_em, res_abs_em = run_crm(
+        current_step, "status-absent-and-foreign", ["status"], db_env=str(absent_status_db), expect_mode_env="demo",
+    )
+    check(
+        rc_abs_em == 0 and res_abs_em.get("ok") is True and res_abs_em["data"]["kind"] == "absent" and res_abs_em["data"]["expect_mode_ok"] is None,
+        f"absent status with EXPECT_MODE=demo should return expect_mode_ok=null: {res_abs_em}",
     )
     check(not absent_status_db.exists(), f"status created absent DB file: {absent_status_db}")
     for em_val in ("real", "invalid"):
@@ -1283,7 +1290,14 @@ try:
     check(legacy_db.read_bytes() == v1_bytes, "legacy v1 bytes changed after refused init")
     rc, st_v1 = run_crm(current_step, "status-legacy-and-damaged", ["status"], db_env=str(legacy_db))
     check(
-        rc == 0 and st_v1.get("ok") is True and st_v1["data"]["kind"] == "legacy_v1" and st_v1["data"]["mode"] is None and st_v1["data"]["contacts"] == 1,
+        rc == 0
+        and st_v1.get("ok") is True
+        and st_v1["data"]["kind"] == "legacy_v1"
+        and st_v1["data"]["mode"] is None
+        and st_v1["data"]["schema_version"] is None
+        and st_v1["data"]["db_id"] is None
+        and st_v1["data"]["expect_mode_ok"] is None
+        and st_v1["data"]["contacts"] == 1,
         f"unexpected legacy v1 status: {st_v1}",
     )
     check(legacy_db.read_bytes() == v1_bytes, "legacy v1 bytes changed after status")
@@ -1304,7 +1318,7 @@ try:
         and st_rebuilt["data"]["mode"] == "demo"
         and st_rebuilt["data"]["schema_version"] == 2
         and isinstance(st_rebuilt["data"]["db_id"], str)
-        and len(st_rebuilt["data"]["db_id"]) > 0,
+        and bool(re.fullmatch(r"[0-9a-f]{32}", st_rebuilt["data"]["db_id"])),
         f"unexpected status after legacy reset: {st_rebuilt}",
     )
     record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v2 demo with demo counts and db_id")
@@ -1317,7 +1331,7 @@ try:
     try:
         orig_meta = mconn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
         for label, sql in (
-            ("INSERT OR REPLACE", "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, 2, 'real', 'forged', '2026-01-01T00:00:00Z')"),
+            ("INSERT OR REPLACE", "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, 2, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z')"),
             ("UPDATE mode", "UPDATE crm_meta SET mode = 'real'"),
             ("DELETE", "DELETE FROM crm_meta"),
         ):
@@ -1375,7 +1389,7 @@ try:
             id INTEGER PRIMARY KEY CHECK (id = 1),
             schema_version INTEGER NOT NULL CHECK (typeof(schema_version) = 'integer' AND schema_version >= 1),
             mode TEXT NOT NULL CHECK (typeof(mode) = 'text' AND mode IN ('demo', 'real')),
-            db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) > 0),
+            db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) = 32 AND db_id NOT GLOB '*[^0-9a-f]*'),
             created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0)
         );
         CREATE TRIGGER crm_meta_no_second_insert
@@ -1399,7 +1413,7 @@ try:
             SELECT RAISE(ABORT, 'crm_meta cannot be deleted');
         END;
         INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at)
-        VALUES (1, 2, 'real', 'hand-built-real-1', '2026-01-01T00:00:00Z');
+        VALUES (1, 2, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z');
         INSERT INTO contacts (id, kind, name, email, created_at)
         VALUES (1, 'person', 'Real Contact', 'real@example.com', '2026-01-01T00:00:00Z');
         """
@@ -1457,7 +1471,17 @@ try:
     dconn.close()
     dmg_bytes = dmg_db.read_bytes()
     rc, st_dmg = run_crm(current_step, current_feature, ["status"], db_env=str(dmg_db))
-    check(rc == 0 and st_dmg.get("ok") is True and st_dmg["data"]["kind"] == "damaged", f"expected kind='damaged', got {st_dmg}")
+    check(
+        rc == 0
+        and st_dmg.get("ok") is True
+        and st_dmg["data"]["kind"] == "damaged"
+        and st_dmg["data"]["mode"] is None
+        and st_dmg["data"]["schema_version"] is None
+        and st_dmg["data"]["db_id"] is None
+        and st_dmg["data"]["contacts"] is None
+        and st_dmg["data"]["expect_mode_ok"] is None,
+        f"expected kind='damaged' with null fields, got {st_dmg}",
+    )
     check(dmg_db.read_bytes() == dmg_bytes, "status modified damaged DB bytes")
     rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(dmg_db))
     check_error(rc, res, 1, "db_error", "contact.list", "damaged contact list")
@@ -1472,11 +1496,39 @@ try:
         and st_for["data"]["mode"] is None
         and st_for["data"]["schema_version"] is None
         and st_for["data"]["db_id"] is None
-        and st_for["data"]["contacts"] is None,
+        and st_for["data"]["contacts"] is None
+        and st_for["data"]["expect_mode_ok"] is None,
         f"unexpected foreign status: {st_for}",
     )
     check(bad_db.read_bytes() == bad_bytes, "status modified foreign file bytes")
     record_step(current_step, current_feature, current_entry, True, "status reported damaged and foreign kinds read-only while reads and reset failed closed with db_error")
+
+    current_step, current_feature, current_entry = "status.lookalike_object", "status-legacy-and-damaged", "./crm status"
+    lookalike_db = Path(work_dir) / "lookalike.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(lookalike_db))
+    check(rc == 0 and res.get("ok") is True, f"lookalike fixture init failed: {res}")
+    lconn = sqlite3.connect(str(lookalike_db))
+    lconn.execute("CREATE TABLE sqlitex_shadow (id INTEGER PRIMARY KEY, contact_id INTEGER REFERENCES contacts(id))")
+    lconn.commit()
+    lconn.close()
+    lookalike_bytes = lookalike_db.read_bytes()
+    rc, st_look = run_crm(current_step, current_feature, ["status"], db_env=str(lookalike_db))
+    check(
+        rc == 0
+        and st_look.get("ok") is True
+        and st_look["data"]["kind"] == "damaged"
+        and st_look["data"]["mode"] is None
+        and st_look["data"]["contacts"] is None
+        and st_look["data"]["expect_mode_ok"] is None,
+        f"expected kind='damaged' for sqlitex_shadow table, got {st_look}",
+    )
+    check(lookalike_db.read_bytes() == lookalike_bytes, "status modified lookalike DB bytes")
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(lookalike_db))
+    check_error(rc, res, 1, "db_error", "contact.list", "lookalike contact list")
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "ops"], db_env=str(lookalike_db))
+    check_error(rc, res, 1, "db_error", "reset", "lookalike reset")
+    check(lookalike_db.read_bytes() == lookalike_bytes, "refused commands modified lookalike DB bytes")
+    record_step(current_step, current_feature, current_entry, True, "demo DB with sqlitex_shadow table reported damaged and refused reads and reset with bytes unchanged")
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"

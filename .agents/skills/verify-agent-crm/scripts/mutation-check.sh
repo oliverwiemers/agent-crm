@@ -235,23 +235,23 @@ def mut_wrong_audit_entity_id(src: str) -> str:
 def mut_init_wipes_existing_db(src: str) -> str:
     return replace_once(
         src,
-        '            if not is_absent_path(db_path):\n'
-        '                kind = classify(conn)\n'
-        '                if kind != "current":\n'
-        '                    raise db_error_for_kind(kind, conn, db_path)\n'
-        '                info = read_db_info(conn)\n'
-        '                check_expect_mode(info.mode)\n'
-        '                return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}',
-        '            if not is_absent_path(db_path):\n'
-        '                kind = classify(conn)\n'
-        '                if kind != "current":\n'
-        '                    raise db_error_for_kind(kind, conn, db_path)\n'
-        '                info = read_db_info(conn)\n'
-        '                check_expect_mode(info.mode)\n'
-        '                for table in ("followups", "notes", "contacts", "audit_entries"):\n'
-        '                    conn.execute(f"DELETE FROM {table}")\n'
-        '                insert_seed_rows(conn, load_demo_seed())\n'
-        '                return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}',
+        '        try:\n'
+        '            kind = classify(conn)\n'
+        '            if kind != "current":\n'
+        '                raise db_error_for_kind(kind, conn, db_path)\n'
+        '            info = read_db_info(conn)\n'
+        '            check_expect_mode(info.mode)\n'
+        '            return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}',
+        '        try:\n'
+        '            kind = classify(conn)\n'
+        '            if kind != "current":\n'
+        '                raise db_error_for_kind(kind, conn, db_path)\n'
+        '            info = read_db_info(conn)\n'
+        '            check_expect_mode(info.mode)\n'
+        '            for table in ("followups", "notes", "contacts", "audit_entries"):\n'
+        '                conn.execute(f"DELETE FROM {table}")\n'
+        '            insert_seed_rows(conn, load_demo_seed())\n'
+        '            return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}',
     )
 
 
@@ -271,12 +271,12 @@ def mut_name_filter_sql_like(src: str) -> str:
 def mut_reset_alters_seeded_rows(src: str) -> str:
     return replace_once(
         src,
-        '        create_schema(conn, "demo", str(uuid.uuid4()))\n'
+        '        create_schema(conn, "demo", uuid.uuid4().hex)\n'
         '        insert_seed_rows(conn, seed)\n'
         '        changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}',
         '        if seed["contacts"]:\n'
         '            seed = {**seed, "contacts": [{**seed["contacts"][0], "name": seed["contacts"][0]["name"] + " (altered)"}, *seed["contacts"][1:]]}\n'
-        '        create_schema(conn, "demo", str(uuid.uuid4()))\n'
+        '        create_schema(conn, "demo", uuid.uuid4().hex)\n'
         '        insert_seed_rows(conn, seed)\n'
         '        changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}',
     )
@@ -699,7 +699,7 @@ def mut_relative_db_from_script_dir(src: str) -> str:
     )
 
 
-# --- R1 mutants (5) ---
+# --- R1 mutants (6) ---
 
 def mut_status_reports_wrong_mode(src: str) -> str:
     return replace_once(
@@ -765,6 +765,14 @@ def mut_expect_mode_ignored(src: str) -> str:
         'def check_expect_mode(actual_mode: str) -> None:\n'
         '    return\n'
         '    expected = get_expect_mode()',
+    )
+
+
+def mut_manifest_like_wildcard(src: str) -> str:
+    return replace_once(
+        src,
+        '"SELECT type, name FROM sqlite_master WHERE substr(name,1,7) <> \'sqlite_\'"',
+        '"SELECT type, name FROM sqlite_master WHERE name NOT LIKE \'sqlite_%\'"',
     )
 
 
@@ -839,12 +847,13 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("round3-new", "name_filter_prefix_only", "contact.list.filter_midstring", mut_name_filter_prefix_only),
     ("round3-new", "blank_email_accepted", "guard.blank_email", mut_blank_email_accepted),
     ("round3-new", "relative_db_from_script_dir", "init.relative_db_cwd", mut_relative_db_from_script_dir),
-    # 5 R1 mutants
+    # 6 R1 mutants
     ("r1-new", "status_reports_wrong_mode", "status.demo", mut_status_reports_wrong_mode),
     ("r1-new", "legacy_check_skipped", "legacy.refused", mut_legacy_check_skipped),
     ("r1-new", "reset_ignores_mode", "reset.refuses_real", mut_reset_ignores_mode),
     ("r1-new", "second_row_trigger_missing", "meta.insert_or_replace_blocked", mut_second_row_trigger_missing),
     ("r1-new", "expect_mode_ignored", "expect_mode.mismatch", mut_expect_mode_ignored),
+    ("r1-new", "manifest_like_wildcard", "status.lookalike_object", mut_manifest_like_wildcard),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
