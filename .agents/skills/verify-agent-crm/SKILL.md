@@ -14,16 +14,22 @@ Use this skill to check user-facing behavior of the `./crm` CLI in this reposito
 `scripts/verify-loop.sh` drives and asserts these `README.md` behaviors on an isolated temp copy:
 
 - **Loop commands:** `contact add`, `contact list` (`--name`, `--limit`), `contact show`, `note add`, `followup add`, `followup due` (default UTC `as_of`, date-only/full-timestamp `--as-of`, `due_at <= as_of`), `followup close` (including `already_closed`), and `audit` (exact `--by`, `--limit`).
-- **JSON envelope, exit codes, and error precedence:** single-line JSON on `stdout` (`--help`/`-h` plain-text exemption), `0`/`1`/`2` exit codes, `command: null` on missing/unknown commands, and `invalid_args` > `missing_actor` > `db_error` > `not_found`/`already_closed`.
-- **Input validation:** exact flag names (no abbreviations, duplicates, or `--flag=value`), text trimming, actor rules (required on writes, `--actor` overrides `AGENT_CRM_ACTOR`, rejected on reads and `init`), positive integer IDs, `--limit` bounds (`1`–`500`, default `20`), valid `--kind`/`--channel`, and strict timestamps.
+- **JSON envelope, exit codes, and error precedence:** single-line JSON on `stdout` (`--help`/`-h` plain-text exemption), `0`/`1`/`2` exit codes, `command: null` on no args, bare groups, and unknown subcommand of a known group, and `invalid_args` > `missing_actor` > `db_error` > `not_found`.
+- **Input validation:** exact flag names (no abbreviations, duplicates, or `--flag=value`), text trimming, actor rules (`missing_actor` on `contact add` and `reset`, `--actor` overrides `AGENT_CRM_ACTOR`, `--actor` rejected on reads and `init`), positive integer IDs, `--limit` (`0` and `501` rejected on `contact list`, `501` on `audit`, default `20`), valid `--kind`/`--channel`, and valid calendar dates (`2026-02-30` rejected).
 - **Ordering rules:** `contact list` and notes by `id` ascending, follow-ups in `contact show` and `followup due` by `(due_at, id)` ascending, and `audit` by `id` descending.
 - **`init` idempotency and non-CRM file protection:** creates parent dirs, resolves relative `AGENT_CRM_DB` from CWD, seeds absent or zero-byte DBs, preserves existing CRM DBs (`created: false`), and rejects non-CRM/non-SQLite files untouched.
-- **`reset` guards and reload:** requires `--yes` and an actor, leaves data intact on rejected calls, wipes prior records and audit history, reloads every `demo.json` row, and logs one `reset` audit entry.
+- **`reset` guards and reload:** requires `--yes` and an actor, the probe contact is still readable after rejected calls, wipes prior records and audit history, reloads every `demo.json` row, and logs one `reset` audit entry.
 - **Audit entries per write:** each write appends one `audit_entry` with trimmed actor, entity ID, `changes` payload, and UTC timestamp; failed writes append zero entries.
-- **Working-tree DB isolation:** `data/crm.db` in the source checkout is unchanged (or still absent) before and after the run.
+
+Harness property: `data/crm.db` in the source checkout is unchanged (or still absent) before and after the run.
 
 ### Does not guarantee
 
+- Timestamp format strictness (offsets, lowercase `t`/`z`, fractional seconds; covered in `tests/test_crm.py`).
+- `missing_actor` on `note add`, `followup add`, and `followup close`.
+- Unknown top-level command (`command: null`; covered in `tests/test_crm.py`).
+- Non-integer or negative `--limit` values, `--limit 1`, and `audit --limit 0` (covered in `tests/test_crm.py`).
+- `db_error` > `already_closed` precedence (pre-init `followup close`).
 - Missing or corrupt `demo.json` rollback (manual recipe only in [`features/init-reset-safety.md`](features/init-reset-safety.md)).
 - Mid-transaction crash atomicity.
 - 5-second SQLite busy-timeout lock contention.
@@ -32,8 +38,6 @@ Use this skill to check user-facing behavior of the `./crm` CLI in this reposito
 - 501-row max `--limit 500` saturation (unit-tested in `tests/test_crm.py` only).
 - Anything `README.md` does not promise.
 - Mutants outside the 65 targeted mutants in `scripts/mutation-check.sh`.
-
-Add a check to verify-loop.sh only when a mutant breaks a behavior listed under Guarantees. A mutant that breaks something outside it goes on the Does not guarantee list, not into the loop.
 
 ## Launch
 
@@ -229,8 +233,8 @@ This skill ships two executable scripts under `scripts/`:
   - Input and actor guards: invalid `--kind`, blank/empty `--email`, non-integer/zero/negative IDs, extra positional arguments, invalid `--channel`, duplicate flags, invalid calendar date (`2026-02-30`), abbreviated flags, `--flag=value`, `--actor` rejected on all four read commands and `init`, `--limit` bounds (`0`, `501`), missing contact on `note add` and `followup add` (`not_found`), missing ID on `followup close` and `contact show` (`not_found`), whitespace-only `AGENT_CRM_ACTOR` and `--actor` (`missing_actor`), and trimmed actor attribution.
   - Full `audit` payload, clock-checked audit timestamps, and zero failed-write assertions, exact `--by`, default `--limit 20` verified with `>20` rows on both `contact list` and `audit`, `reset` guards, full-row `reset` read-back against every row in `demo.json` with clock-checked `reset` audit timestamp, and before/after working-tree DB stat isolation.
   - Operational safety: fails closed if `mktemp -d` fails, guards `rm -rf` against unexpected paths (including `RAW_WORK_DIR` on early signals), always writes to a fresh per-run `run.<timestamp>.XXXXXX` subdirectory when `VERIFY_EVIDENCE_DIR` is set, flushes `INCOMPLETE` evidence before setup and after every step, enforces a 30s per-command timeout, and traps `INT`/`TERM` to terminate its Python driver and `./crm` child before cleanup.
-  - Known gaps not driven black-box by `verify-loop.sh` (not an exhaustive list): missing/corrupt `demo.json` rollback (manual recipe in [`features/init-reset-safety.md`](features/init-reset-safety.md)), mid-transaction crash atomicity (requires fault injection), 5-second SQLite busy-timeout lock contention, arbitrary filesystem/SQLite I/O failures, invalid UTF-8 / >64-bit integer boundaries, and 501-row max `--limit 500` saturation (covered in `tests/test_crm.py`).
-- `scripts/mutation-check.sh`: regression check applying 65 targeted contract-breaking mutants (22 round-1 + 21 round-2 + 22 round-3) to temporary copies of `crm` and checking that `verify-loop.sh` exits non-zero on each at its expected failing step while exiting `0` on the unmutated control copy. The 65/65 score counts 65 targeted mutants, each caught by `verify-loop.sh` failing on its expected step; this is separate from the 65 distinct loop steps in `verify-loop.sh`. Passing 65/65 shows targeted regression detection, not exhaustive contract coverage.
+  - Known gaps not driven black-box by `verify-loop.sh`: see [`### Does not guarantee`](#does-not-guarantee).
+- `scripts/mutation-check.sh`: regression check applying 65 targeted contract-breaking mutants (22 round-1 + 21 round-2 + 22 round-3) to temporary copies of `crm` and checking that `verify-loop.sh` exits non-zero on each at its expected failing step while exiting `0` on the unmutated control copy. The 65/65 score counts 65 targeted mutants, each caught by `verify-loop.sh` failing on its expected step; this is separate from the number of loop steps in `verify-loop.sh`. Passing 65/65 shows targeted regression detection, not exhaustive contract coverage.
 
 Invoke `verify-loop.sh` from the repository root:
 
@@ -256,7 +260,6 @@ Set `VERIFY_EVIDENCE_DIR=/tmp/my-evidence-dir` to control the parent directory f
 
 Keep `features/` and `scripts/verify-loop.sh` synchronized with `README.md` and `crm` whenever commands, flags, defaults, or error codes change:
 
-1. Diff the CLI contract in `README.md` and `crm` against the sub-features and recipes in `features/*.md`.
-2. Update affected feature files and `scripts/verify-loop.sh` assertions.
+1. Diff the CLI contract in `README.md` and `crm` against `### Guarantees` and the sub-features and recipes in `features/*.md`.
+2. When `README.md` adds a promise to verify black-box, add it to `### Guarantees` (and affected `features/*.md`) first, then add the `scripts/verify-loop.sh` check and a mutant in `scripts/mutation-check.sh`. A mutant that breaks something not listed under `### Guarantees` goes under `### Does not guarantee` instead of into the loop.
 3. Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` and `.agents/skills/verify-agent-crm/scripts/mutation-check.sh` to confirm the helper passes on clean `crm` and catches broken behavior on the expected step.
-4. Add a check to `verify-loop.sh` only when a mutant breaks a behavior listed under `### Guarantees`; put any mutant that breaks something outside it under `### Does not guarantee` instead of adding it to the loop.
