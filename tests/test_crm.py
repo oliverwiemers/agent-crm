@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import importlib.machinery
+import importlib.util
 import json
 import os
 from pathlib import Path
@@ -11,6 +13,7 @@ import sys
 import tempfile
 import time
 import unittest
+from unittest import mock
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
@@ -35,6 +38,7 @@ class CrmCliTest(unittest.TestCase):
     ) -> dict:
         env = os.environ.copy()
         env["AGENT_CRM_DB"] = db_path or self.db_path
+        env.pop("AGENT_CRM_EXPECT_MODE", None)
         if clear_actor:
             env.pop("AGENT_CRM_ACTOR", None)
         if env_extra:
@@ -547,6 +551,7 @@ class CrmCliTest(unittest.TestCase):
         # Read commands and init reject --actor, ignore AGENT_CRM_ACTOR.
         for argv in (
             ("init", "--actor", "a"),
+            ("status", "--actor", "a"),
             ("contact", "list", "--actor", "a"),
             ("contact", "show", "1", "--actor", "a"),
             ("followup", "due", "--actor", "a"),
@@ -926,6 +931,490 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(err["command"], "contact.add")
         self.assertEqual(err["error"]["code"], "db_error")
         self.assertGreaterEqual(elapsed, 4.5)
+
+    def _load_crm_module(self):
+        name = "_crm_r1_test_mod"
+        loader = importlib.machinery.SourceFileLoader(name, str(CRM_BIN))
+        spec = importlib.util.spec_from_loader(name, loader)
+        assert spec is not None
+        mod = importlib.util.module_from_spec(spec)
+        sys.modules[name] = mod
+        loader.exec_module(mod)
+        return mod
+
+    def _create_legacy_v1_db(self, db_path: str) -> None:
+        conn = sqlite3.connect(db_path)
+        conn.executescript(
+            """
+            CREATE TABLE contacts (
+                id INTEGER PRIMARY KEY,
+                kind TEXT NOT NULL CHECK (kind IN ('person', 'organization')),
+                name TEXT NOT NULL,
+                email TEXT,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE notes (
+                id INTEGER PRIMARY KEY,
+                contact_id INTEGER NOT NULL REFERENCES contacts(id),
+                channel TEXT NOT NULL CHECK (channel IN ('note', 'call', 'email', 'meeting')),
+                body TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            CREATE TABLE followups (
+                id INTEGER PRIMARY KEY,
+                contact_id INTEGER NOT NULL REFERENCES contacts(id),
+                summary TEXT NOT NULL,
+                due_at TEXT NOT NULL,
+                status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+                created_at TEXT NOT NULL,
+                closed_at TEXT,
+                CHECK ((status = 'open' AND closed_at IS NULL) OR (status = 'closed' AND closed_at IS NOT NULL))
+            );
+            CREATE TABLE audit_entries (
+                id INTEGER PRIMARY KEY,
+                actor TEXT NOT NULL,
+                action TEXT NOT NULL CHECK (action IN ('contact.add', 'note.add', 'followup.add', 'followup.close', 'reset')),
+                entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
+                entity_id INTEGER,
+                changes TEXT NOT NULL,
+                created_at TEXT NOT NULL
+            );
+            INSERT INTO contacts (id, kind, name, email, created_at)
+            VALUES (1, 'person', 'Legacy User', 'legacy@example.com', '2025-01-01T00:00:00Z');
+            """
+        )
+        conn.commit()
+        conn.close()
+
+    def _create_v2_db_with_mode(self, db_path: str, mode: str, db_id: str = "test-db-id") -> None:
+        crm_mod = self._load_crm_module()
+        conn = crm_mod.connect_sqlite(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            crm_mod.create_schema(conn, mode, db_id)
+            conn.execute(
+                "INSERT INTO contacts (id, kind, name, email, created_at) "
+                "VALUES (1, 'person', 'Real Person', 'real@example.com', '2026-01-01T00:00:00Z')"
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def test_status_all_kinds_and_uri_encoding(self) -> None:
+        seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
+
+        # Absent file: status answers without creating a file.
+        code, res, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["command"], "status")
+        self.assertIsNone(res["mode"])
+        self.assertEqual(res["data"]["kind"], "absent")
+        self.assertIsNone(res["data"]["mode"])
+        self.assertIsNone(res["data"]["schema_version"])
+        self.assertIsNone(res["data"]["db_id"])
+        self.assertIsNone(res["data"]["contacts"])
+        self.assertIsNone(res["data"]["notes"])
+        self.assertIsNone(res["data"]["followups"])
+        self.assertIsNone(res["data"]["audit_entries"])
+        self.assertTrue(res["data"]["expect_mode_ok"])
+        self.assertFalse(os.path.exists(self.db_path))
+
+        # Zero-byte file counts as absent and remains 0 bytes.
+        Path(self.db_path).write_bytes(b"")
+        code, res, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["kind"], "absent")
+        self.assertEqual(Path(self.db_path).stat().st_size, 0)
+
+        # Current demo DB.
+        self.init_db()
+        code, res, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["mode"], "demo")
+        self.assertEqual(res["data"]["kind"], "current")
+        self.assertEqual(res["data"]["mode"], "demo")
+        self.assertEqual(res["data"]["schema_version"], 2)
+        self.assertIsInstance(res["data"]["db_id"], str)
+        self.assertGreater(len(res["data"]["db_id"]), 0)
+        self.assertEqual(res["data"]["contacts"], len(seed["contacts"]))
+        self.assertEqual(res["data"]["notes"], len(seed["notes"]))
+        self.assertEqual(res["data"]["followups"], len(seed["followups"]))
+        self.assertEqual(res["data"]["audit_entries"], 0)
+        self.assertTrue(res["data"]["expect_mode_ok"])
+
+        # status is exempt from AGENT_CRM_EXPECT_MODE refusal and reports expect_mode_ok.
+        for expect_val, expected_ok in (("demo", True), ("real", False), ("bogus", False), ("", False)):
+            code, res, _ = self.run_crm("status", env_extra={"AGENT_CRM_EXPECT_MODE": expect_val})
+            self.assertEqual(code, 0, f"expect={expect_val!r}")
+            self.assertEqual(res["data"]["expect_mode_ok"], expected_ok, f"expect={expect_val!r}")
+
+        # Percent-encoded URI: path with '#', '?', '%', and spaces works read-only.
+        tricky_dir = Path(self.tmpdir.name) / "dir #1 ? %20 space"
+        tricky_dir.mkdir()
+        tricky_db = str(tricky_dir / "crm#2?v%3.db")
+        self.init_db(db_path=tricky_db)
+        before_bytes = Path(tricky_db).read_bytes()
+        code, res, _ = self.run_crm("status", db_path=tricky_db)
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["kind"], "current")
+        self.assertEqual(res["data"]["mode"], "demo")
+        self.assertEqual(Path(tricky_db).read_bytes(), before_bytes)
+
+        # Foreign non-SQLite file reports kind='foreign' with null fields, bytes untouched.
+        foreign_db = os.path.join(self.tmpdir.name, "foreign.db")
+        foreign_bytes = b"not a sqlite file\n"
+        Path(foreign_db).write_bytes(foreign_bytes)
+        code, res, _ = self.run_crm("status", db_path=foreign_db)
+        self.assertEqual(code, 0)
+        self.assertIsNone(res["mode"])
+        self.assertEqual(res["data"]["kind"], "foreign")
+        self.assertIsNone(res["data"]["mode"])
+        self.assertIsNone(res["data"]["schema_version"])
+        self.assertIsNone(res["data"]["db_id"])
+        self.assertIsNone(res["data"]["contacts"])
+        self.assertEqual(Path(foreign_db).read_bytes(), foreign_bytes)
+
+    def test_legacy_v1_refused_then_rebuilt_by_reset(self) -> None:
+        seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
+        self._create_legacy_v1_db(self.db_path)
+        before_bytes = Path(self.db_path).read_bytes()
+
+        # Non-reset commands refuse legacy_v1 with db_error and reset hint; bytes unchanged.
+        for argv in (
+            ("contact", "list"),
+            ("contact", "add", "--kind", "person", "--name", "Ada", "--actor", "a"),
+            ("init",),
+        ):
+            code, err, _ = self.run_crm(*argv)
+            self.assertEqual(code, 1, f"argv={argv}")
+            self.assertEqual(err["error"]["code"], "db_error")
+            self.assertIn("reset --yes", err["error"]["message"])
+            self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
+
+        # status reports legacy_v1 read-only without modifying bytes.
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(st["data"]["kind"], "legacy_v1")
+        self.assertIsNone(st["data"]["mode"])
+        self.assertEqual(st["data"]["contacts"], 1)
+        self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
+
+        # reset respects AGENT_CRM_EXPECT_MODE on legacy rebuild.
+        code, err, _ = self.run_crm(
+            "reset", "--yes", "--actor", "ops",
+            env_extra={"AGENT_CRM_EXPECT_MODE": "real"},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
+
+        # reset --yes rebuilds to v2 demo with demo counts and 1 audit entry.
+        code, res, _ = self.run_crm("reset", "--yes", "--actor", "ops")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["mode"], "demo")
+        self.assertEqual(res["data"]["contacts"], len(seed["contacts"]))
+        self.assertEqual(res["data"]["notes"], len(seed["notes"]))
+        self.assertEqual(res["data"]["followups"], len(seed["followups"]))
+        self.assertEqual(res["data"]["audit_entries"], 1)
+        self.assertEqual(res["data"]["audit_id"], 1)
+
+        code, st_after, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(st_after["data"]["kind"], "current")
+        self.assertEqual(st_after["data"]["mode"], "demo")
+        self.assertEqual(st_after["data"]["schema_version"], 2)
+        self.assertTrue(st_after["data"]["db_id"])
+
+    def test_real_mode_reset_refused_and_plain_init_keeps_mode(self) -> None:
+        self._create_v2_db_with_mode(self.db_path, "real", db_id="real-lineage-1")
+        before_bytes = Path(self.db_path).read_bytes()
+
+        # reset refuses real DB with bytes unchanged.
+        code, err, _ = self.run_crm("reset", "--yes", "--actor", "ops")
+        self.assertEqual(code, 1)
+        self.assertEqual(err["command"], "reset")
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
+
+        # Plain init keeps existing real mode.
+        code, res, _ = self.run_crm("init")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["mode"], "real")
+        self.assertFalse(res["data"]["created"])
+        self.assertEqual(res["data"]["contacts"], 1)
+
+        # Reads report top-level mode='real'.
+        code, res_list, _ = self.run_crm("contact", "list")
+        self.assertEqual(code, 0)
+        self.assertEqual(res_list["mode"], "real")
+        self.assertEqual(len(res_list["data"]["contacts"]), 1)
+
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(st["mode"], "real")
+        self.assertEqual(st["data"]["kind"], "current")
+        self.assertEqual(st["data"]["mode"], "real")
+        self.assertEqual(st["data"]["db_id"], "real-lineage-1")
+
+    def test_crm_meta_triggers_block_second_row_update_delete(self) -> None:
+        self.init_db()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            orig_row = conn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
+            for sql in (
+                "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) "
+                "VALUES (1, 2, 'real', 'forged', '2026-01-01T00:00:00Z')",
+                "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at) "
+                "VALUES (2, 2, 'demo', 'second', '2026-01-01T00:00:00Z')",
+                "UPDATE crm_meta SET mode = 'real'",
+                "UPDATE crm_meta SET db_id = 'forged'",
+                "UPDATE crm_meta SET created_at = '2020-01-01T00:00:00Z'",
+                "DELETE FROM crm_meta",
+            ):
+                with self.assertRaises(sqlite3.IntegrityError, msg=f"Trigger did not block: {sql}"):
+                    conn.execute(sql)
+            self.assertEqual(
+                conn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone(),
+                orig_row,
+            )
+            # schema_version update is permitted for future migrations.
+            conn.execute("UPDATE crm_meta SET schema_version = 3")
+            conn.commit()
+        finally:
+            conn.close()
+
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(st["data"]["kind"], "newer")
+
+    def test_damaged_newer_and_unknown_mode_fixtures_refused_including_reset(self) -> None:
+        def assert_fixture_refused(db_file: str, expected_kind: str, label: str) -> None:
+            before = Path(db_file).read_bytes()
+            code, st, _ = self.run_crm("status", db_path=db_file)
+            self.assertEqual(code, 0, f"{label} status failed: {st}")
+            self.assertEqual(st["data"]["kind"], expected_kind, f"{label}: {st}")
+            self.assertEqual(Path(db_file).read_bytes(), before, f"{label}: status modified bytes")
+
+            for argv in (("contact", "list"), ("init",), ("reset", "--yes", "--actor", "ops")):
+                code, err, _ = self.run_crm(*argv, db_path=db_file)
+                self.assertEqual(code, 1, f"{label} argv={argv}: {err}")
+                self.assertEqual(err["error"]["code"], "db_error", f"{label} argv={argv}: {err}")
+                self.assertEqual(Path(db_file).read_bytes(), before, f"{label} argv={argv} modified bytes")
+
+        # 1. Zero-row crm_meta -> damaged.
+        zero_meta = os.path.join(self.tmpdir.name, "zero_meta.db")
+        self.init_db(db_path=zero_meta)
+        conn = sqlite3.connect(zero_meta)
+        conn.execute("DROP TRIGGER crm_meta_no_delete")
+        conn.execute("DELETE FROM crm_meta")
+        conn.execute(
+            "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta "
+            "BEGIN SELECT RAISE(ABORT, 'crm_meta cannot be deleted'); END"
+        )
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(zero_meta, "damaged", "zero-row crm_meta")
+
+        # 2. Wrong-typed crm_meta (text schema_version, int mode, blob db_id, id=2) -> damaged.
+        for idx, (vals, desc) in enumerate((
+            ("(1, '2', 'demo', 'abc', '2026-01-01T00:00:00Z')", "text schema_version"),
+            ("(1, 2, 123, 'abc', '2026-01-01T00:00:00Z')", "int mode"),
+            ("(1, 2, 'demo', X'0102', '2026-01-01T00:00:00Z')", "blob db_id"),
+            ("(2, 2, 'demo', 'abc', '2026-01-01T00:00:00Z')", "id=2"),
+        )):
+            wt_db = os.path.join(self.tmpdir.name, f"wrong_type_{idx}.db")
+            self.init_db(db_path=wt_db)
+            conn = sqlite3.connect(wt_db)
+            conn.execute("DROP TABLE crm_meta")
+            conn.execute(
+                "CREATE TABLE crm_meta (id, schema_version, mode, db_id, created_at)"
+            )
+            conn.execute(
+                "CREATE TRIGGER crm_meta_no_second_insert BEFORE INSERT ON crm_meta "
+                "WHEN (SELECT COUNT(*) FROM crm_meta) >= 1 BEGIN SELECT RAISE(ABORT, 'x'); END"
+            )
+            conn.execute(
+                "CREATE TRIGGER crm_meta_immutable BEFORE UPDATE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
+            )
+            conn.execute(
+                "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
+            )
+            conn.execute(f"INSERT INTO crm_meta VALUES {vals}")
+            conn.commit()
+            conn.close()
+            assert_fixture_refused(wt_db, "damaged", f"wrong-typed crm_meta ({desc})")
+
+        # 3. schema_version disagreeing with objects present:
+        # 3a. schema_version=1 with crm_meta present -> damaged.
+        sv1_db = os.path.join(self.tmpdir.name, "sv1_with_meta.db")
+        self.init_db(db_path=sv1_db)
+        conn = sqlite3.connect(sv1_db)
+        conn.execute("UPDATE crm_meta SET schema_version = 1")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(sv1_db, "damaged", "schema_version=1 with crm_meta")
+
+        # 3b. schema_version=2 with missing trigger -> damaged.
+        miss_trig = os.path.join(self.tmpdir.name, "missing_trigger.db")
+        self.init_db(db_path=miss_trig)
+        conn = sqlite3.connect(miss_trig)
+        conn.execute("DROP TRIGGER crm_meta_no_delete")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(miss_trig, "damaged", "missing trigger")
+
+        # 3c. schema_version=2 with extra unknown table referencing contacts -> damaged.
+        extra_tbl = os.path.join(self.tmpdir.name, "extra_table.db")
+        self.init_db(db_path=extra_tbl)
+        conn = sqlite3.connect(extra_tbl)
+        conn.execute("CREATE TABLE external_ref (id INTEGER PRIMARY KEY, contact_id INTEGER REFERENCES contacts(id))")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(extra_tbl, "damaged", "extra foreign table")
+
+        # 3d. Hash columns on audit_entries without crm_meta -> damaged (not legacy_v1).
+        hash_no_meta = os.path.join(self.tmpdir.name, "hash_no_meta.db")
+        self._create_legacy_v1_db(hash_no_meta)
+        conn = sqlite3.connect(hash_no_meta)
+        conn.execute("ALTER TABLE audit_entries ADD COLUMN hash TEXT")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(hash_no_meta, "damaged", "hash column without crm_meta")
+
+        # 4. Newer schema_version -> newer, refused with db_error.
+        newer_db = os.path.join(self.tmpdir.name, "newer.db")
+        self.init_db(db_path=newer_db)
+        conn = sqlite3.connect(newer_db)
+        conn.execute("UPDATE crm_meta SET schema_version = 99")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(newer_db, "newer", "newer schema_version=99")
+
+        # 5. Unknown mode string -> newer, fail closed with db_error.
+        unk_mode_db = os.path.join(self.tmpdir.name, "unknown_mode.db")
+        self.init_db(db_path=unk_mode_db)
+        conn = sqlite3.connect(unk_mode_db)
+        conn.execute("DROP TABLE crm_meta")
+        conn.execute(
+            "CREATE TABLE crm_meta (id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL, "
+            "mode TEXT NOT NULL, db_id TEXT NOT NULL, created_at TEXT NOT NULL)"
+        )
+        conn.execute(
+            "CREATE TRIGGER crm_meta_no_second_insert BEFORE INSERT ON crm_meta "
+            "WHEN (SELECT COUNT(*) FROM crm_meta) >= 1 BEGIN SELECT RAISE(ABORT, 'x'); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER crm_meta_immutable BEFORE UPDATE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
+        )
+        conn.execute(
+            "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
+        )
+        conn.execute("INSERT INTO crm_meta VALUES (1, 2, 'staging', 'abc-1', '2026-01-01T00:00:00Z')")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(unk_mode_db, "newer", "unknown mode staging")
+
+    def test_expect_mode_rules_and_precedence(self) -> None:
+        # On absent DB: init/reset check mode about to be created; invalid values refused.
+        for env_val in ("real", "bogus", ""):
+            for argv in (("init",), ("reset", "--yes", "--actor", "ops")):
+                code, err, _ = self.run_crm(*argv, env_extra={"AGENT_CRM_EXPECT_MODE": env_val})
+                self.assertEqual(code, 1, f"argv={argv} expect={env_val!r}")
+                self.assertEqual(err["error"]["code"], "refused")
+                self.assertFalse(os.path.exists(self.db_path))
+
+        # Precedence: db_error (absent DB) beats refused (AGENT_CRM_EXPECT_MODE mismatch).
+        code, err, _ = self.run_crm("contact", "list", env_extra={"AGENT_CRM_EXPECT_MODE": "real"})
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+
+        # Matching EXPECT_MODE=demo allows init.
+        code, res, _ = self.run_crm("init", env_extra={"AGENT_CRM_EXPECT_MODE": "demo"})
+        self.assertEqual(code, 0)
+        self.assertEqual(res["mode"], "demo")
+        self.assertTrue(res["data"]["created"])
+
+        # Existing demo DB with mismatch or invalid value -> refused.
+        for env_val in ("real", "bogus", ""):
+            for argv in (
+                ("contact", "list"),
+                ("init",),
+                ("reset", "--yes", "--actor", "ops"),
+                ("contact", "show", "9999"),  # refused beats not_found
+            ):
+                code, err, _ = self.run_crm(*argv, env_extra={"AGENT_CRM_EXPECT_MODE": env_val})
+                self.assertEqual(code, 1, f"argv={argv} expect={env_val!r}")
+                self.assertEqual(err["error"]["code"], "refused")
+
+        # Precedence: invalid_args and missing_actor beat refused.
+        code, err, _ = self.run_crm("contact", "list", "--limit", "0", env_extra={"AGENT_CRM_EXPECT_MODE": "real"})
+        self.assertEqual(code, 2)
+        self.assertEqual(err["error"]["code"], "invalid_args")
+
+        code, err, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Ada",
+            env_extra={"AGENT_CRM_EXPECT_MODE": "real"},
+        )
+        self.assertEqual(code, 2)
+        self.assertEqual(err["error"]["code"], "missing_actor")
+
+    def test_crash_mid_reset_preserves_pre_reset_file_and_triggers(self) -> None:
+        self.init_db()
+        added = self.create_contact(name="Survives Crash", actor="setup")
+        code, st_before, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        orig_db_id = st_before["data"]["db_id"]
+        orig_contacts = st_before["data"]["contacts"]
+
+        crm_mod = self._load_crm_module()
+        drops_observed: list[int] = []
+
+        def fail_after_drops(conn, mode, db_id):
+            remaining = conn.execute(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+            ).fetchone()[0]
+            drops_observed.append(remaining)
+            raise RuntimeError("simulated crash after drops")
+
+        with mock.patch.object(crm_mod, "create_schema", side_effect=fail_after_drops):
+            with self.assertRaisesRegex(RuntimeError, "simulated crash after drops"):
+                crm_mod.handle_reset({}, "crash-agent", crm_mod.Target(path=self.db_path, explicit=True))
+
+        # Confirm drops actually ran inside the transaction before the crash.
+        self.assertEqual(drops_observed, [0])
+
+        # Pre-reset file, db_id, added contact, and triggers all survived rollback.
+        code, st_after, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(st_after["data"]["kind"], "current")
+        self.assertEqual(st_after["data"]["mode"], "demo")
+        self.assertEqual(st_after["data"]["schema_version"], 2)
+        self.assertEqual(st_after["data"]["db_id"], orig_db_id)
+        self.assertEqual(st_after["data"]["contacts"], orig_contacts)
+
+        code, show_res, _ = self.run_crm("contact", "show", str(added["id"]))
+        self.assertEqual(code, 0)
+        self.assertEqual(show_res["data"]["contact"]["name"], "Survives Crash")
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            triggers = {
+                row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'trigger'").fetchall()
+            }
+            self.assertEqual(
+                triggers,
+                {"crm_meta_no_second_insert", "crm_meta_immutable", "crm_meta_no_delete"},
+            )
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute(
+                    "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) "
+                    "VALUES (1, 2, 'real', 'forged', '2026-01-01T00:00:00Z')"
+                )
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("DELETE FROM crm_meta")
+        finally:
+            conn.close()
 
 
 if __name__ == "__main__":
