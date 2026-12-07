@@ -16,11 +16,11 @@ cd agent-crm
 ./crm init
 ```
 
-`./crm init` creates the database from `demo.json` only when the file does not exist. If an `agent-crm` database already exists, `./crm init` leaves it untouched and returns `created: false`.
+`./crm init` creates the database from `demo.json` only when the database file is absent or zero bytes. If an `agent-crm` database already exists, `./crm init` leaves it untouched and returns `created: false`.
 
 ## Run the CRM loop
 
-Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When both are set, `--actor` takes precedence. Read commands (`contact show`, `followup due`, and `audit`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
+Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, and `audit`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
 
 Run these commands top to bottom after `./crm init`:
 
@@ -49,24 +49,26 @@ FOLLOWUP_ID=$(./crm followup add --contact "$CONTACT_ID" --summary "Review scope
 
 ## Command reference
 
-Pass `--actor` after the subcommand on write commands, not before the subcommand.
+Pass `--actor` after the subcommand on write commands, not before the subcommand. Flags must match their full names exactly. Abbreviated flag prefixes such as `--y` or `--lim` return `invalid_args`.
 
 | Command | Arguments and defaults | Notes |
 | --- | --- | --- |
-| `init` | None | Creates database from `demo.json` if absent. Leaves an existing database untouched. |
+| `init` | None | Creates database from `demo.json` if absent or zero bytes. Leaves an existing database untouched. |
 | `reset` | `--yes` (required), `--actor <name>` | Wipes prior records and audit history, reloads `demo.json`, writes one audit entry. |
 | `contact add` | `--kind` (`person` or `organization`, required), `--name` (required), `--email` (optional, default `null`), `--actor` | Duplicates are allowed. `id` is the only identity. |
+| `contact list` | `--name <substring>` (optional, case-insensitive substring match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns contacts ordered by `id` ascending. No pagination in v1. |
 | `contact show <id>` | Positional `<id>` (required) | Returns contact, notes (`id` ascending), and follow-ups (`due_at` then `id` ascending). |
 | `note add` | `--contact <id>` (required), `--body` (required), `--channel` (`note`, `call`, `email`, or `meeting`, default `note`), `--actor` | Fails with `not_found` if contact is absent. |
 | `followup add` | `--contact <id>` (required), `--summary` (required), `--due <ts>` (required), `--actor` | Fails with `not_found` if contact is absent. |
 | `followup due` | `--as-of <ts>` (optional, default current UTC time) | Returns open follow-ups with `due_at <= as_of`, ordered by `due_at` then `id` ascending. |
 | `followup close <id>` | Positional `<id>` (required), `--actor` | Fails with `not_found` if absent or `already_closed` if closed. |
-| `audit` | `--by <actor>` (optional exact match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns entries newest first (`id` descending). |
+| `audit` | `--by <actor>` (optional exact match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns entries newest first (`id` descending). No pagination in v1. |
 
 Shared validation rules apply across all commands:
 
-- Text arguments (`--name`, `--body`, `--summary`, `--email` when passed, `--actor`, `AGENT_CRM_ACTOR`, and `--by`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
+- Passed text arguments (`--name`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, and `--by`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
 - All IDs (`<id>` and `--contact`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`.
+- `--limit` accepts a base-10 integer from `1` to `500`, with a default of `20`. Non-integer or out-of-range values return `invalid_args`. Both `contact list` and `audit` cap at 500 with no pagination in v1.
 - Timestamps (`--due` and `--as-of`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
 - A date-only `--due` such as `2026-12-07` stores `2026-12-07T00:00:00Z`. A date-only `--as-of` such as `2026-12-07` evaluates as `2026-12-07T23:59:59Z`.
 
@@ -93,7 +95,7 @@ The `audit_entry.changes` object has a fixed shape per action:
 
 ### JSON envelope and exit codes
 
-Every invocation prints one JSON object to `stdout` and nothing else to `stdout`, except `--help` or `-h`, which prints plain-text usage to `stdout` and exits `0`. Callers parse `stdout` only. `stderr` is not part of the contract. Each write command commits the record change and its `audit_entry` in one SQLite transaction.
+Every invocation prints one JSON object to `stdout` and nothing else to `stdout`, except `--help` or `-h`, which prints plain-text usage to `stdout` and exits `0`. Callers parse `stdout` only. `stderr` is not part of the contract. Each write command commits its record change and `audit_entry` in one SQLite transaction. `init` and `reset` are each atomic, so an interrupted run never leaves partial tables or seed rows.
 
 On success, the process exits `0`, sets `ok` to `true`, and puts the result in `data`. Example IDs and timestamps are illustrative:
 
@@ -106,6 +108,7 @@ Each command returns fixed keys inside `data`:
 - `init` returns `db_path` (string), `created` (boolean), and integer row counts `contacts`, `notes`, `followups`, and `audit_entries`.
 - `reset` returns `db_path` (string), integer row counts `contacts`, `notes`, `followups`, and `audit_entries`, and `audit_id` (integer).
 - `contact.add` returns `contact` and `audit_id`.
+- `contact.list` returns `contacts`.
 - `contact.show` returns `contact`, `notes`, and `followups`.
 - `note.add` returns `note` and `audit_id`.
 - `followup.add` returns `followup` and `audit_id`.
@@ -113,22 +116,31 @@ Each command returns fixed keys inside `data`:
 - `followup.close` returns `followup` and `audit_id`.
 - `audit` returns `entries`.
 
-On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message`. If the subcommand is missing, unknown, or unparseable, `command` is `null`:
+On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message`:
 
 ```json
 {"ok": false, "command": "contact.add", "error": {"code": "missing_actor", "message": "Provide --actor or set AGENT_CRM_ACTOR."}}
 ```
 
+If the subcommand is missing, unknown, or unparseable, `command` is `null`.
+
 Error codes map to two non-zero exit codes:
 
-- Exit code `2` returns `invalid_args` for bad flags, unknown subcommands, missing `--yes` on `reset`, invalid IDs, invalid timestamps, out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor.
-- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, or `db_error` for a missing database before `init`, a non-`agent-crm` target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another SQLite I/O failure.
+- Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
+- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, or `db_error` for a missing database before `init`, a non-`agent-crm` target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
+
+When multiple errors apply, checks run in this order:
+
+1. Argument parsing and validation return `invalid_args`.
+2. Actor resolution returns `missing_actor`.
+3. Database and `demo.json` checks return `db_error`.
+4. Record lookup and state checks return `not_found` or `already_closed`.
 
 ## Audit trail
 
 Write commands append one `audit_entry` whose `action` is `contact.add`, `note.add`, `followup.add`, `followup.close`, or `reset`. `./crm init` seeds `demo.json` with zero audit entries. The actor is a self-asserted string and the SQLite file is user-writable, so the audit trail provides attribution by convention and is not tamper-evident.
 
-Read the 20 most recent entries or filter by actor and limit:
+`audit` has no pagination in v1, so entries older than the latest 500 are not reachable from the CLI. Read the 20 most recent entries, or filter with `--by` and `--limit` up to 500:
 
 ```sh
 ./crm audit
@@ -143,9 +155,9 @@ An `audit` call returns entries in this shape:
 
 ## Storage and reset
 
-By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. Do not store real personal data in v1.
+By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/` and `*.db`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. `init` and `reset` create missing parent directories for the database path. Do not store real personal data in v1.
 
-Commands other than `init` and `reset` require an existing `agent-crm` database and return `db_error` if it is absent. All commands return `db_error` without modifying the file if the target file exists and is not an `agent-crm` SQLite database containing the `contacts`, `notes`, `followups`, and `audit_entries` tables.
+A zero-byte database file counts as absent. Commands other than `init` and `reset` require an existing `agent-crm` database and return `db_error` when the database file is absent. If the target file is non-empty and is not an `agent-crm` SQLite database containing the `contacts`, `notes`, `followups`, and `audit_entries` tables, every command returns `db_error` without modifying the file.
 
 `./crm reset` erases all existing contacts, notes, follow-ups, and the prior audit trail, then loads `demo.json` and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
 
