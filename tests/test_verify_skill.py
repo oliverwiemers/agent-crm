@@ -1,0 +1,314 @@
+from __future__ import annotations
+
+import json
+import os
+from pathlib import Path
+import shlex
+import shutil
+import signal
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+import unittest
+
+
+REPO_ROOT = Path(__file__).resolve().parent.parent
+VERIFY_LOOP = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "scripts" / "verify-loop.sh"
+CRM_BIN = REPO_ROOT / "crm"
+DEMO_JSON = REPO_ROOT / "demo.json"
+
+
+class VerifySkillSafetyTest(unittest.TestCase):
+    def setUp(self) -> None:
+        self.tmpdir = Path(tempfile.mkdtemp(prefix="test-verify-skill."))
+
+    def tearDown(self) -> None:
+        shutil.rmtree(self.tmpdir, ignore_errors=True)
+
+    def _make_fake_repo(self, name: str = "fakerepo") -> Path:
+        repo = self.tmpdir / name
+        repo.mkdir()
+        shutil.copy2(CRM_BIN, repo / "crm")
+        (repo / "crm").chmod((repo / "crm").stat().st_mode | stat.S_IXUSR)
+        shutil.copy2(DEMO_JSON, repo / "demo.json")
+        (repo / "sentinel.txt").write_text("do-not-delete\n", encoding="utf-8")
+        return repo
+
+    def _write_exe(self, path: Path, content: str) -> None:
+        path.write_text(content, encoding="utf-8")
+        path.chmod(0o755)
+
+    def test_failing_mktemp_shim_exits_nonzero_writes_nothing_removes_nothing(self) -> None:
+        fakerepo = self._make_fake_repo()
+        shim_bin = self.tmpdir / "shim-bin"
+        shim_bin.mkdir()
+        rm_log = self.tmpdir / "rm.log"
+
+        self._write_exe(
+            shim_bin / "mktemp",
+            "#!/bin/sh\necho 'mktemp: simulated failure' >&2\nexit 1\n",
+        )
+        self._write_exe(
+            shim_bin / "rm",
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(rm_log))}\nexit 0\n",
+        )
+
+        before_entries = sorted(p.name for p in fakerepo.iterdir())
+        for ev_env in (None, str(self.tmpdir / "preset-ev")):
+            env = os.environ.copy()
+            env["PATH"] = f"{shim_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+            env["VERIFY_PYTHON"] = sys.executable
+            if ev_env is None:
+                env.pop("VERIFY_EVIDENCE_DIR", None)
+            else:
+                env["VERIFY_EVIDENCE_DIR"] = ev_env
+
+            proc = subprocess.run(
+                [str(VERIFY_LOOP), str(fakerepo)],
+                cwd=str(fakerepo),
+                env=env,
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"Expected non-zero exit, got 0: {proc.stdout}")
+            self.assertTrue(fakerepo.is_dir(), "fakerepo directory was removed")
+            self.assertEqual(sorted(p.name for p in fakerepo.iterdir()), before_entries)
+            self.assertFalse((fakerepo / "data").exists(), "data/ was written into source dir")
+            self.assertEqual((fakerepo / "sentinel.txt").read_text(encoding="utf-8"), "do-not-delete\n")
+            self.assertFalse(rm_log.exists(), f"rm was invoked unexpectedly: {rm_log.read_text() if rm_log.exists() else ''}")
+
+    def test_failing_second_mktemp_shim_writes_nothing_removes_nothing(self) -> None:
+        fakerepo = self._make_fake_repo("fakerepo2")
+        shim_bin = self.tmpdir / "shim-bin-2"
+        shim_bin.mkdir()
+        rm_log = self.tmpdir / "rm2.log"
+        counter_file = self.tmpdir / "mktemp.count"
+        real_mktemp = shutil.which("mktemp") or "/usr/bin/mktemp"
+
+        self._write_exe(
+            shim_bin / "mktemp",
+            f"#!/bin/sh\n"
+            f"count=0\n"
+            f"[ -f {shlex.quote(str(counter_file))} ] && count=$(cat {shlex.quote(str(counter_file))})\n"
+            f"count=$((count + 1))\n"
+            f"printf '%d' \"$count\" > {shlex.quote(str(counter_file))}\n"
+            f"if [ \"$count\" -eq 1 ]; then\n"
+            f"  exec {shlex.quote(real_mktemp)} \"$@\"\n"
+            f"fi\n"
+            f"echo 'mktemp: simulated second failure' >&2\n"
+            f"exit 1\n",
+        )
+        self._write_exe(
+            shim_bin / "rm",
+            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(rm_log))}\nexit 0\n",
+        )
+
+        ev_parent = self.tmpdir / "ev2"
+        env = os.environ.copy()
+        env["PATH"] = f"{shim_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        env["VERIFY_PYTHON"] = sys.executable
+        env["VERIFY_EVIDENCE_DIR"] = str(ev_parent)
+
+        proc = subprocess.run(
+            [str(VERIFY_LOOP), str(fakerepo)],
+            cwd=str(fakerepo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(proc.returncode, 0)
+        self.assertTrue(fakerepo.is_dir())
+        self.assertFalse((fakerepo / "data").exists())
+        self.assertFalse(rm_log.exists(), f"rm was invoked unexpectedly: {rm_log.read_text() if rm_log.exists() else ''}")
+
+    def test_per_run_evidence_subdir_always_used(self) -> None:
+        good_repo = self._make_fake_repo("goodrepo")
+        bad_repo = self._make_fake_repo("badrepo")
+        self._write_exe(bad_repo / "crm", "#!/bin/sh\necho 'broken'\nexit 1\n")
+
+        ev_parent = self.tmpdir / "shared-ev"
+        env = os.environ.copy()
+        env["VERIFY_EVIDENCE_DIR"] = str(ev_parent)
+        env["VERIFY_PYTHON"] = sys.executable
+
+        p1 = subprocess.run([str(VERIFY_LOOP), str(good_repo)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertEqual(p1.returncode, 0, p1.stdout + p1.stderr)
+        p2 = subprocess.run([str(VERIFY_LOOP), str(bad_repo)], env=env, capture_output=True, text=True, timeout=60)
+        self.assertNotEqual(p2.returncode, 0)
+
+        self.assertFalse((ev_parent / "transcript.log").exists(), "top-level transcript.log must not exist")
+        self.assertFalse((ev_parent / "summary.json").exists(), "top-level summary.json must not exist")
+        summaries = sorted(ev_parent.glob("run.*/summary.json"))
+        self.assertEqual(len(summaries), 2, f"Expected 2 per-run summary.json files, found {summaries}")
+        statuses = {json.loads(s.read_text(encoding="utf-8"))["status"] for s in summaries}
+        self.assertEqual(statuses, {"PASS", "FAIL"})
+
+    def test_sigterm_kills_python_and_crm_child(self) -> None:
+        slow_repo = self._make_fake_repo("slowrepo")
+        pid_file = self.tmpdir / "crm.pid"
+        self._write_exe(
+            slow_repo / "crm",
+            f"#!/usr/bin/env python3\n"
+            f"import os, time\n"
+            f"open({str(pid_file)!r}, 'w').write(str(os.getpid()))\n"
+            f"time.sleep(20)\n",
+        )
+
+        ev_parent = self.tmpdir / "sigterm-ev"
+        env = os.environ.copy()
+        env["VERIFY_EVIDENCE_DIR"] = str(ev_parent)
+        env["VERIFY_PYTHON"] = sys.executable
+
+        proc = subprocess.Popen(
+            [str(VERIFY_LOOP), str(slow_repo)],
+            env=env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            text=True,
+        )
+        deadline = time.monotonic() + 10.0
+        while not pid_file.exists() and time.monotonic() < deadline:
+            time.sleep(0.05)
+        self.assertTrue(pid_file.exists(), "slow crm child did not start in time")
+        crm_pid = int(pid_file.read_text(encoding="utf-8").strip())
+
+        t0 = time.monotonic()
+        proc.send_signal(signal.SIGTERM)
+        out, err = proc.communicate(timeout=5)
+        elapsed = time.monotonic() - t0
+        self.assertLess(elapsed, 5.0, f"verify-loop.sh took too long to exit on SIGTERM ({elapsed:.2f}s)")
+        self.assertEqual(proc.returncode, 143, f"Expected exit 143 on SIGTERM, got {proc.returncode}: {out} {err}")
+
+        # Give OS a brief moment to reap the killed child, then confirm crm child is gone.
+        time.sleep(0.1)
+        with self.assertRaises(ProcessLookupError, msg=f"crm child pid={crm_pid} is still alive after SIGTERM"):
+            os.kill(crm_pid, 0)
+
+        summaries = sorted(ev_parent.glob("run.*/summary.json"))
+        self.assertEqual(len(summaries), 1)
+        transcript_file = summaries[0].parent / "transcript.log"
+        snapshot = transcript_file.read_text(encoding="utf-8")
+        time.sleep(0.2)
+        self.assertEqual(transcript_file.read_text(encoding="utf-8"), snapshot, "transcript changed after wrapper exited")
+
+    def test_seed_ids_derived_from_modified_demo_json(self) -> None:
+        custom_repo = self._make_fake_repo("customdemo")
+        seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
+        # Remap all IDs and shift follow-up 1's due_at away from 2025-03-15.
+        id_map = {c["id"]: c["id"] * 10 for c in seed["contacts"]}
+        for c in seed["contacts"]:
+            c["id"] = id_map[c["id"]]
+        for n in seed["notes"]:
+            n["id"] = n["id"] + 50
+            n["contact_id"] = id_map[n["contact_id"]]
+        for f in seed["followups"]:
+            f["id"] = f["id"] + 100
+            f["contact_id"] = id_map[f["contact_id"]]
+        seed["followups"][0]["due_at"] = "2026-01-10T14:00:00Z"
+        (custom_repo / "demo.json").write_text(json.dumps(seed, indent=2) + "\n", encoding="utf-8")
+
+        ev_parent = self.tmpdir / "custom-ev"
+        env = os.environ.copy()
+        env["VERIFY_EVIDENCE_DIR"] = str(ev_parent)
+        env["VERIFY_PYTHON"] = sys.executable
+
+        proc = subprocess.run(
+            [str(VERIFY_LOOP), str(custom_repo)],
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+        self.assertEqual(proc.returncode, 0, f"verify-loop.sh failed on modified demo.json:\n{proc.stdout}\n{proc.stderr}")
+
+    def test_agent_crm_db_mktemp_d_launch_and_cleanup_safe(self) -> None:
+        fakerepo = self._make_fake_repo("dbmode")
+        launch_and_cleanup = (
+            'set -u\n'
+            'export REPO_DIR="$(pwd -P)"\n'
+            'unset WORK_DIR\n'
+            'RAW_DB_DIR="$(mktemp -d "/tmp/agent-crm-verify.XXXXXX")" || exit 1\n'
+            '[ -d "$RAW_DB_DIR" ] || exit 1\n'
+            'export DB_DIR="$(cd "$RAW_DB_DIR" && pwd -P)"\n'
+            'case "$DB_DIR" in */agent-crm-verify.*) ;; *) exit 1 ;; esac\n'
+            'export AGENT_CRM_DB="$DB_DIR/crm.db"\n'
+            ': "${AGENT_CRM_DB:?}"\n'
+            './crm init\n'
+            'case "$DB_DIR" in\n'
+            '  */agent-crm-verify.*) rm -rf "$DB_DIR" ;;\n'
+            '  *) exit 1 ;;\n'
+            'esac\n'
+        )
+        # Two consecutive runs must both succeed with unique dirs (no literal XXXXXX collision) and never touch fakerepo/data/crm.db.
+        for _ in range(2):
+            proc = subprocess.run(
+                ["bash", "-c", launch_and_cleanup],
+                cwd=str(fakerepo),
+                capture_output=True,
+                text=True,
+                timeout=30,
+            )
+            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+            payload = json.loads(proc.stdout.strip())
+            self.assertTrue(payload["ok"])
+            self.assertTrue(payload["data"]["created"])
+            self.assertNotIn("XXXXXX", payload["data"]["db_path"])
+            self.assertFalse((fakerepo / "data").exists())
+
+        # Failing mktemp must exit non-zero and not write fakerepo/data/crm.db.
+        shim_bin = self.tmpdir / "dbmode-shim"
+        shim_bin.mkdir()
+        self._write_exe(shim_bin / "mktemp", "#!/bin/sh\nexit 1\n")
+        env = os.environ.copy()
+        env["PATH"] = f"{shim_bin}:{env.get('PATH', '/usr/bin:/bin')}"
+        proc_fail = subprocess.run(
+            ["bash", "-c", launch_and_cleanup],
+            cwd=str(fakerepo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertNotEqual(proc_fail.returncode, 0)
+        self.assertFalse((fakerepo / "data").exists())
+
+    def test_log_cmd_creates_evidence_dir_and_quotes_args(self) -> None:
+        ev_dir = self.tmpdir / "nonexistent" / "manual-ev"
+        script = (
+            'log_cmd() {\n'
+            '  local feature_id="$1"; shift\n'
+            '  local out err rc cmd_str\n'
+            '  : "${EVIDENCE_DIR:?Export EVIDENCE_DIR before calling log_cmd}"\n'
+            '  mkdir -p "$EVIDENCE_DIR" || return 1\n'
+            '  out="$(mktemp)" || return 1\n'
+            '  err="$(mktemp)" || { rm -f "$out"; return 1; }\n'
+            '  "$@" >"$out" 2>"$err"; rc=$?\n'
+            '  cmd_str="$(printf \'%q \' "$@")"\n'
+            '  {\n'
+            '    printf \'## [feature=%s] [entry=%s %s]\\n\' "$feature_id" "$1" "${2:-}"\n'
+            '    printf \'$ %s\\nexit_code=%d\\nstdout=%s\\n\' "${cmd_str% }" "$rc" "$(cat "$out")"\n'
+            '    [ -s "$err" ] && printf \'stderr=%s\\n\' "$(cat "$err")"\n'
+            '    printf \'\\n\'\n'
+            '  } >> "$EVIDENCE_DIR/transcript.log" || { rm -f "$out" "$err"; return 1; }\n'
+            '  cat "$out"\n'
+            '  rm -f "$out" "$err"\n'
+            '  return "$rc"\n'
+            '}\n'
+            'log_cmd contact-add printf "%s\\n" "Ada Lovelace" "--email" "ada@example.com"\n'
+        )
+        env = os.environ.copy()
+        env["EVIDENCE_DIR"] = str(ev_dir)
+        proc = subprocess.run(["bash", "-c", script], env=env, capture_output=True, text=True, timeout=15)
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        transcript = (ev_dir / "transcript.log").read_text(encoding="utf-8")
+        cmd_line = next(line for line in transcript.splitlines() if line.startswith("$ "))
+        parsed = shlex.split(cmd_line[2:])
+        self.assertEqual(parsed, ["printf", "%s\\n", "Ada Lovelace", "--email", "ada@example.com"])
+
+
+if __name__ == "__main__":
+    unittest.main()

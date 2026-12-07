@@ -11,13 +11,27 @@ Use this skill to prove user-facing behavior of the `./crm` CLI in this reposito
 
 `agent-crm` has no background server or build step. Launch prepares an isolated copy of the repository files and initializes a fresh database from `demo.json`. Never run verification against `data/crm.db` in the working tree.
 
-From the repository root, create a temp workspace, export `REPO_DIR`, `WORK_DIR`, `EVIDENCE_DIR`, and `VERIFY_EVIDENCE_DIR`, copy `crm` and `demo.json`, and initialize the database:
+From the repository root, create a temp workspace and per-run evidence directory (failing closed before writing anything if `mktemp -d` fails), copy `crm` and `demo.json`, and initialize the database:
 
 ```sh
 export REPO_DIR="$(pwd -P)"
 RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
-export WORK_DIR="$(cd "$(mktemp -d "/tmp/verify-agent-crm-work.${RUN_ID}.XXXXXX")" && pwd -P)"
-export EVIDENCE_DIR="${VERIFY_EVIDENCE_DIR:-$(mktemp -d "/tmp/verify-agent-crm-evidence.${RUN_ID}.XXXXXX")}"
+RAW_WORK_DIR="$(mktemp -d "/tmp/verify-agent-crm-work.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+[ -d "$RAW_WORK_DIR" ] || { return 1 2>/dev/null || exit 1; }
+export WORK_DIR="$(cd "$RAW_WORK_DIR" && pwd -P)"
+case "$WORK_DIR" in
+  */verify-agent-crm-work.*) ;;
+  *) echo "Refusing unexpected WORK_DIR: $WORK_DIR" >&2; unset WORK_DIR; return 1 2>/dev/null || exit 1 ;;
+esac
+if [ -n "${VERIFY_EVIDENCE_DIR:-}" ]; then
+  mkdir -p "$VERIFY_EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
+  RAW_EVIDENCE_DIR="$(mktemp -d "$VERIFY_EVIDENCE_DIR/run.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+else
+  RAW_EVIDENCE_DIR="$(mktemp -d "/tmp/verify-agent-crm-evidence.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+fi
+[ -d "$RAW_EVIDENCE_DIR" ] || { return 1 2>/dev/null || exit 1; }
+export EVIDENCE_DIR="$(cd "$RAW_EVIDENCE_DIR" && pwd -P)"
+mkdir -p "$EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
 export VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR"
 cp crm demo.json "$WORK_DIR/"
 chmod +x "$WORK_DIR/crm"
@@ -25,18 +39,35 @@ unset AGENT_CRM_DB AGENT_CRM_ACTOR
 (cd "$WORK_DIR" && ./crm init)
 ```
 
-Alternatively, point `AGENT_CRM_DB` at a fresh file under `/tmp` when testing directly from the repo root:
+Alternatively, point `AGENT_CRM_DB` inside a fresh temp directory under `/tmp` when testing directly from the repo root (use `mktemp -d` with trailing `XXXXXX` so macOS substitutes the template uniquely, and fail closed before `./crm init`):
 
 ```sh
 export REPO_DIR="$(pwd -P)"
 unset WORK_DIR
-export AGENT_CRM_DB="$(mktemp -u "/tmp/agent-crm-verify.XXXXXX.db")"
-export EVIDENCE_DIR="${VERIFY_EVIDENCE_DIR:-$(mktemp -d "/tmp/verify-agent-crm-evidence.$(date -u +%Y%m%dT%H%M%SZ)-$$.XXXXXX")}"
+RUN_ID="$(date -u +%Y%m%dT%H%M%SZ)-$$"
+RAW_DB_DIR="$(mktemp -d "/tmp/agent-crm-verify.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+[ -d "$RAW_DB_DIR" ] || { return 1 2>/dev/null || exit 1; }
+export DB_DIR="$(cd "$RAW_DB_DIR" && pwd -P)"
+case "$DB_DIR" in
+  */agent-crm-verify.*) ;;
+  *) echo "Refusing unexpected DB_DIR: $DB_DIR" >&2; unset DB_DIR AGENT_CRM_DB; return 1 2>/dev/null || exit 1 ;;
+esac
+export AGENT_CRM_DB="$DB_DIR/crm.db"
+if [ -n "${VERIFY_EVIDENCE_DIR:-}" ]; then
+  mkdir -p "$VERIFY_EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
+  RAW_EVIDENCE_DIR="$(mktemp -d "$VERIFY_EVIDENCE_DIR/run.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+else
+  RAW_EVIDENCE_DIR="$(mktemp -d "/tmp/verify-agent-crm-evidence.${RUN_ID}.XXXXXX")" || { return 1 2>/dev/null || exit 1; }
+fi
+[ -d "$RAW_EVIDENCE_DIR" ] || { return 1 2>/dev/null || exit 1; }
+export EVIDENCE_DIR="$(cd "$RAW_EVIDENCE_DIR" && pwd -P)"
+mkdir -p "$EVIDENCE_DIR" || { return 1 2>/dev/null || exit 1; }
 export VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR"
+: "${AGENT_CRM_DB:?}"
 ./crm init
 ```
 
-The instance is ready when `./crm init` exits `0` and prints JSON with `"ok": true`, `"created": true`, `"contacts": 4`, `"notes": 3`, `"followups": 4`, `"audit_entries": 0`, and a `db_path` whose `realpath` is inside `$WORK_DIR` (or `/tmp` in `AGENT_CRM_DB` mode; on macOS `/tmp` resolves to `/private/tmp`).
+The instance is ready when `./crm init` exits `0` and prints JSON with `"ok": true`, `"created": true`, `"contacts": 4`, `"notes": 3`, `"followups": 4`, `"audit_entries": 0`, and a `db_path` whose `realpath` is inside `$WORK_DIR` (or `$DB_DIR` under `/tmp` in `AGENT_CRM_DB` mode; on macOS `/tmp` resolves to `/private/tmp`).
 
 ## Doctor
 
@@ -74,28 +105,32 @@ Run every command from `$WORK_DIR` with `./crm` and parse `stdout` with `python3
 
 - Write commands (`contact add`, `note add`, `followup add`, `followup close`, `reset`) require `AGENT_CRM_ACTOR` or `--actor <name>` after the subcommand.
 - Read commands (`contact list`, `contact show`, `followup due`, `audit`) and `init` reject `--actor` and ignore `AGENT_CRM_ACTOR`.
-- Flags must use exact full names separated by spaces. Abbreviated flags and `--flag=value` syntax fail with `invalid_args`.
+- Flags must use exact full names separated by spaces. Abbreviated flags, duplicate flags, and `--flag=value` syntax fail with `invalid_args`.
 - Capture both exit code and raw `stdout` on every call. Assert that `stdout` is one single-line JSON object ending in `\n` with no blank lines or surrounding text, except `--help` and `-h`.
 - Follow the per-feature recipes in [`features/README.md`](features/README.md) to cover all six mapped feature areas: contacts, notes, follow-ups, audit trail, init and reset safety, and error envelopes.
 
 ## Evidence
 
-Store proof artifacts in `$EVIDENCE_DIR` under `/tmp` (for example `/tmp/verify-agent-crm-evidence.<id>`). Every verification run saves a transcript (`transcript.log`) and a machine-readable summary (`summary.json`) inside `$EVIDENCE_DIR`.
+Store proof artifacts in a fresh per-run directory under `$EVIDENCE_DIR` (or under `/tmp/verify-agent-crm-evidence.<id>`). Every verification run saves a transcript (`transcript.log`) and a machine-readable summary (`summary.json`) inside its per-run directory.
 
-For manual runs (when not using `scripts/verify-loop.sh`), record each command with a small shell wrapper so `transcript.log` and `summary.json` are populated:
+For manual runs (when not using `scripts/verify-loop.sh`), record each command with a small shell wrapper that ensures `$EVIDENCE_DIR` exists and shell-quotes arguments with `printf '%q '` so every logged command is replayable:
 
 ```sh
 log_cmd() {
   local feature_id="$1"; shift
-  local out err rc
-  out="$(mktemp)"; err="$(mktemp)"
+  local out err rc cmd_str
+  : "${EVIDENCE_DIR:?Export EVIDENCE_DIR before calling log_cmd}"
+  mkdir -p "$EVIDENCE_DIR" || return 1
+  out="$(mktemp)" || return 1
+  err="$(mktemp)" || { rm -f "$out"; return 1; }
   "$@" >"$out" 2>"$err"; rc=$?
+  cmd_str="$(printf '%q ' "$@")"
   {
     printf '## [feature=%s] [entry=%s %s]\n' "$feature_id" "$1" "${2:-}"
-    printf '$ %s\nexit_code=%d\nstdout=%s\n' "$*" "$rc" "$(cat "$out")"
+    printf '$ %s\nexit_code=%d\nstdout=%s\n' "${cmd_str% }" "$rc" "$(cat "$out")"
     [ -s "$err" ] && printf 'stderr=%s\n' "$(cat "$err")"
     printf '\n'
-  } >> "$EVIDENCE_DIR/transcript.log"
+  } >> "$EVIDENCE_DIR/transcript.log" || { rm -f "$out" "$err"; return 1; }
   cat "$out"
   rm -f "$out" "$err"
   return "$rc"
@@ -107,34 +142,59 @@ At the end of a manual run, write `$EVIDENCE_DIR/summary.json` (for example `pri
 Follow these proof rules for every check:
 
 - Run the real `./crm` binary against SQLite and `demo.json`, not Python imports or mocks.
-- Record the exact command, exit code, `stdout`, and `stderr` for both the action and its read-back verification.
+- Record the exact replayable command, exit code, `stdout`, and `stderr` for both the action and its read-back verification.
 - Confirm side effects through a second user-facing read command (`contact show`, `contact list`, `followup due`, or `audit`) rather than trusting a write response alone.
 - Verify error cases by asserting both the exit code (`1` or `2`) and `error.code`, and confirm failed writes append zero audit entries.
 - Confirm `$REPO_DIR/data/crm.db` is unchanged (or still absent) after the run.
 
 ## Cleanup
 
-Remove only the temporary workspace or temporary `AGENT_CRM_DB` file created for the run. Never delete `$EVIDENCE_DIR`.
+Remove only the temporary workspace or temporary `$DB_DIR` created for the run, after verifying the path matches the expected temp-directory pattern. Never delete `$EVIDENCE_DIR`.
 
 ```sh
-rm -rf "$WORK_DIR"
+case "${WORK_DIR:-}" in
+  */verify-agent-crm-work.*)
+    case "$(basename "$WORK_DIR")" in
+      verify-agent-crm-work.*) rm -rf "$WORK_DIR" ;;
+      *) echo "Refusing unexpected WORK_DIR: $WORK_DIR" >&2; return 1 2>/dev/null || exit 1 ;;
+    esac
+    ;;
+  *) echo "Refusing unexpected WORK_DIR: ${WORK_DIR:-<empty>}" >&2; return 1 2>/dev/null || exit 1 ;;
+esac
 test -s "$EVIDENCE_DIR/transcript.log"
 ```
 
-If you used `AGENT_CRM_DB` instead of `$WORK_DIR`, remove that temp file and its `-journal`, `-wal`, or `-shm` sidecars if present:
+If you used `AGENT_CRM_DB` mode instead of `$WORK_DIR`, remove only `$DB_DIR` (which also removes `crm.db` and any `-journal`, `-wal`, or `-shm` sidecars inside it) after checking its pattern:
 
 ```sh
-rm -f "$AGENT_CRM_DB" "${AGENT_CRM_DB}-journal" "${AGENT_CRM_DB}-wal" "${AGENT_CRM_DB}-shm"
+case "${DB_DIR:-}" in
+  */agent-crm-verify.*)
+    case "$(basename "$DB_DIR")" in
+      agent-crm-verify.*) rm -rf "$DB_DIR" ;;
+      *) echo "Refusing unexpected DB_DIR: $DB_DIR" >&2; return 1 2>/dev/null || exit 1 ;;
+    esac
+    ;;
+  *) echo "Refusing unexpected DB_DIR: ${DB_DIR:-<empty>}" >&2; return 1 2>/dev/null || exit 1 ;;
+esac
+test -s "$EVIDENCE_DIR/transcript.log"
 ```
 
-After cleanup, verify that `$EVIDENCE_DIR/transcript.log` still exists and is non-empty.
+After cleanup, verify that this run's `transcript.log` (either `$EVIDENCE_DIR/transcript.log` for manual runs or the `Transcript file:` printed by `scripts/verify-loop.sh`) still exists and is non-empty.
 
 ## Helpers
 
 This skill ships two executable scripts under `scripts/`:
 
-- `scripts/verify-loop.sh`: runs the README CRM loop plus pre-init guards, error envelopes and precedence, strict flag parsing, `contact list` filtering and limits, text trimming, duplicate contacts, two-note ascending order, UTC clock-checked and date-only `--as-of`, double-close rejection, exact `audit --by` and change payloads, `reset` guards and execution, `init` parent-dir creation, non-CRM and zero-table SQLite protection, and before/after working-tree DB stat isolation. It writes `INCOMPLETE` evidence before setup, flushes after every step, uses a 30s per-command timeout, creates a per-run subdirectory if `VERIFY_EVIDENCE_DIR` is non-empty, cleans up the temp copy, and preserves the transcript. Missing/corrupt `demo.json` rollback and the 5-second SQLite busy timeout are not driven by this helper; cover those via [`features/init-reset-safety.md`](features/init-reset-safety.md) and `tests/test_crm.py`.
-- `scripts/mutation-check.sh`: applies 22 contract-breaking mutants to temporary copies of `crm` and proves `verify-loop.sh` exits non-zero on each while exiting `0` on the unmutated control copy.
+- `scripts/verify-loop.sh`: runs the README CRM loop and black-box contract checks on an isolated temp copy, deriving expected seed IDs and rows from `demo.json`:
+  - Pre-init guards, error envelopes, precedence, and `--help` / `-h` / subcommand help plain-text exemptions.
+  - `init` creation, zero-byte DB seeding, missing parent directory creation, non-SQLite and zero-table SQLite protection, and post-write `init` idempotency (verifying `created: false`, post-write counts, and persisted row read-back).
+  - `contact add` trimming, current UTC `created_at` clock check, duplicate organizations, LIKE wildcard decoy (`100x RealXCorp`) excluded by `--name "100% real_"`, and seed-derived `--limit 2`.
+  - Two notes ordered by `id` ascending and two follow-ups ordered by `(due_at, id)` ascending in `contact show`, date-only and full-timestamp `--due` and `--as-of`, exact `due_at == as_of` boundary inclusion vs `-1s` exclusion, UTC clock-checked default `as_of`, close persistence, and double-close `already_closed`.
+  - Input and actor guards: invalid `--kind`, invalid `--channel`, duplicate flags, invalid calendar date (`2026-02-30`), abbreviated flags, `--flag=value`, `--actor` on reads, `--limit` bounds (`0`, `501`), missing contact on `note add` and `followup add` (`not_found`), missing ID on `followup close` and `contact show` (`not_found`), whitespace-only `AGENT_CRM_ACTOR` and `--actor` (`missing_actor`), and trimmed actor attribution.
+  - Full `audit` payload and zero failed-write assertions, exact `--by`, default `--limit 20` verified with `>20` rows on both `contact list` and `audit`, `reset` guards, full-row `reset` read-back against every row in `demo.json`, and before/after working-tree DB stat isolation.
+  - Operational safety: fails closed if `mktemp -d` fails, guards `rm -rf` against unexpected paths, always writes to a fresh per-run `run.<timestamp>.XXXXXX` subdirectory when `VERIFY_EVIDENCE_DIR` is set, flushes `INCOMPLETE` evidence before setup and after every step, enforces a 30s per-command timeout, and traps `INT`/`TERM` to terminate its Python driver and `./crm` child before cleanup.
+  - Gaps not driven black-box by `verify-loop.sh`: missing/corrupt `demo.json` rollback (manual recipe in [`features/init-reset-safety.md`](features/init-reset-safety.md)), mid-transaction crash atomicity (requires fault injection), 5-second SQLite busy-timeout lock contention, arbitrary filesystem/SQLite I/O failures, and 501-row max `--limit 500` saturation (covered in `tests/test_crm.py`).
+- `scripts/mutation-check.sh`: applies 43 contract-breaking mutants (22 round-1 + 21 round-2) to temporary copies of `crm` and proves `verify-loop.sh` exits non-zero on each at its exact expected failing step while exiting `0` on the unmutated control copy.
 
 Invoke `verify-loop.sh` from the repository root:
 
@@ -154,7 +214,7 @@ To prove mutant detection after changing `verify-loop.sh`:
 .agents/skills/verify-agent-crm/scripts/mutation-check.sh
 ```
 
-Set `VERIFY_EVIDENCE_DIR=/tmp/my-evidence-dir` to control where the transcript and summary are written (if that directory is already non-empty, the helper writes into a fresh `run.<timestamp>.XXXXXX` subdirectory inside it rather than overwriting earlier evidence). The script prints the evidence directory path on both success and failure, exits `0` when every assertion passes, and exits non-zero on any failed command or assertion.
+Set `VERIFY_EVIDENCE_DIR=/tmp/my-evidence-dir` to control the parent directory for evidence; `verify-loop.sh` always writes each run into a fresh `run.<timestamp>.XXXXXX` subdirectory inside it so a later failing run never leaves a stale top-level `overall=PASS`. The script prints the exact evidence directory and transcript file paths on both success and failure, exits `0` when every assertion passes, and exits non-zero on any failed command or assertion.
 
 ## Maintenance
 
@@ -162,4 +222,4 @@ Keep `features/` and `scripts/verify-loop.sh` synchronized with `README.md` and 
 
 1. Diff the CLI contract in `README.md` and `crm` against the sub-features and recipes in `features/*.md`.
 2. Update affected feature files and `scripts/verify-loop.sh` assertions.
-3. Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` and `.agents/skills/verify-agent-crm/scripts/mutation-check.sh` to confirm the helper passes on clean `crm` and catches broken behavior.
+3. Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` and `.agents/skills/verify-agent-crm/scripts/mutation-check.sh` to confirm the helper passes on clean `crm` and catches broken behavior on the expected step.
