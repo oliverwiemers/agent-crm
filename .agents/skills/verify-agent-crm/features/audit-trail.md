@@ -21,7 +21,14 @@ Preconditions:
 - No write commands have run yet when starting the recipe.
 
 - **Confirm empty trail after init.** Run `./crm audit`. Exit code is `0`, `ok` is `true`, `command` is `"audit"`, and `data.entries` is `[]`.
-- **Execute attributed writes.** Run the contact, note, and follow-up writes with `AGENT_CRM_ACTOR="outreach-agent"`, then run `./crm followup close "$FOLLOWUP_ID" --actor "triage-agent"`. Each write returns an incrementing integer `audit_id` (`1` through `4`).
+- **Execute attributed writes.** Run the four literal write commands with `AGENT_CRM_ACTOR="outreach-agent"` and a single `--actor` override on close:
+  - `export AGENT_CRM_ACTOR="outreach-agent"`
+  - `CONTACT_ID=$(./crm contact add --kind person --name "Ada Lovelace" --email "ada@example.com" | python3 -c "import json, sys; print(json.load(sys.stdin)['data']['contact']['id'])")`
+  - `./crm note add --contact "$CONTACT_ID" --channel email --body "Sent v1 project scope."`
+  - `FOLLOWUP_ID=$(./crm followup add --contact "$CONTACT_ID" --summary "Review scope reply" --due "$(date -u +%Y-%m-%d)" | python3 -c "import json, sys; print(json.load(sys.stdin)['data']['followup']['id'])")`
+  - `./crm followup close "$FOLLOWUP_ID" --actor "triage-agent"`
+  Each write returns an incrementing integer `audit_id` (`1` through `4`).
+- **Verify whitespace-only `--actor` does not fall back.** With `AGENT_CRM_ACTOR="outreach-agent"` still exported, run `./crm contact add --kind person --name "Blank Actor" --actor "   "`. Exit code is `2`, `error.code` is `"missing_actor"`, and zero audit entries are appended.
 - **Verify newest-first order and change shapes.** Run `./crm audit`. Exit code is `0`, `data.entries` has 4 items with `id` values `[4, 3, 2, 1]`, actors `["triage-agent", "outreach-agent", "outreach-agent", "outreach-agent"]`, and actions `["followup.close", "followup.add", "note.add", "contact.add"]`. The `followup.close` entry's `changes` object contains `status` (`open` to `closed`) and `closed_at` (`null` to timestamp).
 - **Filter by exact actor.** Run `./crm audit --by "  triage-agent  "`. Exit code is `0`, surrounding whitespace on `--by` is trimmed, and `data.entries` contains only the single `followup.close` entry.
 - **Check exact-match non-substring behavior.** Run `./crm audit --by "triage"`. Exit code is `0` and `data.entries` is `[]`.

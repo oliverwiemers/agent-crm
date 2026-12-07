@@ -19,7 +19,7 @@ Preconditions:
 
 - `$WORK_DIR` holds a fresh copy of `crm` and `demo.json` initialized with `./crm init`.
 - `AGENT_CRM_ACTOR` is set to `outreach-agent`.
-- Contact ID `1` exists from `demo.json`, or `$CONTACT_ID` was created with `contact add`.
+- `CONTACT_ID` is set to an existing contact ID (for example `CONTACT_ID=1` from `demo.json`, or captured via `CONTACT_ID=$(./crm contact add --kind person --name "Ada Lovelace" | python3 -c "import json, sys; print(json.load(sys.stdin)['data']['contact']['id'])")`).
 
 - **Add an email note.** Log an interaction on the target contact. Run `./crm note add --contact "$CONTACT_ID" --channel email --body "Sent v1 project scope."`. Exit code is `0`, `ok` is `true`, `command` is `"note.add"`, `data.note.channel` is `"email"`, `data.note.body` is `"Sent v1 project scope."`, and `data.audit_id` is set.
 - **Add a default-channel note.** Omit `--channel`. Run `./crm note add --contact "$CONTACT_ID" --body "Follow-up call prep."`. Exit code is `0`, `data.note.channel` is `"note"`, and `data.note.id` is greater than the first note ID.
