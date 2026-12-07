@@ -43,8 +43,13 @@ V1_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
 }
 CRM_META_COLUMNS: FrozenSet[str] = frozenset({"id", "schema_version", "mode", "db_id", "created_at"})
 V2_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {**V1_TABLE_COLUMNS, "crm_meta": CRM_META_COLUMNS}
+V3_CRM_META_COLUMNS: FrozenSet[str] = CRM_META_COLUMNS | frozenset({"genesis_hash"})
 V3_AUDIT_COLUMNS: FrozenSet[str] = V1_TABLE_COLUMNS["audit_entries"] | frozenset({"changes_hash", "prev_hash", "hash"})
-V3_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {**V2_TABLE_COLUMNS, "audit_entries": V3_AUDIT_COLUMNS}
+V3_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    **V2_TABLE_COLUMNS,
+    "crm_meta": V3_CRM_META_COLUMNS,
+    "audit_entries": V3_AUDIT_COLUMNS,
+}
 
 V1_OBJECTS: FrozenSet[Tuple[str, str]] = frozenset({
     ("table", "contacts"),
@@ -124,7 +129,8 @@ SCHEMA_STMTS: Tuple[str, ...] = (
         schema_version INTEGER NOT NULL CHECK (typeof(schema_version) = 'integer' AND schema_version >= 1),
         mode TEXT NOT NULL CHECK (typeof(mode) = 'text' AND mode IN ('demo', 'real')),
         db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) = 32 AND db_id NOT GLOB '*[^0-9a-f]*'),
-        created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0)
+        created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0),
+        genesis_hash TEXT NOT NULL CHECK (typeof(genesis_hash) = 'text')
     )""",
     """CREATE TRIGGER crm_meta_no_second_insert
     BEFORE INSERT ON crm_meta
@@ -138,8 +144,9 @@ SCHEMA_STMTS: Tuple[str, ...] = (
         OR NEW.mode IS NOT OLD.mode
         OR NEW.db_id IS NOT OLD.db_id
         OR NEW.created_at IS NOT OLD.created_at
+        OR NEW.genesis_hash IS NOT OLD.genesis_hash
     BEGIN
-        SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, and created_at are immutable');
+        SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, created_at, and genesis_hash are immutable');
     END""",
     """CREATE TRIGGER crm_meta_no_delete
     BEFORE DELETE ON crm_meta
@@ -159,6 +166,10 @@ SCHEMA_STMTS: Tuple[str, ...] = (
     """CREATE TRIGGER audit_entries_append_only
     BEFORE INSERT ON audit_entries
     WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1
+        OR (
+            NOT EXISTS (SELECT 1 FROM audit_entries)
+            AND NEW.prev_hash IS NOT (SELECT genesis_hash FROM crm_meta WHERE id = 1)
+        )
         OR (
             EXISTS (SELECT 1 FROM audit_entries)
             AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)
@@ -445,6 +456,24 @@ def _read_meta_row(conn: sqlite3.Connection) -> Optional[Tuple[int, str, str]]:
     return (int(row[2]), str(row[4]), str(row[6]))
 
 
+def _read_meta_genesis_hash(conn: sqlite3.Connection) -> Optional[str]:
+    prev_text_factory = conn.text_factory
+    prev_row_factory = conn.row_factory
+    conn.text_factory = bytes
+    conn.row_factory = None
+    try:
+        rows = conn.execute("SELECT genesis_hash, typeof(genesis_hash) FROM crm_meta").fetchall()
+    finally:
+        conn.text_factory = prev_text_factory
+        conn.row_factory = prev_row_factory
+    if len(rows) != 1:
+        return None
+    try:
+        return _decode_strict_text(rows[0][0], rows[0][1])
+    except Exception:
+        return None
+
+
 def classify(conn: sqlite3.Connection) -> FileKind:
     try:
         rows = conn.execute(
@@ -467,7 +496,7 @@ def classify(conn: sqlite3.Connection) -> FileKind:
     meta = _read_meta_row(conn)
     if meta is None:
         return "damaged"
-    schema_version, mode, _db_id = meta
+    schema_version, mode, db_id = meta
 
     if schema_version > SCHEMA_VERSION:
         return "newer"
@@ -484,6 +513,9 @@ def classify(conn: sqlite3.Connection) -> FileKind:
 
     if schema_version < SCHEMA_VERSION:
         return "older"
+
+    if _read_meta_genesis_hash(conn) != genesis_hash(db_id, mode):
+        return "damaged"
     return "current"
 
 
@@ -562,8 +594,9 @@ def create_schema(conn: sqlite3.Connection, mode: Mode, db_id: str) -> None:
     for stmt in SCHEMA_STMTS:
         conn.execute(stmt)
     conn.execute(
-        "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, ?, ?, ?, ?)",
-        (SCHEMA_VERSION, mode, db_id, now_utc()),
+        "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash) "
+        "VALUES (1, ?, ?, ?, ?, ?)",
+        (SCHEMA_VERSION, mode, db_id, now_utc(), genesis_hash(db_id, mode)),
     )
 
 

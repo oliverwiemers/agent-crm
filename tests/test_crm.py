@@ -1322,21 +1322,26 @@ class CrmCliTest(unittest.TestCase):
         self.init_db()
         conn = sqlite3.connect(self.db_path)
         try:
-            orig_row = conn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
+            orig_row = conn.execute(
+                "SELECT id, schema_version, mode, db_id, created_at, genesis_hash FROM crm_meta"
+            ).fetchone()
             for sql in (
-                "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) "
-                "VALUES (1, 2, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z')",
-                "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at) "
-                "VALUES (2, 2, 'demo', '33333333333333333333333333333333', '2026-01-01T00:00:00Z')",
+                "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash) "
+                "VALUES (1, 3, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z', '0')",
+                "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash) "
+                "VALUES (2, 3, 'demo', '33333333333333333333333333333333', '2026-01-01T00:00:00Z', '0')",
                 "UPDATE crm_meta SET mode = 'real'",
                 "UPDATE crm_meta SET db_id = '44444444444444444444444444444444'",
                 "UPDATE crm_meta SET created_at = '2020-01-01T00:00:00Z'",
+                "UPDATE crm_meta SET genesis_hash = '0000000000000000000000000000000000000000000000000000000000000000'",
                 "DELETE FROM crm_meta",
             ):
                 with self.assertRaises(sqlite3.IntegrityError, msg=f"Trigger did not block: {sql}"):
                     conn.execute(sql)
             self.assertEqual(
-                conn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone(),
+                conn.execute(
+                    "SELECT id, schema_version, mode, db_id, created_at, genesis_hash FROM crm_meta"
+                ).fetchone(),
                 orig_row,
             )
             # schema_version update is permitted for future migrations.
@@ -1483,7 +1488,7 @@ class CrmCliTest(unittest.TestCase):
         conn.execute("DROP TABLE crm_meta")
         conn.execute(
             "CREATE TABLE crm_meta (id INTEGER PRIMARY KEY, schema_version INTEGER NOT NULL, "
-            "mode TEXT NOT NULL, db_id TEXT NOT NULL, created_at TEXT NOT NULL)"
+            "mode TEXT NOT NULL, db_id TEXT NOT NULL, created_at TEXT NOT NULL, genesis_hash TEXT NOT NULL)"
         )
         conn.execute(
             "CREATE TRIGGER crm_meta_no_second_insert BEFORE INSERT ON crm_meta "
@@ -1495,7 +1500,9 @@ class CrmCliTest(unittest.TestCase):
         conn.execute(
             "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
         )
-        conn.execute(f"INSERT INTO crm_meta VALUES (1, 3, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z')")
+        conn.execute(
+            f"INSERT INTO crm_meta VALUES (1, 3, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z', '{'0' * 64}')"
+        )
         conn.commit()
         conn.close()
         assert_fixture_refused(unk_mode_db, "newer", "unknown mode staging")
@@ -1508,6 +1515,24 @@ class CrmCliTest(unittest.TestCase):
         conn.commit()
         conn.close()
         assert_fixture_refused(miss_audit_trig, "damaged", "missing audit trigger")
+
+        # 7. Tampered crm_meta.genesis_hash (trigger dropped, value changed, trigger recreated) -> damaged.
+        tampered_gen = os.path.join(self.tmpdir.name, "tampered_genesis.db")
+        self.init_db(db_path=tampered_gen)
+        conn = sqlite3.connect(tampered_gen)
+        conn.execute("DROP TRIGGER crm_meta_immutable")
+        conn.execute(
+            "UPDATE crm_meta SET genesis_hash = '0000000000000000000000000000000000000000000000000000000000000000'"
+        )
+        conn.execute(
+            "CREATE TRIGGER crm_meta_immutable BEFORE UPDATE ON crm_meta "
+            "WHEN NEW.id IS NOT OLD.id OR NEW.mode IS NOT OLD.mode OR NEW.db_id IS NOT OLD.db_id "
+            "OR NEW.created_at IS NOT OLD.created_at OR NEW.genesis_hash IS NOT OLD.genesis_hash "
+            "BEGIN SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, created_at, and genesis_hash are immutable'); END"
+        )
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(tampered_gen, "damaged", "tampered genesis_hash")
 
     def test_expect_mode_rules_and_precedence(self) -> None:
         # On absent DB: init/reset check mode about to be created; invalid values refused.
@@ -1625,8 +1650,8 @@ class CrmCliTest(unittest.TestCase):
             )
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute(
-                    "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) "
-                    "VALUES (1, 3, 'real', '55555555555555555555555555555555', '2026-01-01T00:00:00Z')"
+                    "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash) "
+                    "VALUES (1, 3, 'real', '55555555555555555555555555555555', '2026-01-01T00:00:00Z', '0')"
                 )
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute("DELETE FROM crm_meta")
@@ -2149,6 +2174,26 @@ class CrmCliTest(unittest.TestCase):
                 with self.assertRaises(sqlite3.IntegrityError, msg=f"Allowed unexpectedly: {desc}"):
                     conn.execute(sql, params)
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0], 1)
+        finally:
+            conn.close()
+
+    def test_r2_empty_chain_forged_row_1_rejected_by_trigger(self) -> None:
+        self.init_db()
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        gen = st["data"]["head_hash"]
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0], 0)
+            self.assertEqual(conn.execute("SELECT genesis_hash FROM crm_meta").fetchone()[0], gen)
+            with self.assertRaisesRegex(sqlite3.IntegrityError, "audit_entries is append-only"):
+                conn.execute(
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (1, 'forger', 'contact.add', 'contact', 1, '{}', '2026-01-01T00:00:00Z', 'c', 'NOT-GENESIS', 'h')"
+                )
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0], 0)
         finally:
             conn.close()
 
