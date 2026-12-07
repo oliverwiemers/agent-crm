@@ -22,28 +22,29 @@ The bar for every PR:
 
 - [ ] Depends on: main.
 - [ ] Files: `crm`, `README.md`, `tests/test_crm.py`, `tests/test_verify_skill.py` if needed, verify skill (`SKILL.md`, `features/init-reset-safety.md`, new `features/status.md`, `scripts/verify-loop.sh`, `scripts/mutation-check.sh`).
-- [ ] Change: `crm_meta` with the final `mode IN ('demo','real')` CHECK, `db_id`, and meta triggers including the `BEFORE INSERT` that blocks a second row. `classify` with the exact object manifest. `Target`, `DbInfo`, `open_db`. `create_schema` shared by `init` and `reset`.
+- [ ] Change: `crm_meta` with the final `mode IN ('demo','real')` CHECK, 32-lowercase-hex `db_id` (`uuid4().hex`), and meta triggers including the `BEFORE INSERT` that blocks a second row. `classify` with the exact object manifest (filtering SQLite internal objects with `substr(name,1,7) <> 'sqlite_'` and treating non-32-hex `db_id` as `damaged`). `Target`, `DbInfo`, `open_db`. `create_schema` shared by `init` and `reset`.
   - Reset allowed only for mode `demo` or a `legacy_v1` file. It runs as one `BEGIN IMMEDIATE`, drops tables children first, and refuses unknown objects.
   - Older, newer, damaged and unknown-mode files fail closed.
-  - New read command `status`, opened with `mode=ro`.
-  - `mode` in every success response, and `AGENT_CRM_EXPECT_MODE`: checked against the mode about to be created when a file is created; invalid values refused; `status` exempt. `verify-loop.sh` and `tests/test_crm.py` clear the variable.
-  - `status` answers for every file kind, with a `kind` field. URIs are percent-encoded. `classify` runs on the transaction's own connection.
+  - New read command `status`, opened with `file://...?mode=ro` (retrying once with `mode=rw` on a regular file for hot-journal or WAL recovery). Answers for every file kind it can open; a path that is not a readable regular file is `db_error`.
+  - `mode` in every success response, and `AGENT_CRM_EXPECT_MODE`: empty counts as unset; checked against the mode about to be created when a file is created; invalid non-empty values refused; `status` exempt (`expect_mode_ok` is null when `mode` is null). `verify-loop.sh` and `tests/test_crm.py` clear the variable.
+  - `status` sets `mode`, `schema_version`, and `db_id` to null outside `current`/`older`/`newer`, and gives counts only for `current` and `legacy_v1` (null otherwise). URIs are percent-encoded with `file://` so `//`-prefixed paths work. `classify` runs on the transaction's own connection.
   - Plain `init` keeps the existing mode.
   - Port all 65 existing mutants to the new function names.
-- [ ] Result: `./crm status` prints mode `demo`, `schema_version: 2` and a `db_id`. A v1 file is refused with the reset hint, and `reset --yes` rebuilds it to v2 with demo counts. A hand-built file with mode `real` gets `refused` from reset, with its bytes unchanged.
+- [ ] Result: `./crm status` prints mode `demo`, `schema_version: 2` and a 32-hex `db_id`. A v1 file is refused with the reset hint, and `reset --yes` rebuilds it to v2 with demo counts. A hand-built file with mode `real` gets `refused` from reset, with its bytes unchanged.
 - [ ] Verification, unit:
   - A legacy fixture is refused, then rebuilt.
-  - Damaged, newer and unknown-mode fixtures are refused, and reset refuses them too.
+  - Damaged (including `sqlitex_shadow` lookalike table and invalid `db_id`), newer and unknown-mode fixtures are refused, and reset refuses them too.
+  - `status` on `//`-prefixed path, WAL-mode DB, absent DB with `AGENT_CRM_EXPECT_MODE=demo` (`expect_mode_ok: null`), empty `AGENT_CRM_EXPECT_MODE=`, directory, path under a regular file, and unreadable file.
   - Crash mid-reset: import `crm` in the test and patch it to raise after the drops. Expect the pre-reset file, with its triggers. No env-var fault hook.
   - Zero-row and wrong-typed `crm_meta`, and a `schema_version` that disagrees with the objects present, are all `damaged`.
-- [ ] Verification, live: loop steps `status.demo`, `legacy.refused`, `legacy.reset_rebuilds`, `reset.refuses_real`, `meta.insert_or_replace_blocked`, `expect_mode.mismatch`, `expect_mode.on_create`, `status.damaged_kind`. Mutants: `status` reports the wrong mode, the legacy check is skipped, reset ignores the mode, the second-row trigger is missing, `EXPECT_MODE` is ignored.
+- [ ] Verification, live: loop steps `status.demo`, `legacy.refused`, `legacy.reset_rebuilds`, `reset.refuses_real`, `meta.insert_or_replace_blocked`, `expect_mode.mismatch`, `expect_mode.on_create`, `status.damaged_kind`, `status.lookalike_object`. Mutants: `status` reports the wrong mode, the legacy check is skipped, reset ignores the mode, the second-row trigger is missing, `EXPECT_MODE` is ignored, `manifest_like_wildcard` (reverts to `LIKE 'sqlite_%'`).
 - [ ] Verification, perf: none, since no hot path changes.
 
 ## R2 `feat(crm): append-only audit with hash chain (schema v3)`
 
 - [ ] Depends on: R1.
 - [ ] Files: `crm`, `README.md` (Audit trail), `tests/test_crm.py`, `features/audit-trail.md`, `verify-loop.sh`, `mutation-check.sh`.
-- [ ] Change: add `changes_hash`/`prev_hash`/`hash` as `NOT NULL` with no default and `CHECK(typeof(col)='text')`; audit `UPDATE`/`DELETE` triggers; an `INSERT` trigger requiring `id = max+1` and `prev_hash = head`; `append_audit` reads the head inside the transaction and inserts with an explicit id. The pure `audit_hash` and `verify_chain` land here, because R2's tests need them. `verify_chain` decodes bytes per row, continues past breaks and handles the tombstone. The genesis hash is derived from `db_id` and mode. Reset starts a new chain. `schema_version` becomes 3, and v2 files follow the "older" rule.
+- [ ] Change: add `changes_hash`/`prev_hash`/`hash` as `NOT NULL` with no default and `CHECK(typeof(col)='text')`; audit `UPDATE`/`DELETE` triggers; an `INSERT` trigger requiring `id = max+1` and `prev_hash = head`; `append_audit` reads the head inside the transaction and inserts with an explicit id. Add `head_hash` to `status` (for `current`/`older`/`newer`, null otherwise) and the `undecodable` flag in the `audit` listing. The pure `audit_hash` and `verify_chain` land here, because R2's tests need them. `verify_chain` decodes bytes per row, continues past breaks and handles the tombstone. The genesis hash is derived from `db_id` and mode. Reset starts a new chain. `schema_version` becomes 3, and v2 files follow the "older" rule.
 - [ ] Result: `sqlite3 "$DB" "DELETE FROM audit_entries"` fails with `audit_entries is append-only`. `INSERT OR REPLACE` over id 1 fails. The count is unchanged.
 - [ ] Verification, unit:
   - A fixed vector (non-ASCII, an astral character, null `entity_id`, nested `changes`, plus one tombstoned row) gives the same hash on 3.9 and 3.15.
@@ -60,7 +61,7 @@ The bar for every PR:
 
 - [ ] Depends on: R2.
 - [ ] Files: `crm`, `README.md`, `tests/test_crm.py`, `features/audit-trail.md`, `verify-loop.sh`, `mutation-check.sh`.
-- [ ] Change: add the `verify-audit [--anchor-file PATH [--anchor-new]]` command, the `audit_broken` code and `error.details`, with the anchor semantics exactly as in the design: `db_id:N:H:B:R` lines, appended whenever the existing anchors hold, prefix check, `0:<genesis>`, a missing file is `invalid_args` without `--anchor-new`, a foreign `db_id` is `refused`, a malformed line is `anchor_malformed`, and `outside_repo` applies for real DBs.
+- [ ] Change: add the `verify-audit [--anchor-file PATH [--anchor-new]]` command, the `audit_broken` code and `error.details`, with the anchor semantics exactly as in the design: `db_id:N:H:B:R` lines, `bad_count` (total, uncapped) plus `known_bad` and `new_bad_ids` (capped 100) when anchored, `bad_count > known_bad` returning reason `new_break` with no line appended, lines appended only when every anchor holds and there is no new break, prefix check, `db_id:0:<genesis>:0:0` for an empty chain, a missing file is `invalid_args` without `--anchor-new`, a foreign `db_id` is `refused`, and a malformed line is `anchor_malformed`. Document in README that after a legitimate redaction (tombstone), start a new anchor file and keep the old one (earlier lines fail their R check by design), and note in SKILL.md Does not guarantee that anchors cannot tell a legitimate redaction from a tamper tombstone. (The anchor-path `outside_repo` rule for real DBs lands in R4 with `outside_repo`.)
 - [ ] Result: on a clean DB, `verify-audit` returns `entries` and `head_hash`. With an anchor file recorded earlier and new writes since, it still passes. After tampering it returns `audit_broken` with `details.first_bad_id`.
 - [ ] Verification, unit: the P3 tamper matrix. Edit, delete-middle, forged insert and id swap are caught without an anchor. A truncated tail and a full rewrite are caught only with the anchor file.
 - [ ] Verification, live: loop steps:
@@ -74,26 +75,29 @@ The bar for every PR:
   - `audit.verify_anchor_truncated`: tail removed, anchor beyond the tail;
   - `audit.verify_anchor_missing_file`;
   - `audit.verify_anchor_foreign_db`;
-  - `audit.verify_anchor_known_bad`: a garbage-hash row is anchored with B=1, a later edit then fails, and the anchor line is still appended;
+  - `audit.verify_anchor_known_bad_new_break`: a garbage-hash row is anchored with B=1 via `--anchor-new`, a later edit after N returns `audit_broken` with reason `new_break`, `new_bad_ids` set, and no line appended;
+  - `audit.verify_anchor_known_bad_prefix`: a garbage-hash row is anchored with B=1, an edit at or before N fails the B check with `anchor_mismatch` and no line appended;
   - `audit.verify_anchor_redacted`: a tombstone added after an anchor fails the R check.
 
-  Mutants: the verifier always returns intact, prev linkage isn't checked, the hash covers parsed `changes`, the anchor is ignored, the anchor is an exact match, anchors with N > entries are skipped, the verifier stops at the first break, B is ignored, R is ignored.
+  Mutants: the verifier always returns intact, prev linkage isn't checked, the hash covers parsed `changes`, the anchor is ignored, the anchor is an exact match, anchors with N > entries are skipped, the verifier stops at the first break, B is ignored (caught by `audit.verify_anchor_known_bad_prefix`), new break appended (caught by `audit.verify_anchor_known_bad_new_break`), R is ignored.
 - [ ] Verification, perf: verify 10k entries. Fail at 2 s or more.
 
 ## R4 `feat(crm): real mode behind explicit outside-repo path`
 
 - [ ] Depends on: R2 (v3 must exist before any real DB). In practice it lands after R3.
 - [ ] Files: `crm`, `README.md` (Storage and reset), `tests/test_crm.py`, new `features/modes-and-paths.md`, `features/init-reset-safety.md`, `verify-loop.sh`, `mutation-check.sh`.
-- [ ] Change: add `init --mode real`, `outside_repo(path)` and the `path_ok_for_real` rule (explicit absolute `AGENT_CRM_DB`, `outside_repo`, `st_nlink <= 1`). Real files are pre-created with `os.open(O_CREAT|O_EXCL, 0o600)`, and new parent directories get `0700`. `status` answers with `path_ok: false` instead of refusing.
+- [ ] Change: add `init --mode real`, `outside_repo(path)` and the `path_ok_for_real` rule (explicit absolute `AGENT_CRM_DB`, `outside_repo`, `st_nlink <= 1`). Real files are pre-created with `os.open(O_CREAT|O_EXCL, 0o600)`, and new parent directories get `0700`; an existing zero-byte file at the path is `refused` with a hint to remove it (demo `init` on a zero-byte file stays unchanged). For a real DB, the anchor path in `verify-audit --anchor-file` must also satisfy `outside_repo`. `status` answers with `path_ok: false` instead of refusing.
 - [ ] Result: `AGENT_CRM_DB=/tmp/x/crm.db ./crm init --mode real` gives mode `real` with zero rows, and the README loop works against it. Each of the following returns `refused` with the file bytes unchanged:
   - reset;
   - `init --mode real` without `AGENT_CRM_DB`, or with a relative one;
+  - `init --mode real` on an existing zero-byte file (with a hint to remove it);
   - a path inside the repo, including a case-variant path;
   - an in-repo symlink to a real DB;
   - a hardlinked real DB;
   - a real DB copied into `data/`, for every command except `status` (a test iterates over `COMMANDS`);
-  - `init --mode real` on an existing demo DB.
-- [ ] Verification, live: one loop step for each refusal above, plus `real.loop` and `real.file_mode` (`0600` file, `0700` new directory). The case-variant step detects a case-sensitive volume and records a skip. Its DB lives outside the verify work dir, because "repo" means the checkout running `crm` (the temp copy). Mutants: the path check is removed, the symlink check is removed, case folding is removed, the nlink check is removed, real init seeds demo data, the file mode is left to the umask.
+  - `init --mode real` on an existing demo DB;
+  - `verify-audit --anchor-file` inside the repo for a real DB.
+- [ ] Verification, live: one loop step for each refusal above (including `real.zero_byte_refused` and `real.anchor_in_repo_refused`), plus `real.loop` and `real.file_mode` (`0600` file, `0700` new directory). The case-variant step detects a case-sensitive volume and records a skip. Its DB lives outside the verify work dir, because "repo" means the checkout running `crm` (the temp copy). Mutants: the path check is removed, the symlink check is removed, case folding is removed, the nlink check is removed, real init seeds demo data, the file mode is left to the umask, the anchor `outside_repo` check is removed.
 - [ ] Verification, perf: none.
 
 ## R5 `feat(crm): backup --out`
