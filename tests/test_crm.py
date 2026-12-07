@@ -54,6 +54,7 @@ class CrmCliTest(unittest.TestCase):
         )
         payload = json.loads(raw_stdout)
         self.assertIsInstance(payload, dict)
+        json.dumps(payload, ensure_ascii=False).encode("utf-8")
         return payload
 
     def run_crm(
@@ -67,7 +68,7 @@ class CrmCliTest(unittest.TestCase):
     ) -> tuple[int, dict, str]:
         env = self.build_env(env_extra=env_extra, clear_actor=clear_actor, db_path=db_path)
         proc = subprocess.run(
-            [str(crm_bin), *args],
+            [sys.executable, str(crm_bin), *args],
             capture_output=True,
             text=True,
             env=env,
@@ -109,7 +110,7 @@ class CrmCliTest(unittest.TestCase):
     def test_help_prints_plain_text_and_exits_zero(self) -> None:
         for flag in ("--help", "-h"):
             proc = subprocess.run(
-                [str(CRM_BIN), flag],
+                [sys.executable, str(CRM_BIN), flag],
                 capture_output=True,
                 text=True,
                 cwd=str(REPO_ROOT),
@@ -126,7 +127,7 @@ class CrmCliTest(unittest.TestCase):
             (("contact", "add", "--help"), "contact add"),
         ):
             proc = subprocess.run(
-                [str(CRM_BIN), *argv],
+                [sys.executable, str(CRM_BIN), *argv],
                 capture_output=True,
                 text=True,
                 cwd=str(REPO_ROOT),
@@ -523,7 +524,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(err["error"]["code"], "missing_actor")
 
         # Precedence 3 vs 4: db_error (absent DB) beats not_found (including oversized IDs).
-        for missing_id in ("999", "99999999999999999999999"):
+        for missing_id in ("999", "99999999999999999999999", "9" * 5000):
             code, err, _ = self.run_crm("contact", "show", missing_id)
             self.assertEqual(code, 1)
             self.assertEqual(err["command"], "contact.show")
@@ -559,19 +560,24 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertTrue(res["ok"])
 
-        # Non-UTF-8 argv bytes and env actor return invalid_args (exit 2), not db_error.
+        # Non-UTF-8 argv bytes and env actor return invalid_args (exit 2) with strict JSON (no lone surrogates).
         bad_utf8 = os.fsdecode(b"\xff")
         for argv, extra in (
+            ((bad_utf8,), None),
+            (("contact", bad_utf8), None),
+            (("init", f"--{bad_utf8}"), None),
+            (("init", bad_utf8), None),
             (("contact", "add", "--kind", "person", "--name", bad_utf8, "--actor", "a"), None),
             (("contact", "add", "--kind", "person", "--name", "Ada", "--actor", bad_utf8), None),
             (("contact", "add", "--kind", "person", "--name", "Ada"), {"AGENT_CRM_ACTOR": bad_utf8}),
         ):
-            code, err, _ = self.run_crm(*argv, env_extra=extra)
+            code, err, raw_stdout = self.run_crm(*argv, env_extra=extra)
             self.assertEqual(code, 2, f"argv={argv}")
             self.assertEqual(err["error"]["code"], "invalid_args")
+            self.assertNotIn("\\udc", raw_stdout.lower())
 
         # Invalid IDs across every ID entry point.
-        for bad_id in ("", "0", "-1", "+1", "1.5", "abc"):
+        for bad_id in ("", "0", "0" * 5000, "-1", "+1", "1.5", "abc"):
             for argv in (
                 ("contact", "show", bad_id),
                 ("note", "add", "--contact", bad_id, "--body", "hi", "--actor", "a"),
@@ -588,7 +594,7 @@ class CrmCliTest(unittest.TestCase):
                 code, res, _ = self.run_crm(*cmd, "--limit", ok_limit)
                 self.assertEqual(code, 0, f"cmd={cmd}, limit={ok_limit}")
                 self.assertTrue(res["ok"])
-            for bad_limit in ("0", "501", "-1", "abc", ""):
+            for bad_limit in ("0", "0" * 5000, "501", "9" * 5000, "-1", "abc", ""):
                 code, err, _ = self.run_crm(*cmd, "--limit", bad_limit)
                 self.assertEqual(code, 2, f"cmd={cmd}, bad_limit={bad_limit!r}")
                 self.assertEqual(err["error"]["code"], "invalid_args")
@@ -633,8 +639,8 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         count_before = len(audit_before["data"]["entries"])
 
-        # not_found (exit 1), including IDs exceeding signed 64-bit SQLite INTEGER.
-        for missing_id in ("9999", "9223372036854775808", "99999999999999999999999"):
+        # not_found (exit 1), including IDs exceeding signed 64-bit SQLite INTEGER and 4300-digit int limit.
+        for missing_id in ("9999", "9223372036854775808", "99999999999999999999999", "9" * 5000):
             for argv in (
                 ("contact", "show", missing_id),
                 ("note", "add", "--contact", missing_id, "--body", "hi", "--actor", "a"),
@@ -731,6 +737,47 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(err["error"]["code"], "db_error")
         self.assertFalse(os.path.exists(self.db_path))
 
+        # Non-UTF-8 bytes in demo.json -> db_error, DB not created (and reset preserves existing DB).
+        (copy_dir / "demo.json").write_bytes(b"\xff")
+        code, err, _ = self.run_crm("init", crm_bin=copied_crm)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertFalse(os.path.exists(self.db_path))
+
+        self.init_db()
+        before_bytes = Path(self.db_path).read_bytes()
+        code, err, _ = self.run_crm("reset", "--yes", "--actor", "ops", crm_bin=copied_crm)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
+
+        # Oversized integer ID in demo.json -> OverflowError mapped to db_error, DB preserved.
+        overflow_seed = {
+            "contacts": [
+                {"id": 99999999999999999999, "kind": "person", "name": "Big", "email": None, "created_at": "2025-01-01T00:00:00Z"},
+            ],
+            "notes": [],
+            "followups": [],
+        }
+        (copy_dir / "demo.json").write_text(json.dumps(overflow_seed), encoding="utf-8")
+        code, err, _ = self.run_crm("reset", "--yes", "--actor", "ops", crm_bin=copied_crm)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
+
+        # Corrupted JSON in audit_entries.changes -> db_error JSON envelope, no traceback.
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO audit_entries (actor, action, entity_type, entity_id, changes, created_at) "
+            "VALUES ('corrupt', 'reset', 'database', NULL, '{bad-json', '2025-01-01T00:00:00Z')"
+        )
+        conn.commit()
+        conn.close()
+        code, err, _ = self.run_crm("audit")
+        self.assertEqual(code, 1)
+        self.assertEqual(err["command"], "audit")
+        self.assertEqual(err["error"]["code"], "db_error")
+
     def test_hot_journal_recovery_on_all_commands(self) -> None:
         base_db = os.path.join(self.tmpdir.name, "hot_base.db")
         init_data = self.init_db(db_path=base_db)
@@ -803,10 +850,10 @@ class CrmCliTest(unittest.TestCase):
             race_db = os.path.join(self.tmpdir.name, f"race_{attempt}.db")
             env = self.build_env(db_path=race_db)
             p1 = subprocess.Popen(
-                [str(CRM_BIN), "init"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                [sys.executable, str(CRM_BIN), "init"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
             )
             p2 = subprocess.Popen(
-                [str(CRM_BIN), "init"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
+                [sys.executable, str(CRM_BIN), "init"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env,
             )
             out1, err1 = p1.communicate(timeout=15)
             out2, err2 = p2.communicate(timeout=15)

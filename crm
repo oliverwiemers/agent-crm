@@ -118,15 +118,17 @@ def check_utf8(raw: str, label: str) -> str:
 
 
 def parse_positive_int(raw: str, label: str) -> int:
-    if not BASE10_INT_RE.fullmatch(raw) or int(raw) <= 0:
+    digits = raw.lstrip("0")
+    if not BASE10_INT_RE.fullmatch(raw) or not digits:
         raise CrmError("invalid_args", f"{label} must be a positive base-10 integer.")
-    return int(raw)
+    return SQLITE_MAX_INT + 1 if len(digits) > 19 else int(digits)
 
 
 def parse_limit(raw: str, _label: str) -> int:
-    if not BASE10_INT_RE.fullmatch(raw) or not (1 <= int(raw) <= 500):
+    digits = raw.lstrip("0")
+    if not BASE10_INT_RE.fullmatch(raw) or not digits or len(digits) > 3 or int(digits) > 500:
         raise CrmError("invalid_args", "--limit must be an integer from 1 to 500.")
-    return int(raw)
+    return int(digits)
 
 
 def parse_text(raw: str, label: str) -> str:
@@ -165,7 +167,7 @@ def parse_timestamp(date_only_suffix: str) -> Callable[[str, str], str]:
 def load_demo_seed(seed_path: Path = DEMO_SEED_PATH) -> Dict[str, List[Dict[str, Any]]]:
     try:
         payload = json.loads(seed_path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError) as exc:
+    except (OSError, ValueError) as exc:
         raise CrmError("db_error", f"Unable to load demo.json: {exc}") from exc
     if not isinstance(payload, dict) or any(
         not isinstance(payload.get(key), list) for key in ("contacts", "notes", "followups")
@@ -245,7 +247,8 @@ def fetch_by_id(conn: sqlite3.Connection, sql: str, row_id: int, label: str) -> 
         row = conn.execute(sql, (row_id,)).fetchone()
         if row is not None:
             return row
-    raise CrmError("not_found", f"{label} {row_id} was not found.")
+        raise CrmError("not_found", f"{label} {row_id} was not found.")
+    raise CrmError("not_found", f"{label} was not found.")
 
 
 def insert_seed_rows(conn: sqlite3.Connection, seed: Dict[str, List[Dict[str, Any]]]) -> None:
@@ -266,7 +269,7 @@ def insert_seed_rows(conn: sqlite3.Connection, seed: Dict[str, List[Dict[str, An
                 for f in seed["followups"]
             ],
         )
-    except (KeyError, TypeError, sqlite3.Error) as exc:
+    except (KeyError, TypeError, ValueError, OverflowError, sqlite3.Error) as exc:
         raise CrmError("db_error", f"Invalid demo.json seed data: {exc}") from exc
 
 
@@ -480,7 +483,11 @@ def handle_audit(args: Dict[str, Any], _actor: Optional[str], db_path: str) -> D
             sql += " WHERE actor = ?"
             params.append(args["by"])
         rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?", [*params, args["limit"]]).fetchall()
-    return {"entries": [{**dict(row), "changes": json.loads(row["changes"])} for row in rows]}
+    try:
+        entries = [{**dict(row), "changes": json.loads(row["changes"])} for row in rows]
+    except (TypeError, ValueError) as exc:
+        raise CrmError("db_error", f"Corrupted audit entry: {exc}") from exc
+    return {"entries": entries}
 
 
 ACTOR_FLAG = FlagSpec("actor")
@@ -653,7 +660,8 @@ def resolve_actor(raw_flags: Dict[str, Any]) -> str:
 
 
 def emit_error(command: Optional[str], code: str, message: str) -> int:
-    print(json.dumps({"ok": False, "command": command, "error": {"code": code, "message": message}}))
+    safe_msg = message.encode("utf-8", errors="replace").decode("utf-8")
+    print(json.dumps({"ok": False, "command": command, "error": {"code": code, "message": safe_msg}}))
     return ERROR_EXIT_CODES[code]
 
 
@@ -689,12 +697,15 @@ def main(argv: Sequence[str]) -> int:
         validated_args = validate_command_args(spec, positional_raw, raw_flags)
         actor = resolve_actor(raw_flags) if spec.requires_actor else None
         data = spec.handler(validated_args, actor, resolve_db_path())
+        output = json.dumps({"ok": True, "command": spec.name, "data": data})
     except CrmError as exc:
         return emit_error(spec.name, exc.code, exc.message)
     except (sqlite3.Error, OSError) as exc:
         return emit_error(spec.name, "db_error", f"Database error: {exc}")
+    except Exception as exc:
+        return emit_error(spec.name, "db_error", f"Unexpected error: {exc}")
 
-    print(json.dumps({"ok": True, "command": spec.name, "data": data}))
+    print(output)
     return 0
 
 
