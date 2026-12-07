@@ -35,7 +35,7 @@ Harness property: `data/crm.db` in the source checkout is unchanged (or still ab
 - Invalid IDs on entry points other than the probes listed above, and empty IDs (covered in `tests/test_crm.py`).
 - Acceptance of `--channel call` and `--channel meeting` (not tested anywhere).
 - Non-CRM file protection on `reset` and other non-`init` commands, SQLite files with unrelated tables, and newer/unknown-mode/wrong-typed `crm_meta` fixtures (covered in `tests/test_crm.py`).
-- `status` `mode=ro` open (unit-tested only, not observable in the loop) and `mode=rw` retry on WAL or hot-journal regular files (WAL, `//`-prefixed URI, directory, path under a regular file, and unreadable file covered in `tests/test_crm.py`).
+- `status` `mode=ro`-first open (not tested) and `mode=rw` retry on WAL or hot-journal regular files (hot journal, WAL, `//`-prefixed URI, directory, path under a regular file, and unreadable file covered in `tests/test_crm.py`).
 - Empty `AGENT_CRM_EXPECT_MODE=` treated as unset and non-32-hex `db_id` classified as `damaged` (covered in `tests/test_crm.py`).
 - Percent-encoded `status` URI paths containing `#`, `?`, `%`, or spaces (covered in `tests/test_crm.py`).
 - `refused` precedence relative to `invalid_args`, `missing_actor`, `db_error`, and `not_found` (covered in `tests/test_crm.py`).

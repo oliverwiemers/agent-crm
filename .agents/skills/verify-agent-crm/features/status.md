@@ -1,6 +1,6 @@
 # Status
 
-Status inspects a database path without creating a file, reporting the file `kind`, `mode`, `schema_version`, `db_id`, table counts, and `expect_mode_ok`. It answers for every file kind it can open; a path that is not a readable regular file is `db_error`.
+Status inspects a database path and never creates a database file; the `mode=rw` retry may create SQLite `-wal`/`-shm` sidecars and rolls back a hot journal. It reports the file `kind`, `mode`, `schema_version`, `db_id`, table counts, and `expect_mode_ok`, and answers for every file kind it can open; a path that is not a readable regular file is `db_error`.
 
 ## Sub-features
 
@@ -32,6 +32,6 @@ Preconditions:
 
 ## Gotchas
 
-- `status` opens existing files via a percent-encoded `file://...?mode=ro` URI, retrying once with `mode=rw` on a regular file if needed for hot-journal or WAL recovery, so it never creates a database file. A path that is not a readable regular file (such as a directory, an unreadable file, or a path under a regular file) returns `db_error`.
+- `status` opens existing files via a percent-encoded `file://...?mode=ro` URI, retrying once with `mode=rw` on a regular file if needed for hot-journal or WAL recovery. It never creates a database file; the `mode=rw` retry may create SQLite `-wal`/`-shm` sidecars and rolls back a hot journal. A path that is not a readable regular file (such as a directory, an unreadable file, or a path under a regular file) returns `db_error`.
 - `status` ignores `AGENT_CRM_ACTOR` and rejects `--actor` with exit `2` and `invalid_args`.
 - Because `status` is exempt from `AGENT_CRM_EXPECT_MODE`, callers that want to fail closed on mode mismatch should inspect `data.expect_mode_ok` or rely on the other read/write commands.

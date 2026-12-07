@@ -829,6 +829,7 @@ class CrmCliTest(unittest.TestCase):
         commands = [
             ("contact", "list", "--limit", "500"),
             ("audit",),
+            ("status",),
             ("init",),
             ("contact", "add", "--kind", "person", "--name", "After Crash", "--actor", "recovery"),
             ("reset", "--yes", "--actor", "recovery"),
@@ -846,6 +847,9 @@ class CrmCliTest(unittest.TestCase):
             # Crashed uncommitted inserts must be rolled back.
             if argv[0] == "contact" and argv[1] == "list":
                 self.assertEqual(len(payload["data"]["contacts"]), initial_contacts)
+            elif argv[0] == "status":
+                self.assertEqual(payload["data"]["kind"], "current")
+                self.assertEqual(payload["data"]["contacts"], initial_contacts)
             elif argv[0] == "init":
                 self.assertFalse(payload["data"]["created"])
                 self.assertEqual(payload["data"]["contacts"], initial_contacts)
