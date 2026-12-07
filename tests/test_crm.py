@@ -770,18 +770,32 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(err["error"]["code"], "db_error")
         self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
 
-        # Corrupted JSON in audit_entries.changes -> db_error JSON envelope, no traceback.
+        # Corrupted JSON in audit_entries.changes -> audit exits 0 with changes=null and undecodable=true (no traceback).
+        crm_mod = self._load_crm_module()
         conn = sqlite3.connect(self.db_path)
+        db_id = conn.execute("SELECT db_id FROM crm_meta").fetchone()[0]
+        gen = crm_mod.genesis_hash(db_id, "demo")
+        bad_changes = "{bad-json"
+        c_hash = crm_mod.changes_digest(bad_changes)
+        ts = "2025-01-01T00:00:00Z"
+        r_hash = crm_mod.audit_hash(
+            gen,
+            crm_mod.AuditRow(1, "corrupt", "reset", "database", None, c_hash, ts),
+        )
         conn.execute(
-            "INSERT INTO audit_entries (actor, action, entity_type, entity_id, changes, created_at) "
-            "VALUES ('corrupt', 'reset', 'database', NULL, '{bad-json', '2025-01-01T00:00:00Z')"
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (1, 'corrupt', 'reset', 'database', NULL, ?, ?, ?, ?, ?)",
+            (bad_changes, ts, c_hash, gen, r_hash),
         )
         conn.commit()
         conn.close()
-        code, err, _ = self.run_crm("audit")
-        self.assertEqual(code, 1)
-        self.assertEqual(err["command"], "audit")
-        self.assertEqual(err["error"]["code"], "db_error")
+        code, res, _ = self.run_crm("audit")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["command"], "audit")
+        self.assertEqual(len(res["data"]["entries"]), 1)
+        self.assertIsNone(res["data"]["entries"][0]["changes"])
+        self.assertTrue(res["data"]["entries"][0]["undecodable"])
 
     def test_hot_journal_recovery_on_all_commands(self) -> None:
         base_db = os.path.join(self.tmpdir.name, "hot_base.db")
@@ -993,6 +1007,83 @@ class CrmCliTest(unittest.TestCase):
     def _create_v2_db_with_mode(
         self, db_path: str, mode: str, db_id: str = "a" * 32
     ) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            conn.executescript(
+                f"""
+                CREATE TABLE contacts (
+                    id INTEGER PRIMARY KEY,
+                    kind TEXT NOT NULL CHECK (kind IN ('person', 'organization')),
+                    name TEXT NOT NULL,
+                    email TEXT,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE notes (
+                    id INTEGER PRIMARY KEY,
+                    contact_id INTEGER NOT NULL REFERENCES contacts(id),
+                    channel TEXT NOT NULL CHECK (channel IN ('note', 'call', 'email', 'meeting')),
+                    body TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE followups (
+                    id INTEGER PRIMARY KEY,
+                    contact_id INTEGER NOT NULL REFERENCES contacts(id),
+                    summary TEXT NOT NULL,
+                    due_at TEXT NOT NULL,
+                    status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+                    created_at TEXT NOT NULL,
+                    closed_at TEXT,
+                    CHECK ((status = 'open' AND closed_at IS NULL) OR (status = 'closed' AND closed_at IS NOT NULL))
+                );
+                CREATE TABLE audit_entries (
+                    id INTEGER PRIMARY KEY,
+                    actor TEXT NOT NULL,
+                    action TEXT NOT NULL CHECK (action IN ('contact.add', 'note.add', 'followup.add', 'followup.close', 'reset')),
+                    entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
+                    entity_id INTEGER,
+                    changes TEXT NOT NULL,
+                    created_at TEXT NOT NULL
+                );
+                CREATE TABLE crm_meta (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    schema_version INTEGER NOT NULL CHECK (typeof(schema_version) = 'integer' AND schema_version >= 1),
+                    mode TEXT NOT NULL CHECK (typeof(mode) = 'text' AND mode IN ('demo', 'real')),
+                    db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) = 32 AND db_id NOT GLOB '*[^0-9a-f]*'),
+                    created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0)
+                );
+                CREATE TRIGGER crm_meta_no_second_insert
+                BEFORE INSERT ON crm_meta
+                WHEN (SELECT COUNT(*) FROM crm_meta) >= 1
+                BEGIN
+                    SELECT RAISE(ABORT, 'crm_meta already initialized');
+                END;
+                CREATE TRIGGER crm_meta_immutable
+                BEFORE UPDATE ON crm_meta
+                WHEN NEW.id IS NOT OLD.id
+                    OR NEW.mode IS NOT OLD.mode
+                    OR NEW.db_id IS NOT OLD.db_id
+                    OR NEW.created_at IS NOT OLD.created_at
+                BEGIN
+                    SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, and created_at are immutable');
+                END;
+                CREATE TRIGGER crm_meta_no_delete
+                BEFORE DELETE ON crm_meta
+                BEGIN
+                    SELECT RAISE(ABORT, 'crm_meta cannot be deleted');
+                END;
+                INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at)
+                VALUES (1, 2, '{mode}', '{db_id}', '2026-01-01T00:00:00Z');
+                INSERT INTO contacts (id, kind, name, email, created_at)
+                VALUES (1, 'person', 'V2 Person', 'v2@example.com', '2026-01-01T00:00:00Z');
+                """
+            )
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _create_v3_db_with_mode(
+        self, db_path: str, mode: str, db_id: str = "a" * 32
+    ) -> None:
         crm_mod = self._load_crm_module()
         conn = crm_mod.connect_sqlite(db_path)
         try:
@@ -1019,6 +1110,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(res["data"]["mode"])
         self.assertIsNone(res["data"]["schema_version"])
         self.assertIsNone(res["data"]["db_id"])
+        self.assertIsNone(res["data"]["head_hash"])
         self.assertIsNone(res["data"]["contacts"])
         self.assertIsNone(res["data"]["notes"])
         self.assertIsNone(res["data"]["followups"])
@@ -1042,15 +1134,17 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(Path(self.db_path).stat().st_size, 0)
 
         # Current demo DB.
+        crm_mod = self._load_crm_module()
         self.init_db()
         code, res, _ = self.run_crm("status")
         self.assertEqual(code, 0)
         self.assertEqual(res["mode"], "demo")
         self.assertEqual(res["data"]["kind"], "current")
         self.assertEqual(res["data"]["mode"], "demo")
-        self.assertEqual(res["data"]["schema_version"], 2)
+        self.assertEqual(res["data"]["schema_version"], 3)
         self.assertIsInstance(res["data"]["db_id"], str)
         self.assertRegex(res["data"]["db_id"], r"^[0-9a-f]{32}$")
+        self.assertEqual(res["data"]["head_hash"], crm_mod.genesis_hash(res["data"]["db_id"], "demo"))
         self.assertEqual(res["data"]["contacts"], len(seed["contacts"]))
         self.assertEqual(res["data"]["notes"], len(seed["notes"]))
         self.assertEqual(res["data"]["followups"], len(seed["followups"]))
@@ -1128,6 +1222,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(res["data"]["mode"])
         self.assertIsNone(res["data"]["schema_version"])
         self.assertIsNone(res["data"]["db_id"])
+        self.assertIsNone(res["data"]["head_hash"])
         self.assertIsNone(res["data"]["contacts"])
         self.assertIsNone(res["data"]["expect_mode_ok"])
         self.assertEqual(Path(foreign_db).read_bytes(), foreign_bytes)
@@ -1156,6 +1251,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(st["data"]["mode"])
         self.assertIsNone(st["data"]["schema_version"])
         self.assertIsNone(st["data"]["db_id"])
+        self.assertIsNone(st["data"]["head_hash"])
         self.assertIsNone(st["data"]["expect_mode_ok"])
         self.assertEqual(st["data"]["contacts"], 1)
         self.assertEqual(st["data"]["notes"], 0)
@@ -1186,12 +1282,13 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
         self.assertEqual(st_after["data"]["mode"], "demo")
-        self.assertEqual(st_after["data"]["schema_version"], 2)
+        self.assertEqual(st_after["data"]["schema_version"], 3)
         self.assertTrue(st_after["data"]["db_id"])
+        self.assertRegex(st_after["data"]["head_hash"], r"^[0-9a-f]{64}$")
 
     def test_real_mode_reset_refused_and_plain_init_keeps_mode(self) -> None:
         real_id = "0123456789abcdef0123456789abcdef"
-        self._create_v2_db_with_mode(self.db_path, "real", db_id=real_id)
+        self._create_v3_db_with_mode(self.db_path, "real", db_id=real_id)
         before_bytes = Path(self.db_path).read_bytes()
 
         # reset refuses real DB with bytes unchanged.
@@ -1243,7 +1340,7 @@ class CrmCliTest(unittest.TestCase):
                 orig_row,
             )
             # schema_version update is permitted for future migrations.
-            conn.execute("UPDATE crm_meta SET schema_version = 3")
+            conn.execute("UPDATE crm_meta SET schema_version = 4")
             conn.commit()
         finally:
             conn.close()
@@ -1251,6 +1348,7 @@ class CrmCliTest(unittest.TestCase):
         code, st, _ = self.run_crm("status")
         self.assertEqual(code, 0)
         self.assertEqual(st["data"]["kind"], "newer")
+        self.assertIsNone(st["data"]["head_hash"])
 
     def test_damaged_newer_and_unknown_mode_fixtures_refused_including_reset(self) -> None:
         def assert_fixture_refused(db_file: str, expected_kind: str, label: str) -> None:
@@ -1259,13 +1357,13 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(code, 0, f"{label} status failed: {st}")
             self.assertEqual(st["data"]["kind"], expected_kind, f"{label}: {st}")
             if expected_kind == "damaged":
-                for field in ("mode", "schema_version", "db_id", "contacts", "notes", "followups", "audit_entries", "expect_mode_ok"):
+                for field in ("mode", "schema_version", "db_id", "head_hash", "contacts", "notes", "followups", "audit_entries", "expect_mode_ok"):
                     self.assertIsNone(st["data"][field], f"{label}: expected {field}=None, got {st['data']}")
             elif expected_kind == "newer":
                 self.assertIsNotNone(st["data"]["mode"], f"{label}: {st}")
                 self.assertIsNotNone(st["data"]["schema_version"], f"{label}: {st}")
                 self.assertIsNotNone(st["data"]["db_id"], f"{label}: {st}")
-                for field in ("contacts", "notes", "followups", "audit_entries"):
+                for field in ("head_hash", "contacts", "notes", "followups", "audit_entries"):
                     self.assertIsNone(st["data"][field], f"{label}: expected {field}=None, got {st['data']}")
             self.assertEqual(Path(db_file).read_bytes(), before, f"{label}: status modified bytes")
 
@@ -1397,10 +1495,19 @@ class CrmCliTest(unittest.TestCase):
         conn.execute(
             "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
         )
-        conn.execute(f"INSERT INTO crm_meta VALUES (1, 2, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z')")
+        conn.execute(f"INSERT INTO crm_meta VALUES (1, 3, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z')")
         conn.commit()
         conn.close()
         assert_fixture_refused(unk_mode_db, "newer", "unknown mode staging")
+
+        # 6. Dropped audit trigger -> damaged, refused with db_error.
+        miss_audit_trig = os.path.join(self.tmpdir.name, "missing_audit_trigger.db")
+        self.init_db(db_path=miss_audit_trig)
+        conn = sqlite3.connect(miss_audit_trig)
+        conn.execute("DROP TRIGGER audit_entries_no_delete")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(miss_audit_trig, "damaged", "missing audit trigger")
 
     def test_expect_mode_rules_and_precedence(self) -> None:
         # On absent DB: init/reset check mode about to be created; invalid values refused.
@@ -1492,7 +1599,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
         self.assertEqual(st_after["data"]["mode"], "demo")
-        self.assertEqual(st_after["data"]["schema_version"], 2)
+        self.assertEqual(st_after["data"]["schema_version"], 3)
         self.assertEqual(st_after["data"]["db_id"], orig_db_id)
         self.assertEqual(st_after["data"]["contacts"], orig_contacts)
 
@@ -1507,15 +1614,541 @@ class CrmCliTest(unittest.TestCase):
             }
             self.assertEqual(
                 triggers,
-                {"crm_meta_no_second_insert", "crm_meta_immutable", "crm_meta_no_delete"},
+                {
+                    "crm_meta_no_second_insert",
+                    "crm_meta_immutable",
+                    "crm_meta_no_delete",
+                    "audit_entries_no_update",
+                    "audit_entries_no_delete",
+                    "audit_entries_append_only",
+                },
             )
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute(
                     "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) "
-                    "VALUES (1, 2, 'real', '55555555555555555555555555555555', '2026-01-01T00:00:00Z')"
+                    "VALUES (1, 3, 'real', '55555555555555555555555555555555', '2026-01-01T00:00:00Z')"
                 )
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute("DELETE FROM crm_meta")
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("DELETE FROM audit_entries")
+        finally:
+            conn.close()
+
+    def test_r2_v2_older_schema_demo_and_real(self) -> None:
+        seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
+
+        # Demo v2 -> older, db_error with reset hint, status reports head_hash=null, reset rebuilds to v3.
+        demo_v2 = os.path.join(self.tmpdir.name, "older_demo_v2.db")
+        self._create_v2_db_with_mode(demo_v2, "demo", db_id="d" * 32)
+        before_demo = Path(demo_v2).read_bytes()
+
+        code, st, _ = self.run_crm("status", db_path=demo_v2)
+        self.assertEqual(code, 0)
+        self.assertEqual(st["mode"], "demo")
+        self.assertEqual(st["data"]["kind"], "older")
+        self.assertEqual(st["data"]["mode"], "demo")
+        self.assertEqual(st["data"]["schema_version"], 2)
+        self.assertEqual(st["data"]["db_id"], "d" * 32)
+        self.assertIsNone(st["data"]["head_hash"])
+        self.assertIsNone(st["data"]["contacts"])
+        self.assertEqual(Path(demo_v2).read_bytes(), before_demo)
+
+        for argv in (("contact", "list"), ("init",)):
+            code, err, _ = self.run_crm(*argv, db_path=demo_v2)
+            self.assertEqual(code, 1, f"argv={argv}")
+            self.assertEqual(err["error"]["code"], "db_error")
+            self.assertIn("reset --yes", err["error"]["message"])
+            self.assertEqual(Path(demo_v2).read_bytes(), before_demo)
+
+        code, res, _ = self.run_crm("reset", "--yes", "--actor", "ops", db_path=demo_v2)
+        self.assertEqual(code, 0)
+        self.assertEqual(res["mode"], "demo")
+        self.assertEqual(res["data"]["contacts"], len(seed["contacts"]))
+        self.assertEqual(res["data"]["audit_entries"], 1)
+
+        code, st_after, _ = self.run_crm("status", db_path=demo_v2)
+        self.assertEqual(code, 0)
+        self.assertEqual(st_after["data"]["kind"], "current")
+        self.assertEqual(st_after["data"]["schema_version"], 3)
+        self.assertNotEqual(st_after["data"]["db_id"], "d" * 32)
+        self.assertRegex(st_after["data"]["head_hash"], r"^[0-9a-f]{64}$")
+
+        # Real v2 -> older, db_error with migration message, reset refused with bytes unchanged.
+        real_v2 = os.path.join(self.tmpdir.name, "older_real_v2.db")
+        self._create_v2_db_with_mode(real_v2, "real", db_id="e" * 32)
+        before_real = Path(real_v2).read_bytes()
+
+        code, st_real, _ = self.run_crm("status", db_path=real_v2)
+        self.assertEqual(code, 0)
+        self.assertEqual(st_real["mode"], "real")
+        self.assertEqual(st_real["data"]["kind"], "older")
+        self.assertEqual(st_real["data"]["schema_version"], 2)
+        self.assertIsNone(st_real["data"]["head_hash"])
+
+        for argv in (("contact", "list"), ("init",)):
+            code, err, _ = self.run_crm(*argv, db_path=real_v2)
+            self.assertEqual(code, 1, f"argv={argv}")
+            self.assertEqual(err["error"]["code"], "db_error")
+            self.assertIn("migration", err["error"]["message"])
+            self.assertEqual(Path(real_v2).read_bytes(), before_real)
+
+        code, err, _ = self.run_crm("reset", "--yes", "--actor", "ops", db_path=real_v2)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(Path(real_v2).read_bytes(), before_real)
+
+    def test_r2_fixed_hash_vector_and_tombstone(self) -> None:
+        crm_mod = self._load_crm_module()
+        db_id = "0123456789abcdef0123456789abcdef"
+        gen = crm_mod.genesis_hash(db_id, "demo")
+        self.assertEqual(gen, "28d497dd54bc21d9041b0fe9d6bc00b37c940a8b88894ccd59299aecb6ef6f52")
+        self.assertNotEqual(gen, crm_mod.genesis_hash(db_id, "real"))
+
+        c1_text = json.dumps({"nested": {"label": "Ren\u00e9e \u7530\u4e2d \U0001f680", "items": [1, None, True]}, "count": 4})
+        c1_hash = crm_mod.changes_digest(c1_text)
+        self.assertEqual(c1_hash, "fcd0974aec8456b4171c13f627153ecff248efa94bba2d59945218a3eeb59ee6")
+
+        r1 = crm_mod.AuditRow(1, "agent-\u00e9-\U0001f680", "reset", "database", None, c1_hash, "2026-12-07T00:00:00Z")
+        h1 = crm_mod.audit_hash(gen, r1)
+        self.assertEqual(h1, "b56b8ed12235640197ade3ba20b4f4f6c13240246f1fdb5bfcac63389b7a2b98")
+
+        c2_orig = json.dumps({"id": 7, "kind": "person", "name": "Secret \U0001f680", "meta": {"tags": ["a", "b"]}})
+        c2_hash = crm_mod.changes_digest(c2_orig)
+        self.assertEqual(c2_hash, "22790ea1d540bd11fcccbc987d72d051bfae930e9a67be1ddc47b73624715130")
+
+        r2 = crm_mod.AuditRow(2, "outreach-agent", "contact.add", "contact", 7, c2_hash, "2026-12-07T00:01:00Z")
+        h2 = crm_mod.audit_hash(h1, r2)
+        self.assertEqual(h2, "1bf4e463c0713faeeb8659a068477635ed01ac171d9262aed1166083d87e6abb")
+
+        raw1 = crm_mod.RawAuditRow(1, "agent-\u00e9-\U0001f680", "reset", "database", None, c1_text, "2026-12-07T00:00:00Z", c1_hash, gen, h1)
+        raw2_tomb = crm_mod.RawAuditRow(2, "outreach-agent", "contact.add", "contact", 7, '{"redacted":true}', "2026-12-07T00:01:00Z", c2_hash, h1, h2)
+        res = crm_mod.verify_chain([raw1, raw2_tomb], gen)
+        self.assertTrue(res.ok)
+        self.assertEqual(res.entries, 2)
+        self.assertEqual(res.redacted, 1)
+        self.assertEqual(res.head_hash, h2)
+        self.assertEqual(res.bad_count, 0)
+        self.assertEqual(res.bad_ids, ())
+        self.assertIsNone(res.first_bad_id)
+
+        # Flipping mode breaks row 1 with link_mismatch, while row 2 remains valid via stored hash.
+        res_real = crm_mod.verify_chain([raw1, raw2_tomb], crm_mod.genesis_hash(db_id, "real"))
+        self.assertFalse(res_real.ok)
+        self.assertEqual(res_real.bad_ids, (1,))
+        self.assertEqual(res_real.first_reason, "link_mismatch")
+
+        # Duplicate-key rewrite changes changes_hash and breaks with hash_mismatch at row 1.
+        dup_changes = '{"count": 4, "count": 4}'
+        dup_raw = crm_mod.RawAuditRow(1, "agent-\u00e9-\U0001f680", "reset", "database", None, dup_changes, "2026-12-07T00:00:00Z", c1_hash, gen, h1)
+        res_dup = crm_mod.verify_chain([dup_raw], gen)
+        self.assertFalse(res_dup.ok)
+        self.assertEqual(res_dup.bad_ids, (1,))
+        self.assertEqual(res_dup.first_reason, "hash_mismatch")
+
+        # verify_chain never raises on malformed input and caps bad_ids at 100 while bad_count stays uncapped.
+        res_malformed = crm_mod.verify_chain([None, ("short",)] + [raw1] * 105, gen)
+        self.assertFalse(res_malformed.ok)
+        self.assertEqual(res_malformed.bad_count, 107)
+        self.assertEqual(len(res_malformed.bad_ids), 100)
+        self.assertEqual(res_malformed.first_reason, "type_error")
+
+    def test_r2_invalid_utf8_text_gives_type_error_and_audit_undecodable(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        self.create_contact(name="Row One", actor="agent-1")
+
+        code, st1, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st1["data"]["db_id"]
+        h1 = st1["data"]["head_hash"]
+
+        # Row 2: invalid UTF-8 stored as TEXT via CAST(X'ff' AS TEXT), linked to h1 with valid text hash.
+        c2 = json.dumps({"note": "invalid-utf8-actor"})
+        c2_hash = crm_mod.changes_digest(c2)
+        h2 = "2" * 64
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (2, CAST(X'ff' AS TEXT), 'contact.add', 'contact', 99, ?, '2026-12-07T00:02:00Z', ?, ?, ?)",
+            (c2, c2_hash, h1, h2),
+        )
+        conn.commit()
+        conn.close()
+
+        # Row 3: normal CLI write links cleanly past row 2's stored hash.
+        self.create_contact(name="Row Three", actor="agent-3")
+
+        conn = crm_mod.connect_sqlite(self.db_path)
+        try:
+            rows = crm_mod.fetch_audit_chain_rows(conn)
+            result = crm_mod.verify_chain(rows, crm_mod.genesis_hash(db_id, "demo"))
+        finally:
+            conn.close()
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.entries, 3)
+        self.assertEqual(result.bad_count, 1)
+        self.assertEqual(result.bad_ids, (2,))
+        self.assertEqual(result.first_bad_id, 2)
+        self.assertEqual(result.first_reason, "type_error")
+
+        # CLI audit listing reports invalid UTF-8 field as null with undecodable=true, never db_error.
+        code, audit_res, _ = self.run_crm("audit")
+        self.assertEqual(code, 0)
+        by_id = {e["id"]: e for e in audit_res["data"]["entries"]}
+        self.assertEqual(set(by_id.keys()), {1, 2, 3})
+        self.assertFalse(by_id[1]["undecodable"])
+        self.assertEqual(by_id[1]["actor"], "agent-1")
+        self.assertTrue(by_id[2]["undecodable"])
+        self.assertIsNone(by_id[2]["actor"])
+        self.assertEqual(by_id[2]["changes"], {"note": "invalid-utf8-actor"})
+        self.assertFalse(by_id[3]["undecodable"])
+        self.assertEqual(by_id[3]["actor"], "agent-3")
+
+    def test_r2_garbage_hash_linked_row_and_later_edit_both_in_bad_ids(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        self.create_contact(name="First", actor="a1")
+
+        code, st1, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st1["data"]["db_id"]
+        h1 = st1["data"]["head_hash"]
+
+        # Row 2: buggy client appends a properly linked row (triggers active!) with a garbage hash.
+        c2 = json.dumps({"buggy": True})
+        c2_hash = crm_mod.changes_digest(c2)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (2, 'buggy', 'contact.add', 'contact', 100, ?, '2026-12-07T00:02:00Z', ?, ?, ?)",
+            (c2, c2_hash, h1, "garbage-hash-not-sha256"),
+        )
+        conn.commit()
+        conn.close()
+
+        # Row 3 and Row 4 via normal CLI writes.
+        self.create_contact(name="Third", actor="a3")
+        self.create_contact(name="Fourth", actor="a4")
+
+        # Tamper row 4 (drop and recreate update trigger so DB stays current).
+        conn = sqlite3.connect(self.db_path)
+        conn.execute("DROP TRIGGER audit_entries_no_update")
+        conn.execute("UPDATE audit_entries SET actor = 'tampered' WHERE id = 4")
+        conn.execute(
+            "CREATE TRIGGER audit_entries_no_update BEFORE UPDATE ON audit_entries "
+            "BEGIN SELECT RAISE(ABORT, 'audit_entries is append-only'); END"
+        )
+        conn.commit()
+        conn.close()
+
+        conn = crm_mod.connect_sqlite(self.db_path)
+        try:
+            rows = crm_mod.fetch_audit_chain_rows(conn)
+            result = crm_mod.verify_chain(rows, crm_mod.genesis_hash(db_id, "demo"))
+        finally:
+            conn.close()
+
+        self.assertFalse(result.ok)
+        self.assertEqual(result.entries, 4)
+        self.assertEqual(result.bad_count, 2)
+        self.assertEqual(result.bad_ids, (2, 4))
+        self.assertEqual(result.first_bad_id, 2)
+        self.assertEqual(result.first_reason, "hash_mismatch")
+
+    def test_r2_v1_crm_reset_against_v3_fails_bytes_unchanged(self) -> None:
+        v1_dir = Path(self.tmpdir.name) / "v1_repo"
+        v1_dir.mkdir()
+        v1_src = subprocess.check_output(
+            ["git", "show", "9edd6cb:crm"],
+            cwd=str(REPO_ROOT),
+        )
+        v1_crm = v1_dir / "crm"
+        v1_crm.write_bytes(v1_src)
+        v1_crm.chmod(0o755)
+        shutil.copy2(DEMO_JSON, v1_dir / "demo.json")
+
+        # Fixture 1: fresh v3 demo DB (0 audit entries; blocked by NOT NULL hash cols + insert trigger).
+        empty_audit_v3 = os.path.join(self.tmpdir.name, "v3_empty_audit.db")
+        self.init_db(db_path=empty_audit_v3)
+
+        # Fixture 2: v3 demo DB with audit entry (blocked immediately by DELETE trigger).
+        nonempty_audit_v3 = os.path.join(self.tmpdir.name, "v3_nonempty_audit.db")
+        self.init_db(db_path=nonempty_audit_v3)
+        code, _, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Keep Me", "--actor", "a",
+            db_path=nonempty_audit_v3,
+        )
+        self.assertEqual(code, 0)
+
+        # Fixture 3: v3 real DB (0 audit entries).
+        real_v3 = os.path.join(self.tmpdir.name, "v3_real.db")
+        self._create_v3_db_with_mode(real_v3, "real", db_id="f" * 32)
+
+        for label, fixture in (
+            ("v3_empty_audit", empty_audit_v3),
+            ("v3_nonempty_audit", nonempty_audit_v3),
+            ("v3_real", real_v3),
+        ):
+            before_bytes = Path(fixture).read_bytes()
+            env = self.build_env(db_path=fixture)
+            proc = subprocess.run(
+                [sys.executable, str(v1_crm), "reset", "--yes", "--actor", "legacy-ops"],
+                cwd=str(v1_dir),
+                env=env,
+                capture_output=True,
+                text=True,
+            )
+            self.assertNotEqual(proc.returncode, 0, f"v1 crm reset succeeded on {label}: {proc.stdout}")
+            payload = self.parse_single_json_stdout(proc.stdout, proc.stderr)
+            self.assertFalse(payload["ok"])
+            self.assertEqual(payload["error"]["code"], "db_error")
+            self.assertEqual(Path(fixture).read_bytes(), before_bytes, f"v1 reset mutated bytes of {label}")
+
+    def test_r2_chain_links_across_every_loop_write_and_reset(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+
+        def assert_chain_matches_status(expected_entries: int) -> tuple[str, str]:
+            code, st, _ = self.run_crm("status")
+            self.assertEqual(code, 0)
+            db_id = st["data"]["db_id"]
+            head = st["data"]["head_hash"]
+            conn = crm_mod.connect_sqlite(self.db_path)
+            try:
+                rows = crm_mod.fetch_audit_chain_rows(conn)
+                res = crm_mod.verify_chain(rows, crm_mod.genesis_hash(db_id, "demo"))
+            finally:
+                conn.close()
+            self.assertTrue(res.ok, f"chain broken: {res}")
+            self.assertEqual(res.entries, expected_entries)
+            self.assertEqual(res.head_hash, head)
+            return db_id, head
+
+        db_id1, h0 = assert_chain_matches_status(0)
+        self.assertEqual(h0, crm_mod.genesis_hash(db_id1, "demo"))
+
+        c = self.create_contact(name="Chain Contact", actor="loop-agent")
+        _, h1 = assert_chain_matches_status(1)
+        self.assertNotEqual(h1, h0)
+
+        code, _, _ = self.run_crm(
+            "note", "add", "--contact", str(c["id"]), "--channel", "email", "--body", "Chained note",
+            "--actor", "loop-agent",
+        )
+        self.assertEqual(code, 0)
+        _, h2 = assert_chain_matches_status(2)
+        self.assertNotEqual(h2, h1)
+
+        f = self.create_followup(c["id"], "Chained followup", "2026-12-07", actor="loop-agent")
+        _, h3 = assert_chain_matches_status(3)
+        self.assertNotEqual(h3, h2)
+
+        code, _, _ = self.run_crm("followup", "close", str(f["id"]), "--actor", "triage-agent")
+        self.assertEqual(code, 0)
+        _, h4 = assert_chain_matches_status(4)
+        self.assertNotEqual(h4, h3)
+
+        # Reset starts a brand new chain with a new db_id and genesis.
+        code, _, _ = self.run_crm("reset", "--yes", "--actor", "reset-agent")
+        self.assertEqual(code, 0)
+        db_id2, hr1 = assert_chain_matches_status(1)
+        self.assertNotEqual(db_id2, db_id1)
+        self.assertNotEqual(hr1, crm_mod.genesis_hash(db_id2, "demo"))
+
+        self.create_contact(name="Post Reset", actor="loop-agent")
+        _, hr2 = assert_chain_matches_status(2)
+        self.assertNotEqual(hr2, hr1)
+
+    def test_r2_stored_lone_surrogate_escape_and_nan_no_crash(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st["data"]["db_id"]
+        gen = crm_mod.genesis_hash(db_id, "demo")
+
+        c1 = '{"text": "\\ud800"}'
+        c1_hash = crm_mod.changes_digest(c1)
+        h1 = crm_mod.audit_hash(gen, crm_mod.AuditRow(1, "p7", "contact.add", "contact", 1, c1_hash, "2026-12-07T00:00:00Z"))
+
+        c2 = '{"val": NaN}'
+        c2_hash = crm_mod.changes_digest(c2)
+        h2 = crm_mod.audit_hash(h1, crm_mod.AuditRow(2, "p7", "contact.add", "contact", 2, c2_hash, "2026-12-07T00:01:00Z"))
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (1, 'p7', 'contact.add', 'contact', 1, ?, '2026-12-07T00:00:00Z', ?, ?, ?)",
+            (c1, c1_hash, gen, h1),
+        )
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (2, 'p7', 'contact.add', 'contact', 2, ?, '2026-12-07T00:01:00Z', ?, ?, ?)",
+            (c2, c2_hash, h1, h2),
+        )
+        conn.commit()
+        conn.close()
+
+        conn = crm_mod.connect_sqlite(self.db_path)
+        try:
+            rows = crm_mod.fetch_audit_chain_rows(conn)
+            res = crm_mod.verify_chain(rows, gen)
+        finally:
+            conn.close()
+
+        self.assertTrue(res.ok)
+        self.assertEqual(res.entries, 2)
+        self.assertEqual(res.head_hash, h2)
+        self.assertEqual(res.bad_count, 0)
+
+        # CLI audit on NaN + \ud800 rows does not crash; NaN row reports changes=null, undecodable=true.
+        proc = subprocess.run(
+            [sys.executable, str(CRM_BIN), "audit"],
+            capture_output=True,
+            text=True,
+            env=self.build_env(),
+            cwd=str(REPO_ROOT),
+        )
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        payload = json.loads(proc.stdout)
+        self.assertTrue(payload["ok"])
+        by_id = {e["id"]: e for e in payload["data"]["entries"]}
+        self.assertIsNone(by_id[2]["changes"])
+        self.assertTrue(by_id[2]["undecodable"])
+
+    def test_r2_blob_actor_gives_type_error_not_exception(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        self.create_contact(name="Valid First", actor="alice")
+        code, st1, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st1["data"]["db_id"]
+        h1 = st1["data"]["head_hash"]
+
+        # Row 2: BLOB containing valid ASCII bytes b'alice' (must STILL be caught as type_error!).
+        c2 = json.dumps({"k": 2})
+        c2_hash = crm_mod.changes_digest(c2)
+        h2 = "a" * 64
+        # Row 3: BLOB containing invalid UTF-8 bytes b'\xff\x00\xfe'.
+        c3 = json.dumps({"k": 3})
+        c3_hash = crm_mod.changes_digest(c3)
+        h3 = "b" * 64
+
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (2, X'616c696365', 'contact.add', 'contact', 10, ?, '2026-12-07T00:02:00Z', ?, ?, ?)",
+            (c2, c2_hash, h1, h2),
+        )
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (3, X'ff00fe', 'contact.add', 'contact', 11, ?, '2026-12-07T00:03:00Z', ?, ?, ?)",
+            (c3, c3_hash, h2, h3),
+        )
+        conn.commit()
+        conn.close()
+
+        # Row 4: valid CLI write linking past row 3's stored hash.
+        self.create_contact(name="Valid Fourth", actor="bob")
+
+        conn = crm_mod.connect_sqlite(self.db_path)
+        try:
+            rows = crm_mod.fetch_audit_chain_rows(conn)
+            res = crm_mod.verify_chain(rows, crm_mod.genesis_hash(db_id, "demo"))
+        finally:
+            conn.close()
+
+        self.assertFalse(res.ok)
+        self.assertEqual(res.entries, 4)
+        self.assertEqual(res.bad_count, 2)
+        self.assertEqual(res.bad_ids, (2, 3))
+        self.assertEqual(res.first_bad_id, 2)
+        self.assertEqual(res.first_reason, "type_error")
+        self.assertEqual([b.reason for b in res.breaks], ["type_error", "type_error"])
+
+        code, audit_res, _ = self.run_crm("audit")
+        self.assertEqual(code, 0)
+        by_id = {e["id"]: e for e in audit_res["data"]["entries"]}
+        self.assertFalse(by_id[1]["undecodable"])
+        self.assertTrue(by_id[2]["undecodable"])
+        self.assertIsNone(by_id[2]["actor"])
+        self.assertTrue(by_id[3]["undecodable"])
+        self.assertIsNone(by_id[3]["actor"])
+        self.assertFalse(by_id[4]["undecodable"])
+        self.assertEqual(by_id[4]["actor"], "bob")
+
+    def test_r2_audit_triggers_and_hash_column_checks(self) -> None:
+        self.init_db()
+        self.create_contact(name="Trigger Target", actor="ops")
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        head = st["data"]["head_hash"]
+
+        conn = sqlite3.connect(self.db_path)
+        try:
+            for desc, sql, params in (
+                ("DELETE", "DELETE FROM audit_entries", ()),
+                ("UPDATE", "UPDATE audit_entries SET actor = 'evil' WHERE id = 1", ()),
+                (
+                    "INSERT OR REPLACE id=1",
+                    "INSERT OR REPLACE INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (1, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', ?, 'h')",
+                    (head,),
+                ),
+                (
+                    "omitted id",
+                    "INSERT INTO audit_entries "
+                    "(actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES ('x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', ?, 'h')",
+                    (head,),
+                ),
+                (
+                    "id gap max+2",
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (3, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', ?, 'h')",
+                    (head,),
+                ),
+                (
+                    "wrong prev_hash",
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (2, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', 'wrong', 'h')",
+                    (),
+                ),
+                (
+                    "NULL hash columns",
+                    "INSERT INTO audit_entries (id, actor, action, entity_type, entity_id, changes, created_at) "
+                    "VALUES (2, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z')",
+                    (),
+                ),
+                (
+                    "BLOB hash column",
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (2, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', ?, X'61')",
+                    (head,),
+                ),
+                (
+                    "BLOB changes_hash column",
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (2, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', X'61', ?, 'h')",
+                    (head,),
+                ),
+            ):
+                with self.assertRaises(sqlite3.IntegrityError, msg=f"Allowed unexpectedly: {desc}"):
+                    conn.execute(sql, params)
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0], 1)
         finally:
             conn.close()
 
