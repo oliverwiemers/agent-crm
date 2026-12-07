@@ -161,8 +161,8 @@ def mut_date_only_as_of_midnight(src: str) -> str:
 def mut_empty_changes_contact_add(src: str) -> str:
     return replace_once(
         src,
-        'audit_id = insert_audit_entry(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)',
-        'audit_id = insert_audit_entry(conn, actor, "contact.add", "contact", contact["id"], {}, created_at)',
+        'audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)',
+        'audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], {}, created_at)',
     )
 
 
@@ -225,8 +225,8 @@ def mut_stdout_noise(src: str) -> str:
 def mut_wrong_audit_entity_id(src: str) -> str:
     return replace_once(
         src,
-        'audit_id = insert_audit_entry(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)',
-        'audit_id = insert_audit_entry(conn, actor, "contact.add", "contact", 999, contact, created_at)',
+        'audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)',
+        'audit_id = append_audit(conn, actor, "contact.add", "contact", 999, contact, created_at)',
     )
 
 
@@ -580,16 +580,16 @@ def mut_followup_close_before_created_at(src: str) -> str:
 def mut_audit_created_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
-        '        (actor, action, entity_type, entity_id, json.dumps(changes), created_at),',
-        '        (actor, action, entity_type, entity_id, json.dumps(changes), "2020-01-01T00:00:00Z"),',
+        '    ts = created_at if created_at is not None else now_utc()',
+        '    ts = "2020-01-01T00:00:00Z"',
     )
 
 
 def mut_reset_audit_created_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
-        '        audit_id = insert_audit_entry(conn, actor, "reset", "database", None, changes, now_utc())',
-        '        audit_id = insert_audit_entry(conn, actor, "reset", "database", None, changes, "2020-01-01T00:00:00Z")',
+        '        audit_id = append_audit(conn, actor, "reset", "database", None, changes, now_utc())',
+        '        audit_id = append_audit(conn, actor, "reset", "database", None, changes, "2020-01-01T00:00:00Z")',
     )
 
 
@@ -776,6 +776,78 @@ def mut_manifest_like_wildcard(src: str) -> str:
     )
 
 
+# --- R2 mutants (3) ---
+
+def mut_audit_triggers_not_created(src: str) -> str:
+    src = replace_once(
+        src,
+        'V3_OBJECTS: FrozenSet[Tuple[str, str]] = V2_OBJECTS | frozenset({\n'
+        '    ("trigger", "audit_entries_no_update"),\n'
+        '    ("trigger", "audit_entries_no_delete"),\n'
+        '    ("trigger", "audit_entries_append_only"),\n'
+        '})',
+        'V3_OBJECTS: FrozenSet[Tuple[str, str]] = V2_OBJECTS',
+    )
+    return replace_once(
+        src,
+        '    """CREATE TRIGGER audit_entries_no_update\n'
+        '    BEFORE UPDATE ON audit_entries\n'
+        '    BEGIN\n'
+        '        SELECT RAISE(ABORT, \'audit_entries is append-only\');\n'
+        '    END""",\n'
+        '    """CREATE TRIGGER audit_entries_no_delete\n'
+        '    BEFORE DELETE ON audit_entries\n'
+        '    BEGIN\n'
+        '        SELECT RAISE(ABORT, \'audit_entries is append-only\');\n'
+        '    END""",\n'
+        '    """CREATE TRIGGER audit_entries_append_only\n'
+        '    BEFORE INSERT ON audit_entries\n'
+        '    WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1\n'
+        '        OR (\n'
+        '            EXISTS (SELECT 1 FROM audit_entries)\n'
+        '            AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)\n'
+        '        )\n'
+        '    BEGIN\n'
+        '        SELECT RAISE(ABORT, \'audit_entries is append-only\');\n'
+        '    END""",\n',
+        '',
+    )
+
+
+def mut_audit_insert_trigger_missing(src: str) -> str:
+    src = replace_once(
+        src,
+        '    ("trigger", "audit_entries_append_only"),\n',
+        '',
+    )
+    return replace_once(
+        src,
+        '    """CREATE TRIGGER audit_entries_append_only\n'
+        '    BEFORE INSERT ON audit_entries\n'
+        '    WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1\n'
+        '        OR (\n'
+        '            EXISTS (SELECT 1 FROM audit_entries)\n'
+        '            AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)\n'
+        '        )\n'
+        '    BEGIN\n'
+        '        SELECT RAISE(ABORT, \'audit_entries is append-only\');\n'
+        '    END""",\n',
+        '',
+    )
+
+
+def mut_append_audit_skips_prev_hash(src: str) -> str:
+    return replace_once(
+        src,
+        '    else:\n'
+        '        next_id = int(head[0]) + 1\n'
+        '        prev_hash = str(head[1])',
+        '    else:\n'
+        '        next_id = int(head[0]) + 1\n'
+        '        prev_hash = ""',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     # 17 round-1 previously-missed mutants
@@ -854,6 +926,10 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r1-new", "second_row_trigger_missing", "meta.insert_or_replace_blocked", mut_second_row_trigger_missing),
     ("r1-new", "expect_mode_ignored", "expect_mode.mismatch", mut_expect_mode_ignored),
     ("r1-new", "manifest_like_wildcard", "status.lookalike_object", mut_manifest_like_wildcard),
+    # 3 R2 mutants
+    ("r2-new", "audit_triggers_not_created", "audit.append_only", mut_audit_triggers_not_created),
+    ("r2-new", "audit_insert_trigger_missing", "audit.append_only", mut_audit_insert_trigger_missing),
+    ("r2-new", "append_audit_skips_prev_hash", "contact.add.duplicates", mut_append_audit_skips_prev_hash),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")

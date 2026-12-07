@@ -558,6 +558,68 @@ try:
     audit_windows[1] = (before_add, after_add)
     record_step(current_step, current_feature, current_entry, True, f"created trimmed contact id={contact_id} with current created_at, audit_id=1")
 
+    def check_audit_append_only(db_path: Path, label: str) -> None:
+        aconn = sqlite3.connect(str(db_path))
+        try:
+            before_count = aconn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0]
+            check(before_count >= 1, f"{label}: expected >= 1 audit row, got {before_count}")
+            max_id, head_hash = aconn.execute(
+                "SELECT id, hash FROM audit_entries ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            for desc, sql, params, expect_msg in (
+                ("DELETE", "DELETE FROM audit_entries", (), "audit_entries is append-only"),
+                ("UPDATE", "UPDATE audit_entries SET actor = 'tampered' WHERE id = 1", (), "audit_entries is append-only"),
+                (
+                    "INSERT OR REPLACE id=1",
+                    "INSERT OR REPLACE INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (1, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', ?, 'h')",
+                    (head_hash,),
+                    "audit_entries is append-only",
+                ),
+                (
+                    "wrong prev_hash",
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (?, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', 'wrong-prev-hash', 'h')",
+                    (max_id + 1,),
+                    "audit_entries is append-only",
+                ),
+                (
+                    "id gap max+2",
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (?, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', ?, 'h')",
+                    (max_id + 2, head_hash),
+                    "audit_entries is append-only",
+                ),
+                (
+                    "omitted id",
+                    "INSERT INTO audit_entries "
+                    "(actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES ('x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', ?, 'h')",
+                    (head_hash,),
+                    "audit_entries is append-only",
+                ),
+            ):
+                blocked = False
+                err_msg = ""
+                try:
+                    aconn.execute(sql, params)
+                except sqlite3.IntegrityError as exc:
+                    blocked = True
+                    err_msg = str(exc)
+                check(blocked, f"{label}: audit_entries trigger failed to block {desc}")
+                check(expect_msg in err_msg, f"{label}: {desc} unexpected error {err_msg!r}")
+            after_count = aconn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0]
+            check(after_count == before_count, f"{label}: audit_entries count changed {before_count} -> {after_count}")
+        finally:
+            aconn.close()
+
+    current_step, current_feature, current_entry = "audit.append_only", "audit-append-only", "sqlite3"
+    check_audit_append_only(work_db, "after init")
+    record_step(current_step, current_feature, current_entry, True, "audit_entries triggers after init blocked DELETE, UPDATE, INSERT OR REPLACE id=1, wrong prev_hash, id gap, and omitted id with count unchanged")
+
     current_step, current_feature, current_entry = "init.idempotent", "init-create-and-idempotent", "./crm init"
     rc, res = run_crm(current_step, current_feature, ["init"])
     check(rc == 0 and res.get("ok") is True and res.get("command") == "init", f"post-write init failed: rc={rc} res={res}")
@@ -1079,6 +1141,7 @@ try:
         check(entry["entity_type"] == exp_type, f"audit entity_type mismatch: {entry}")
         check(entry["entity_id"] == exp_id, f"audit entity_id mismatch: {entry}")
         check(entry["changes"] == exp_changes, f"audit changes mismatch for {exp_action}: got {entry['changes']!r}, expected {exp_changes!r}")
+        check(entry.get("undecodable") is False, f"expected undecodable=false on clean audit entry: {entry}")
         win_before, win_after = audit_windows[entry["id"]]
         check_utc_recent(entry["created_at"], win_before, win_after, f"audit[{entry['id']}].created_at")
     record_step(current_step, current_feature, current_entry, True, "verified 10 audit entries with trimmed actors, entity IDs, changes payloads, current UTC timestamps, and zero failed-write entries")
@@ -1183,13 +1246,18 @@ try:
         and re0["action"] == "reset"
         and re0["entity_type"] == "database"
         and re0["entity_id"] is None
-        and re0["changes"] == expected_seed_counts,
+        and re0["changes"] == expected_seed_counts
+        and re0.get("undecodable") is False,
         f"unexpected reset audit entry: {re0}",
     )
     check_utc_recent(re0["created_at"], before_reset, after_reset, "reset.audit.created_at")
     record_step(current_step, current_feature, current_entry, True, "audit after reset contains only the reset database entry with current UTC timestamp")
 
-    # Phase 7b: R1 checks (status, legacy v1 refusal/rebuild, real-mode reset guard, crm_meta triggers, EXPECT_MODE, damaged status).
+    current_step, current_feature, current_entry = "audit.append_only.after_reset", "audit-append-only", "sqlite3"
+    check_audit_append_only(work_db, "after reset")
+    record_step(current_step, current_feature, current_entry, True, "audit_entries triggers after reset blocked DELETE, UPDATE, INSERT OR REPLACE id=1, wrong prev_hash, id gap, and omitted id with count unchanged")
+
+    # Phase 7b: R1/R2 checks (status, legacy v1 refusal/rebuild, real-mode reset guard, crm_meta triggers, EXPECT_MODE, damaged status).
     current_step, current_feature, current_entry = "status.demo", "status-demo", "./crm status"
     rc, res = run_crm(current_step, current_feature, ["status"])
     check(rc == 0 and res.get("ok") is True and res.get("command") == "status", f"status failed: {res}")
@@ -1197,8 +1265,9 @@ try:
     st_data = res["data"]
     check(st_data["kind"] == "current", f"expected kind='current', got {st_data}")
     check(st_data["mode"] == "demo", f"expected data.mode='demo', got {st_data}")
-    check(st_data["schema_version"] == 2, f"expected schema_version=2, got {st_data}")
+    check(st_data["schema_version"] == 3, f"expected schema_version=3, got {st_data}")
     check(isinstance(st_data["db_id"], str) and bool(re.fullmatch(r"[0-9a-f]{32}", st_data["db_id"])), f"invalid db_id: {st_data}")
+    check(isinstance(st_data["head_hash"], str) and bool(re.fullmatch(r"[0-9a-f]{64}", st_data["head_hash"])), f"invalid head_hash: {st_data}")
     for key, count in expected_seed_counts.items():
         check(st_data[key] == count, f"status {key}={st_data[key]}, expected {count}")
     check(st_data["audit_entries"] == 1, f"expected audit_entries=1 after reset, got {st_data}")
@@ -1212,6 +1281,7 @@ try:
         and abs_data["mode"] is None
         and abs_data["schema_version"] is None
         and abs_data["db_id"] is None
+        and abs_data["head_hash"] is None
         and abs_data["contacts"] is None
         and abs_data["notes"] is None
         and abs_data["followups"] is None
@@ -1233,7 +1303,7 @@ try:
             rc_ex == 0 and res_ex.get("ok") is True and res_ex["data"]["kind"] == "current" and res_ex["data"]["expect_mode_ok"] is False,
             f"status should stay exempt for AGENT_CRM_EXPECT_MODE={em_val!r}: {res_ex}",
         )
-    record_step(current_step, current_feature, current_entry, True, "status reported demo schema_version=2 with db_id, absent kind without creating file, and EXPECT_MODE exemption")
+    record_step(current_step, current_feature, current_entry, True, "status reported demo schema_version=3 with db_id and head_hash, absent kind without creating file, and EXPECT_MODE exemption")
 
     current_step, current_feature, current_entry = "legacy.refused", "legacy-v1-and-real-guard", "./crm contact list"
     legacy_db = Path(work_dir) / "legacy_v1.db"
@@ -1296,6 +1366,7 @@ try:
         and st_v1["data"]["mode"] is None
         and st_v1["data"]["schema_version"] is None
         and st_v1["data"]["db_id"] is None
+        and st_v1["data"]["head_hash"] is None
         and st_v1["data"]["expect_mode_ok"] is None
         and st_v1["data"]["contacts"] == 1,
         f"unexpected legacy v1 status: {st_v1}",
@@ -1316,12 +1387,14 @@ try:
         and st_rebuilt.get("mode") == "demo"
         and st_rebuilt["data"]["kind"] == "current"
         and st_rebuilt["data"]["mode"] == "demo"
-        and st_rebuilt["data"]["schema_version"] == 2
+        and st_rebuilt["data"]["schema_version"] == 3
         and isinstance(st_rebuilt["data"]["db_id"], str)
-        and bool(re.fullmatch(r"[0-9a-f]{32}", st_rebuilt["data"]["db_id"])),
+        and bool(re.fullmatch(r"[0-9a-f]{32}", st_rebuilt["data"]["db_id"]))
+        and isinstance(st_rebuilt["data"]["head_hash"], str)
+        and bool(re.fullmatch(r"[0-9a-f]{64}", st_rebuilt["data"]["head_hash"])),
         f"unexpected status after legacy reset: {st_rebuilt}",
     )
-    record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v2 demo with demo counts and db_id")
+    record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v3 demo with demo counts, db_id, and head_hash")
 
     current_step, current_feature, current_entry = "meta.insert_or_replace_blocked", "meta-triggers", "sqlite3"
     meta_db = Path(work_dir) / "meta_probe.db"
@@ -1331,7 +1404,7 @@ try:
     try:
         orig_meta = mconn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
         for label, sql in (
-            ("INSERT OR REPLACE", "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, 2, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z')"),
+            ("INSERT OR REPLACE", "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, 3, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z')"),
             ("UPDATE mode", "UPDATE crm_meta SET mode = 'real'"),
             ("DELETE", "DELETE FROM crm_meta"),
         ):
@@ -1383,7 +1456,10 @@ try:
             entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
             entity_id INTEGER,
             changes TEXT NOT NULL,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            changes_hash TEXT NOT NULL CHECK (typeof(changes_hash) = 'text'),
+            prev_hash TEXT NOT NULL CHECK (typeof(prev_hash) = 'text'),
+            hash TEXT NOT NULL CHECK (typeof(hash) = 'text')
         );
         CREATE TABLE crm_meta (
             id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -1412,8 +1488,28 @@ try:
         BEGIN
             SELECT RAISE(ABORT, 'crm_meta cannot be deleted');
         END;
+        CREATE TRIGGER audit_entries_no_update
+        BEFORE UPDATE ON audit_entries
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_entries is append-only');
+        END;
+        CREATE TRIGGER audit_entries_no_delete
+        BEFORE DELETE ON audit_entries
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_entries is append-only');
+        END;
+        CREATE TRIGGER audit_entries_append_only
+        BEFORE INSERT ON audit_entries
+        WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1
+            OR (
+                EXISTS (SELECT 1 FROM audit_entries)
+                AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)
+            )
+        BEGIN
+            SELECT RAISE(ABORT, 'audit_entries is append-only');
+        END;
         INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at)
-        VALUES (1, 2, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z');
+        VALUES (1, 3, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z');
         INSERT INTO contacts (id, kind, name, email, created_at)
         VALUES (1, 'person', 'Real Contact', 'real@example.com', '2026-01-01T00:00:00Z');
         """
@@ -1478,6 +1574,7 @@ try:
         and st_dmg["data"]["mode"] is None
         and st_dmg["data"]["schema_version"] is None
         and st_dmg["data"]["db_id"] is None
+        and st_dmg["data"]["head_hash"] is None
         and st_dmg["data"]["contacts"] is None
         and st_dmg["data"]["expect_mode_ok"] is None,
         f"expected kind='damaged' with null fields, got {st_dmg}",
@@ -1496,6 +1593,7 @@ try:
         and st_for["data"]["mode"] is None
         and st_for["data"]["schema_version"] is None
         and st_for["data"]["db_id"] is None
+        and st_for["data"]["head_hash"] is None
         and st_for["data"]["contacts"] is None
         and st_for["data"]["expect_mode_ok"] is None,
         f"unexpected foreign status: {st_for}",
@@ -1518,6 +1616,7 @@ try:
         and st_look.get("ok") is True
         and st_look["data"]["kind"] == "damaged"
         and st_look["data"]["mode"] is None
+        and st_look["data"]["head_hash"] is None
         and st_look["data"]["contacts"] is None
         and st_look["data"]["expect_mode_ok"] is None,
         f"expected kind='damaged' for sqlitex_shadow table, got {st_look}",
