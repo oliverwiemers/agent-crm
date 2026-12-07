@@ -31,12 +31,13 @@ Fixed inputs (agreed 2026-12-07):
 On disk it stays one SQLite file:
 
 ```
-crm_meta(id=1 CHECK, schema_version INT, mode 'demo'|'real', db_id TEXT (32 lowercase hex), created_at)
-   triggers: no second INSERT (blocks INSERT OR REPLACE), mode/db_id immutable, no DELETE
+crm_meta(id=1 CHECK, schema_version INT, mode 'demo'|'real', db_id TEXT (32 lowercase hex), created_at, genesis_hash TEXT NOT NULL CHECK(typeof(genesis_hash)='text'))
+   triggers: no second INSERT (blocks INSERT OR REPLACE), mode/db_id/created_at/genesis_hash immutable, no DELETE
 contacts, notes, followups            unchanged
 audit_entries + changes_hash, prev_hash, hash   NOT NULL, no default, CHECK(typeof(col)='text')
-   triggers: no UPDATE, no DELETE; INSERT only if id = max+1 and prev_hash = current head
+   triggers: no UPDATE, no DELETE; INSERT only if id = max+1 and prev_hash = current head (crm_meta.genesis_hash on an empty chain)
 ```
+Schema v3 stores `genesis_hash` in `crm_meta` (immutable via trigger) so the insert trigger enforces genesis linkage on an empty chain and `classify` marks any v3 file whose stored `genesis_hash` disagrees with the recomputed value as `damaged`.
 
 The code stays in the single `crm` file:
 
@@ -113,7 +114,7 @@ Mode has exactly one owner, `crm_meta.mode`. A missing `crm_meta` never means de
   - A duplicate-key rewrite is caught by the `changes_hash` comparison. P7 showed it changes the digest.
   - A payload can later be replaced by the tombstone, and the chain still verifies. After a legitimate redaction, start a new anchor file and keep the old one; earlier anchor lines fail their `R` check by design. The redaction tooling itself is out of scope.
 - The caller fetches chain rows with `text_factory = bytes`, and the pure `verify_chain` decodes strictly per row inside its try block. The `audit` listing uses the same per-row decoding and reports undecodable fields as `null` with an `undecodable` flag. A BLOB, invalid UTF-8 (`CAST(X'ff' AS TEXT)` passes the CHECK but fails decoding), a wrong type, or any per-row exception is a `type_error` at that id, never a crash or `db_error`.
-- `append_audit` reads the head inside `BEGIN IMMEDIATE` and inserts with an explicit id. The insert trigger enforces id and linkage for every client, but cannot check `hash`. A client can still append a linked row with a garbage hash. That shows up as one bad id, and because the verifier continues past it, it does not mask later tampering.
+- `append_audit` reads the head inside `BEGIN IMMEDIATE` and inserts with an explicit id. The insert trigger enforces id and linkage for every client, but cannot check `hash`. A client can still append a linked row with a garbage hash. That shows up as one bad id, and because the verifier continues past it, it does not mask later tampering. If the hash is undecodable (invalid UTF-8), it shows up as two bad ids (that row and the next, whose `prev_hash` carries the same bytes), and CLI writes return `db_error` until another row is appended by a client.
 
 ### Schema versions
 
@@ -121,7 +122,7 @@ Mode has exactly one owner, `crm_meta.mode`. A missing `crm_meta` never means de
 | --- | --- | --- |
 | 1 | v1, today | four tables |
 | 2 | R1 | `crm_meta` with the final mode CHECK, `db_id`, meta triggers. v2 gives no protection against v1 code: main's `reset` succeeds on a v2 file. That is acceptable because no CLI can create a real DB before R4, and the plan makes R4 depend on R2 (v3). |
-| 3 | R2 | `changes_hash`, `prev_hash` and `hash` with type CHECKs, audit triggers. v1 code's `DELETE` is blocked here. |
+| 3 | R2 | `crm_meta.genesis_hash` (immutable, verified by `classify`), `changes_hash`, `prev_hash` and `hash` with type CHECKs, and audit triggers enforcing both empty-chain genesis linkage and tail linkage. v1 code's `DELETE` is blocked here. |
 
 Every PR that changes DDL bumps the version. R3–R6 change no DDL. No migration code ships in this stage: older demo files are reset, and there are no older real files. P1 showed an in-place migration works, for when one is needed.
 
