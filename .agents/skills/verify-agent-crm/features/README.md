@@ -1,0 +1,48 @@
+# agent-crm verification map
+
+This directory is the maintained source for verifying the user-facing behavior of `./crm`. Read this index before running commands, then follow the matching feature file.
+
+## Baseline preconditions
+
+- Create a disposable temp workspace containing copies of `crm` and `demo.json`, or set `AGENT_CRM_DB` to a disposable file under `/tmp`.
+- Never run verification against `data/crm.db` in the working tree.
+- Initialize the disposable database with `./crm init` so it starts with the 4 demo contacts, 3 demo notes, 4 demo follow-ups, and 0 audit entries.
+- Confirm Python 3.9 or newer with `sqlite3` is available and the `Doctor` check in [`../SKILL.md`](../SKILL.md) passes.
+- Export `AGENT_CRM_ACTOR` or pass `--actor <name>` after the subcommand for write commands.
+
+## Driving conventions
+
+- Start every recipe from a freshly initialized disposable database unless its preconditions state otherwise.
+- Treat every command and flag as literal. Keep full flag names and space-separated values unchanged.
+- Parse `stdout` with `python3`. Do not depend on `jq`.
+- Verify that every non-help command prints one JSON object to `stdout` and nothing else to `stdout`.
+- Delete temporary workspaces and temporary databases during cleanup, and keep evidence files under `/tmp`.
+
+## Proof and skip reporting
+
+- Capture the command, exit code, `stdout`, and `stderr` for both the action and its read-back verification.
+- Confirm every write command with a second user-facing read command (`contact show`, `contact list`, `followup due`, or `audit`).
+- Confirm every error case with both the exit code (`1` or `2`) and `error.code`.
+- Record the feature ID and entry point used alongside each transcript entry.
+- Report an unreachable path with the exact command attempted and the unmet precondition.
+- Do not report a skipped entry point as verified through a different path.
+
+## Feature entry contract
+
+Each feature file starts with an H1 title and one paragraph describing the user-visible behavior. It then uses four H2 sections in this order:
+
+1. `Sub-features` lists short IDs with one line for each behavior.
+2. `How to get to it (user POV)` lists every user entry point.
+3. `Driving it with ./crm` starts with `Preconditions:` and uses labeled bullets that pair each user action with an exact command and observable result.
+4. `Gotchas` lists traps that can waste or invalidate a verification run.
+
+Keep internal code details out of the map. Name only CLI commands, flags, environment variables, exit codes, JSON fields, and observable files.
+
+## Features
+
+- [Contacts](./contacts.md) covers `contact add`, `contact list`, and `contact show`.
+- [Notes](./notes.md) covers `note add` with explicit and default channels and contact validation.
+- [Follow-ups](./followups.md) covers `followup add`, `followup due`, and `followup close`.
+- [Audit trail](./audit-trail.md) covers `audit` ordering, actor filtering, limits, and change payloads.
+- [Init and reset safety](./init-reset-safety.md) covers idempotent `init`, `reset --yes`, non-CRM file protection, and seed validation.
+- [Error envelope](./error-envelope.md) covers JSON error shapes, exit codes `1` and `2`, flag rules, and error precedence.
