@@ -4,6 +4,7 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -22,7 +23,10 @@ DEMO_SEED_PATH = SCRIPT_DIR / "demo.json"
 
 BUSY_TIMEOUT_MS = 5000
 SQLITE_MAX_INT = (1 << 63) - 1
-SCHEMA_VERSION = 2
+SCHEMA_VERSION = 3
+AUDIT_VERSION_TAG = "agent-crm-audit/1"
+TOMBSTONE_CHANGES = '{"redacted":true}'
+BAD_IDS_CAP = 100
 
 VALID_KINDS = ("person", "organization")
 VALID_CHANNELS = ("note", "call", "email", "meeting")
@@ -39,6 +43,8 @@ V1_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
 }
 CRM_META_COLUMNS: FrozenSet[str] = frozenset({"id", "schema_version", "mode", "db_id", "created_at"})
 V2_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {**V1_TABLE_COLUMNS, "crm_meta": CRM_META_COLUMNS}
+V3_AUDIT_COLUMNS: FrozenSet[str] = V1_TABLE_COLUMNS["audit_entries"] | frozenset({"changes_hash", "prev_hash", "hash"})
+V3_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {**V2_TABLE_COLUMNS, "audit_entries": V3_AUDIT_COLUMNS}
 
 V1_OBJECTS: FrozenSet[Tuple[str, str]] = frozenset({
     ("table", "contacts"),
@@ -52,13 +58,20 @@ V2_OBJECTS: FrozenSet[Tuple[str, str]] = V1_OBJECTS | frozenset({
     ("trigger", "crm_meta_immutable"),
     ("trigger", "crm_meta_no_delete"),
 })
+V3_OBJECTS: FrozenSet[Tuple[str, str]] = V2_OBJECTS | frozenset({
+    ("trigger", "audit_entries_no_update"),
+    ("trigger", "audit_entries_no_delete"),
+    ("trigger", "audit_entries_append_only"),
+})
 SCHEMA_MANIFESTS: Dict[int, FrozenSet[Tuple[str, str]]] = {
     2: V2_OBJECTS,
+    3: V3_OBJECTS,
 }
 SCHEMA_TABLE_COLUMNS: Dict[int, Dict[str, FrozenSet[str]]] = {
     2: V2_TABLE_COLUMNS,
+    3: V3_TABLE_COLUMNS,
 }
-CRM_OBJECT_NAMES: FrozenSet[str] = frozenset(name for _, name in V2_OBJECTS)
+CRM_OBJECT_NAMES: FrozenSet[str] = frozenset(name for _, name in V3_OBJECTS)
 
 ERROR_EXIT_CODES: Dict[str, int] = {
     "invalid_args": 2,
@@ -101,7 +114,10 @@ SCHEMA_STMTS: Tuple[str, ...] = (
         entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
         entity_id INTEGER,
         changes TEXT NOT NULL,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        changes_hash TEXT NOT NULL CHECK (typeof(changes_hash) = 'text'),
+        prev_hash TEXT NOT NULL CHECK (typeof(prev_hash) = 'text'),
+        hash TEXT NOT NULL CHECK (typeof(hash) = 'text')
     )""",
     """CREATE TABLE crm_meta (
         id INTEGER PRIMARY KEY CHECK (id = 1),
@@ -129,6 +145,26 @@ SCHEMA_STMTS: Tuple[str, ...] = (
     BEFORE DELETE ON crm_meta
     BEGIN
         SELECT RAISE(ABORT, 'crm_meta cannot be deleted');
+    END""",
+    """CREATE TRIGGER audit_entries_no_update
+    BEFORE UPDATE ON audit_entries
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_entries is append-only');
+    END""",
+    """CREATE TRIGGER audit_entries_no_delete
+    BEFORE DELETE ON audit_entries
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_entries is append-only');
+    END""",
+    """CREATE TRIGGER audit_entries_append_only
+    BEFORE INSERT ON audit_entries
+    WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1
+        OR (
+            EXISTS (SELECT 1 FROM audit_entries)
+            AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)
+        )
+    BEGIN
+        SELECT RAISE(ABORT, 'audit_entries is append-only');
     END""",
 )
 
@@ -158,6 +194,51 @@ class DbInfo:
     mode: Mode
     schema_version: int
     db_id: str
+
+
+@dataclass(frozen=True)
+class AuditRow:
+    id: int
+    actor: str
+    action: str
+    entity_type: str
+    entity_id: Optional[int]
+    changes_hash: str
+    created_at: str
+
+
+@dataclass(frozen=True)
+class RawAuditRow:
+    id: Any
+    actor: Any
+    action: Any
+    entity_type: Any
+    entity_id: Any
+    changes: Any
+    created_at: Any
+    changes_hash: Any
+    prev_hash: Any
+    hash: Any
+    col_types: Optional[Tuple[Any, ...]] = None
+
+
+@dataclass(frozen=True)
+class ChainBreak:
+    id: Optional[int]
+    reason: str
+
+
+@dataclass(frozen=True)
+class ChainResult:
+    ok: bool
+    entries: int
+    head_hash: str
+    redacted: int
+    bad_count: int
+    bad_ids: Tuple[Optional[int], ...]
+    first_bad_id: Optional[int]
+    first_reason: Optional[str]
+    breaks: Tuple[ChainBreak, ...]
 
 
 @dataclass(frozen=True)
@@ -529,16 +610,257 @@ def insert_seed_rows(conn: sqlite3.Connection, seed: Dict[str, List[Dict[str, An
         raise CrmError("db_error", f"Invalid demo.json seed data: {exc}") from exc
 
 
-def insert_audit_entry(
-    conn: sqlite3.Connection, actor: str, action: str, entity_type: str,
-    entity_id: Optional[int], changes: Dict[str, Any], created_at: str,
-) -> int:
-    cursor = conn.execute(
-        "INSERT INTO audit_entries (actor, action, entity_type, entity_id, changes, created_at) "
-        "VALUES (?, ?, ?, ?, ?, ?)",
-        (actor, action, entity_type, entity_id, json.dumps(changes), created_at),
+def genesis_hash(db_id: str, mode: str) -> str:
+    return hashlib.sha256(f"{AUDIT_VERSION_TAG}|{db_id}|{mode}".encode("utf-8")).hexdigest()
+
+
+def changes_digest(changes_text: str) -> str:
+    return hashlib.sha256(changes_text.encode("utf-8")).hexdigest()
+
+
+def audit_hash(prev: str, row: AuditRow) -> str:
+    payload = json.dumps([
+        AUDIT_VERSION_TAG,
+        row.id,
+        row.actor,
+        row.action,
+        row.entity_type,
+        row.entity_id,
+        row.changes_hash,
+        row.created_at,
+        prev,
+    ])
+    return hashlib.sha256(payload.encode("utf-8")).hexdigest()
+
+
+def _sql_type_matches(col_type: Any, expected: bytes) -> bool:
+    return col_type == expected or (isinstance(col_type, str) and col_type.encode("ascii") == expected)
+
+
+def _decode_strict_text(val: Any, col_type: Any = None) -> str:
+    if col_type is not None and not _sql_type_matches(col_type, b"text"):
+        raise TypeError(f"expected text, got {col_type!r}")
+    if isinstance(val, bytes):
+        return val.decode("utf-8", errors="strict")
+    if isinstance(val, str):
+        val.encode("utf-8", errors="strict")
+        return val
+    raise TypeError(f"expected bytes or str, got {type(val).__name__}")
+
+
+def _decode_strict_int(val: Any, col_type: Any = None) -> int:
+    if col_type is not None and not _sql_type_matches(col_type, b"integer"):
+        raise TypeError(f"expected integer, got {col_type!r}")
+    if type(val) is not int:
+        raise TypeError(f"expected int, got {type(val).__name__}")
+    return val
+
+
+def _decode_optional_int(val: Any, col_type: Any = None) -> Optional[int]:
+    if val is None:
+        if col_type is not None and not _sql_type_matches(col_type, b"null"):
+            raise TypeError(f"expected null, got {col_type!r}")
+        return None
+    return _decode_strict_int(val, col_type)
+
+
+def _unpack_raw_audit_row(raw: Any) -> Tuple[Tuple[Any, ...], Optional[Tuple[Any, ...]]]:
+    if isinstance(raw, RawAuditRow):
+        vals = (
+            raw.id, raw.actor, raw.action, raw.entity_type, raw.entity_id,
+            raw.changes, raw.created_at, raw.changes_hash, raw.prev_hash, raw.hash,
+        )
+        return vals, raw.col_types
+    seq = tuple(raw)
+    if len(seq) == 20:
+        return seq[:10], seq[10:]
+    if len(seq) == 10:
+        return seq, None
+    raise ValueError(f"unexpected audit row length: {len(seq)}")
+
+
+def fetch_audit_chain_rows(conn: sqlite3.Connection) -> List[RawAuditRow]:
+    prev_text_factory = conn.text_factory
+    prev_row_factory = conn.row_factory
+    conn.text_factory = bytes
+    conn.row_factory = None
+    try:
+        rows = conn.execute(
+            "SELECT id, actor, action, entity_type, entity_id, changes, created_at, "
+            "changes_hash, prev_hash, hash, "
+            "typeof(id), typeof(actor), typeof(action), typeof(entity_type), "
+            "typeof(entity_id), typeof(changes), typeof(created_at), "
+            "typeof(changes_hash), typeof(prev_hash), typeof(hash) "
+            "FROM audit_entries ORDER BY id ASC"
+        ).fetchall()
+    finally:
+        conn.text_factory = prev_text_factory
+        conn.row_factory = prev_row_factory
+    return [RawAuditRow(*r[:10], col_types=r[10:]) for r in rows]
+
+
+def verify_chain(rows: Sequence[Any], genesis: str) -> ChainResult:
+    entries = 0
+    expected_id = 1
+    expected_prev: Optional[str] = genesis
+    head_hash = genesis
+    redacted = 0
+    bad_count = 0
+    bad_ids: List[Optional[int]] = []
+    breaks: List[ChainBreak] = []
+
+    def record_break(row_id: Optional[int], reason: str) -> None:
+        nonlocal bad_count
+        bad_count += 1
+        if len(bad_ids) < BAD_IDS_CAP:
+            bad_ids.append(row_id)
+        breaks.append(ChainBreak(id=row_id, reason=reason))
+
+    for raw in rows:
+        entries += 1
+        row_id: Optional[int] = None
+        stored_hash: Optional[str] = None
+        try:
+            vals, col_types = _unpack_raw_audit_row(raw)
+            if col_types is not None and len(col_types) != 10:
+                raise ValueError("invalid col_types length")
+            t = col_types if col_types is not None else (None,) * 10
+            try:
+                row_id = _decode_strict_int(vals[0], t[0])
+            except Exception:
+                row_id = None
+            try:
+                stored_hash = _decode_strict_text(vals[9], t[9])
+            except Exception:
+                stored_hash = None
+
+            if row_id is None or stored_hash is None:
+                raise TypeError("invalid id or hash")
+            actor = _decode_strict_text(vals[1], t[1])
+            action = _decode_strict_text(vals[2], t[2])
+            entity_type = _decode_strict_text(vals[3], t[3])
+            entity_id = _decode_optional_int(vals[4], t[4])
+            changes = _decode_strict_text(vals[5], t[5])
+            created_at = _decode_strict_text(vals[6], t[6])
+            c_hash = _decode_strict_text(vals[7], t[7])
+            prev_hash = _decode_strict_text(vals[8], t[8])
+        except Exception:
+            record_break(row_id, "type_error")
+            expected_id = (row_id + 1) if row_id is not None else (expected_id + 1)
+            expected_prev = stored_hash
+            head_hash = stored_hash if stored_hash is not None else ""
+            continue
+
+        is_tombstone = changes == TOMBSTONE_CHANGES
+        if is_tombstone:
+            redacted += 1
+
+        reason: Optional[str] = None
+        if row_id != expected_id:
+            reason = "id_gap"
+        elif prev_hash != expected_prev:
+            reason = "link_mismatch"
+        else:
+            if not is_tombstone and changes_digest(changes) != c_hash:
+                reason = "hash_mismatch"
+            else:
+                expected_hash = audit_hash(
+                    prev_hash,
+                    AuditRow(
+                        id=row_id,
+                        actor=actor,
+                        action=action,
+                        entity_type=entity_type,
+                        entity_id=entity_id,
+                        changes_hash=c_hash,
+                        created_at=created_at,
+                    ),
+                )
+                if expected_hash != stored_hash:
+                    reason = "hash_mismatch"
+
+        if reason is not None:
+            record_break(row_id, reason)
+
+        expected_id = row_id + 1
+        expected_prev = stored_hash
+        head_hash = stored_hash
+
+    first_bad_id = breaks[0].id if breaks else None
+    first_reason = breaks[0].reason if breaks else None
+    return ChainResult(
+        ok=bad_count == 0,
+        entries=entries,
+        head_hash=head_hash,
+        redacted=redacted,
+        bad_count=bad_count,
+        bad_ids=tuple(bad_ids),
+        first_bad_id=first_bad_id,
+        first_reason=first_reason,
+        breaks=tuple(breaks),
     )
-    return int(cursor.lastrowid)
+
+
+def _read_head_hash(conn: sqlite3.Connection, info: DbInfo) -> Optional[str]:
+    prev_text_factory = conn.text_factory
+    prev_row_factory = conn.row_factory
+    conn.text_factory = bytes
+    conn.row_factory = None
+    try:
+        row = conn.execute(
+            "SELECT hash, typeof(hash) FROM audit_entries ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.text_factory = prev_text_factory
+        conn.row_factory = prev_row_factory
+    if row is None:
+        return genesis_hash(info.db_id, info.mode)
+    try:
+        return _decode_strict_text(row[0], row[1])
+    except Exception:
+        return None
+
+
+def append_audit(
+    conn: sqlite3.Connection,
+    actor: str,
+    action: str,
+    entity_type: str,
+    entity_id: Optional[int],
+    changes: Dict[str, Any],
+    created_at: Optional[str] = None,
+) -> int:
+    ts = created_at if created_at is not None else now_utc()
+    head = conn.execute("SELECT id, hash FROM audit_entries ORDER BY id DESC LIMIT 1").fetchone()
+    if head is None:
+        next_id = 1
+        info = read_db_info(conn)
+        prev_hash = genesis_hash(info.db_id, info.mode)
+    else:
+        next_id = int(head[0]) + 1
+        prev_hash = str(head[1])
+
+    changes_text = json.dumps(changes)
+    c_hash = changes_digest(changes_text)
+    row_hash = audit_hash(
+        prev_hash,
+        AuditRow(
+            id=next_id,
+            actor=actor,
+            action=action,
+            entity_type=entity_type,
+            entity_id=entity_id,
+            changes_hash=c_hash,
+            created_at=ts,
+        ),
+    )
+    conn.execute(
+        "INSERT INTO audit_entries "
+        "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+        (next_id, actor, action, entity_type, entity_id, changes_text, ts, c_hash, prev_hash, row_hash),
+    )
+    return next_id
 
 
 def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
@@ -635,7 +957,7 @@ def handle_reset(_args: Dict[str, Any], actor: Optional[str], target: Target) ->
         create_schema(conn, "demo", uuid.uuid4().hex)
         insert_seed_rows(conn, seed)
         changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}
-        audit_id = insert_audit_entry(conn, actor, "reset", "database", None, changes, now_utc())
+        audit_id = append_audit(conn, actor, "reset", "database", None, changes, now_utc())
         counts = query_counts(conn)
         conn.execute("COMMIT")
         in_tx = False
@@ -666,6 +988,7 @@ def _inspect_status(db_path: str, uri_mode: str) -> Tuple[Optional[str], Dict[st
         mode: Optional[str] = None
         schema_version: Optional[int] = None
         db_id: Optional[str] = None
+        head_hash: Optional[str] = None
         counts: Dict[str, Optional[int]] = {
             "contacts": None,
             "notes": None,
@@ -680,6 +1003,7 @@ def _inspect_status(db_path: str, uri_mode: str) -> Tuple[Optional[str], Dict[st
             db_id = info.db_id
             if kind == "current":
                 counts = dict(query_counts(conn))
+                head_hash = _read_head_hash(conn, info)
         elif kind == "newer":
             meta = _read_meta_row(conn)
             if meta is not None:
@@ -695,6 +1019,7 @@ def _inspect_status(db_path: str, uri_mode: str) -> Tuple[Optional[str], Dict[st
         "mode": mode,
         "schema_version": schema_version,
         "db_id": db_id,
+        "head_hash": head_hash,
         **counts,
         "expect_mode_ok": expect_mode_ok(mode),
     }
@@ -708,6 +1033,7 @@ def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) 
             "mode": None,
             "schema_version": None,
             "db_id": None,
+            "head_hash": None,
             "contacts": None,
             "notes": None,
             "followups": None,
@@ -735,7 +1061,7 @@ def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Targe
             "id": int(cursor.lastrowid), "kind": args["kind"],
             "name": args["name"], "email": args["email"], "created_at": created_at,
         }
-        audit_id = insert_audit_entry(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)
+        audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)
     return info.mode, {"contact": contact, "audit_id": audit_id}
 
 
@@ -787,7 +1113,7 @@ def handle_note_add(args: Dict[str, Any], actor: Optional[str], target: Target) 
             "id": int(cursor.lastrowid), "contact_id": contact_id,
             "channel": args["channel"], "body": args["body"], "created_at": created_at,
         }
-        audit_id = insert_audit_entry(conn, actor, "note.add", "note", note["id"], note, created_at)
+        audit_id = append_audit(conn, actor, "note.add", "note", note["id"], note, created_at)
     return info.mode, {"note": note, "audit_id": audit_id}
 
 
@@ -806,7 +1132,7 @@ def handle_followup_add(args: Dict[str, Any], actor: Optional[str], target: Targ
             "id": int(cursor.lastrowid), "contact_id": contact_id, "summary": args["summary"],
             "due_at": args["due"], "status": "open", "created_at": created_at, "closed_at": None,
         }
-        audit_id = insert_audit_entry(conn, actor, "followup.add", "followup", followup["id"], followup, created_at)
+        audit_id = append_audit(conn, actor, "followup.add", "followup", followup["id"], followup, created_at)
     return info.mode, {"followup": followup, "audit_id": audit_id}
 
 
@@ -848,22 +1174,91 @@ def handle_followup_close(args: Dict[str, Any], actor: Optional[str], target: Ta
         conn.execute("UPDATE followups SET status = 'closed', closed_at = ? WHERE id = ?", (closed_at, followup_id))
         followup = {**dict(row), "status": "closed", "closed_at": closed_at}
         changes = {"status": {"from": "open", "to": "closed"}, "closed_at": {"from": None, "to": closed_at}}
-        audit_id = insert_audit_entry(conn, actor, "followup.close", "followup", followup["id"], changes, closed_at)
+        audit_id = append_audit(conn, actor, "followup.close", "followup", followup["id"], changes, closed_at)
     return info.mode, {"followup": followup, "audit_id": audit_id}
+
+
+def _reject_json_constant(token: str) -> Any:
+    raise ValueError(f"Invalid JSON constant: {token}")
+
+
+def _decode_audit_listing_row(row: Tuple[Any, ...]) -> Dict[str, Any]:
+    undecodable = False
+
+    def safe_int(val: Any, col_type: Any) -> Optional[int]:
+        nonlocal undecodable
+        try:
+            return _decode_strict_int(val, col_type)
+        except Exception:
+            undecodable = True
+            return None
+
+    def safe_opt_int(val: Any, col_type: Any) -> Optional[int]:
+        nonlocal undecodable
+        try:
+            return _decode_optional_int(val, col_type)
+        except Exception:
+            undecodable = True
+            return None
+
+    def safe_text(val: Any, col_type: Any) -> Optional[str]:
+        nonlocal undecodable
+        try:
+            return _decode_strict_text(val, col_type)
+        except Exception:
+            undecodable = True
+            return None
+
+    row_id = safe_int(row[0], row[7])
+    actor = safe_text(row[1], row[8])
+    action = safe_text(row[2], row[9])
+    entity_type = safe_text(row[3], row[10])
+    entity_id = safe_opt_int(row[4], row[11])
+    changes_text = safe_text(row[5], row[12])
+    created_at = safe_text(row[6], row[13])
+
+    changes: Any = None
+    if changes_text is not None:
+        try:
+            changes = json.loads(changes_text, parse_constant=_reject_json_constant)
+        except Exception:
+            undecodable = True
+            changes = None
+
+    return {
+        "id": row_id,
+        "actor": actor,
+        "action": action,
+        "entity_type": entity_type,
+        "entity_id": entity_id,
+        "changes": changes,
+        "created_at": created_at,
+        "undecodable": undecodable,
+    }
 
 
 def handle_audit(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     with open_db(target, write=False) as (conn, info):
-        sql = "SELECT id, actor, action, entity_type, entity_id, changes, created_at FROM audit_entries"
+        sql = (
+            "SELECT id, actor, action, entity_type, entity_id, changes, created_at, "
+            "typeof(id), typeof(actor), typeof(action), typeof(entity_type), "
+            "typeof(entity_id), typeof(changes), typeof(created_at) "
+            "FROM audit_entries"
+        )
         params: List[Any] = []
         if args["by"] is not None:
             sql += " WHERE actor = ?"
             params.append(args["by"])
-        rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?", [*params, args["limit"]]).fetchall()
-    try:
-        entries = [{**dict(row), "changes": json.loads(row["changes"])} for row in rows]
-    except (TypeError, ValueError) as exc:
-        raise CrmError("db_error", f"Corrupted audit entry: {exc}") from exc
+        prev_text_factory = conn.text_factory
+        prev_row_factory = conn.row_factory
+        conn.text_factory = bytes
+        conn.row_factory = None
+        try:
+            rows = conn.execute(sql + " ORDER BY id DESC LIMIT ?", [*params, args["limit"]]).fetchall()
+        finally:
+            conn.text_factory = prev_text_factory
+            conn.row_factory = prev_row_factory
+    entries = [_decode_audit_listing_row(row) for row in rows]
     return info.mode, {"entries": entries}
 
 
