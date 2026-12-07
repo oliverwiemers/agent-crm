@@ -8,6 +8,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import statistics
 import subprocess
 import sys
 import tempfile
@@ -2373,6 +2374,41 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res_iter.bad_ids, (None,))
         self.assertIsNone(res_iter.first_bad_id)
         self.assertEqual(res_iter.first_reason, "type_error")
+
+    def test_r2_append_audit_perf_median_under_1ms(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st["data"]["db_id"]
+
+        conn = crm_mod.connect_sqlite(self.db_path)
+        samples: list[float] = []
+        try:
+            for i in range(500):
+                t0 = time.perf_counter()
+                conn.execute("BEGIN IMMEDIATE")
+                crm_mod.append_audit(
+                    conn,
+                    "perf-agent",
+                    "contact.add",
+                    "contact",
+                    i + 1,
+                    {"id": i + 1, "kind": "person", "name": f"Perf Contact {i + 1}", "email": None},
+                )
+                conn.execute("COMMIT")
+                samples.append(time.perf_counter() - t0)
+
+            rows = crm_mod.fetch_audit_chain_rows(conn)
+            res = crm_mod.verify_chain(rows, crm_mod.genesis_hash(db_id, "demo"))
+        finally:
+            conn.close()
+
+        median_s = statistics.median(samples)
+        print(f"test_r2_append_audit_perf_median_under_1ms: median={median_s * 1000:.3f} ms")
+        self.assertTrue(res.ok, f"chain failed verification after 500 appends: {res}")
+        self.assertEqual(res.entries, 500)
+        self.assertLess(median_s, 0.001, f"median append_audit latency {median_s * 1000:.3f} ms >= 1.0 ms")
 
 
 if __name__ == "__main__":
