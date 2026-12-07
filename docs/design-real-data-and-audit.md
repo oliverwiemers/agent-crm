@@ -31,12 +31,13 @@ Fixed inputs (agreed 2026-12-07):
 On disk it stays one SQLite file:
 
 ```
-crm_meta(id=1 CHECK, schema_version INT, mode 'demo'|'real', db_id TEXT (32 lowercase hex), created_at)
-   triggers: no second INSERT (blocks INSERT OR REPLACE), mode/db_id immutable, no DELETE
+crm_meta(id=1 CHECK, schema_version INT, mode 'demo'|'real', db_id TEXT (32 lowercase hex), created_at, genesis_hash TEXT NOT NULL CHECK(typeof(genesis_hash)='text'))
+   triggers: no second INSERT (blocks INSERT OR REPLACE), mode/db_id/created_at/genesis_hash immutable, no DELETE
 contacts, notes, followups            unchanged
 audit_entries + changes_hash, prev_hash, hash   NOT NULL, no default, CHECK(typeof(col)='text')
-   triggers: no UPDATE, no DELETE; INSERT only if id = max+1 and prev_hash = current head
+   triggers: no UPDATE, no DELETE; INSERT only if id = max+1 and prev_hash = current head (crm_meta.genesis_hash on an empty chain)
 ```
+Schema v3 stores `genesis_hash` in `crm_meta` (immutable via trigger) so the insert trigger enforces genesis linkage on an empty chain and `classify` marks any v3 file whose stored `genesis_hash` disagrees with the recomputed value as `damaged`.
 
 The code stays in the single `crm` file:
 
@@ -121,7 +122,7 @@ Mode has exactly one owner, `crm_meta.mode`. A missing `crm_meta` never means de
 | --- | --- | --- |
 | 1 | v1, today | four tables |
 | 2 | R1 | `crm_meta` with the final mode CHECK, `db_id`, meta triggers. v2 gives no protection against v1 code: main's `reset` succeeds on a v2 file. That is acceptable because no CLI can create a real DB before R4, and the plan makes R4 depend on R2 (v3). |
-| 3 | R2 | `changes_hash`, `prev_hash` and `hash` with type CHECKs, audit triggers. v1 code's `DELETE` is blocked here. |
+| 3 | R2 | `crm_meta.genesis_hash` (immutable, verified by `classify`), `changes_hash`, `prev_hash` and `hash` with type CHECKs, and audit triggers enforcing both empty-chain genesis linkage and tail linkage. v1 code's `DELETE` is blocked here. |
 
 Every PR that changes DDL bumps the version. R3–R6 change no DDL. No migration code ships in this stage: older demo files are reset, and there are no older real files. P1 showed an in-place migration works, for when one is needed.
 
