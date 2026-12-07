@@ -165,6 +165,7 @@ utc_re = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 base_env = os.environ.copy()
 base_env.pop("AGENT_CRM_DB", None)
 base_env.pop("AGENT_CRM_ACTOR", None)
+base_env.pop("AGENT_CRM_EXPECT_MODE", None)
 
 started_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 transcript_lines: List[str] = [
@@ -278,6 +279,7 @@ def run_crm(
     db_env: Optional[str] = None,
     expect_json: bool = True,
     cwd: Optional[str] = None,
+    expect_mode_env: Optional[str] = None,
 ) -> Tuple[int, Any]:
     global active_proc
     env = base_env.copy()
@@ -288,6 +290,9 @@ def run_crm(
     if actor_env is not None:
         env["AGENT_CRM_ACTOR"] = actor_env
         env_parts.append(f"AGENT_CRM_ACTOR={shlex.quote(actor_env)}")
+    if expect_mode_env is not None:
+        env["AGENT_CRM_EXPECT_MODE"] = expect_mode_env
+        env_parts.append(f"AGENT_CRM_EXPECT_MODE={shlex.quote(expect_mode_env)}")
 
     run_cwd = work_dir if cwd is None else cwd
     cmd = ["./crm", *argv] if cwd is None else [os.path.join(work_dir, "crm"), *argv]
@@ -455,6 +460,7 @@ try:
     current_step, current_feature, current_entry = "init", "init-create-and-idempotent", "./crm init"
     rc, res = run_crm(current_step, current_feature, ["init"])
     check(rc == 0 and res.get("ok") is True and res.get("command") == "init", f"init failed: rc={rc} res={res}")
+    check(res.get("mode") == "demo", f"expected top-level mode='demo' on init: {res}")
     init_data = res["data"]
     check(work_db.is_file(), f"expected isolated DB file to exist: {work_db}")
     real_db = os.path.realpath(init_data["db_path"])
@@ -1032,6 +1038,7 @@ try:
         ("contact show --actor", ["contact", "show", str(contact_id), "--actor", "a"], "contact.show"),
         ("followup due --actor", ["followup", "due", "--actor", "a"], "followup.due"),
         ("audit --actor", ["audit", "--actor", "a"], "audit"),
+        ("status --actor", ["status", "--actor", "a"], "status"),
         ("init --actor", ["init", "--actor", "a"], "init"),
     ):
         rc, res = run_crm(current_step, current_feature, argv)
@@ -1142,6 +1149,7 @@ try:
     rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"])
     after_reset = datetime.now(timezone.utc)
     check(rc == 0 and res.get("ok") is True and res.get("command") == "reset", f"reset failed: {res}")
+    check(res.get("mode") == "demo", f"expected top-level mode='demo' on reset: {res}")
     reset_data = res["data"]
     for key, count in expected_seed_counts.items():
         check(reset_data[key] == count, f"reset {key}={reset_data[key]}, expected {count}")
@@ -1180,6 +1188,347 @@ try:
     )
     check_utc_recent(re0["created_at"], before_reset, after_reset, "reset.audit.created_at")
     record_step(current_step, current_feature, current_entry, True, "audit after reset contains only the reset database entry with current UTC timestamp")
+
+    # Phase 7b: R1 checks (status, legacy v1 refusal/rebuild, real-mode reset guard, crm_meta triggers, EXPECT_MODE, damaged status).
+    current_step, current_feature, current_entry = "status.demo", "status-demo", "./crm status"
+    rc, res = run_crm(current_step, current_feature, ["status"])
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "status", f"status failed: {res}")
+    check(res.get("mode") == "demo", f"expected top-level mode='demo' on status: {res}")
+    st_data = res["data"]
+    check(st_data["kind"] == "current", f"expected kind='current', got {st_data}")
+    check(st_data["mode"] == "demo", f"expected data.mode='demo', got {st_data}")
+    check(st_data["schema_version"] == 2, f"expected schema_version=2, got {st_data}")
+    check(isinstance(st_data["db_id"], str) and bool(re.fullmatch(r"[0-9a-f]{32}", st_data["db_id"])), f"invalid db_id: {st_data}")
+    for key, count in expected_seed_counts.items():
+        check(st_data[key] == count, f"status {key}={st_data[key]}, expected {count}")
+    check(st_data["audit_entries"] == 1, f"expected audit_entries=1 after reset, got {st_data}")
+    check(st_data["expect_mode_ok"] is True, f"expected expect_mode_ok=true: {st_data}")
+    absent_status_db = Path(work_dir) / "status_absent.db"
+    rc_abs, res_abs = run_crm(current_step, "status-absent-and-foreign", ["status"], db_env=str(absent_status_db))
+    check(rc_abs == 0 and res_abs.get("ok") is True and res_abs.get("mode") is None, f"absent status failed: {res_abs}")
+    abs_data = res_abs["data"]
+    check(
+        abs_data["kind"] == "absent"
+        and abs_data["mode"] is None
+        and abs_data["schema_version"] is None
+        and abs_data["db_id"] is None
+        and abs_data["contacts"] is None
+        and abs_data["notes"] is None
+        and abs_data["followups"] is None
+        and abs_data["audit_entries"] is None
+        and abs_data["expect_mode_ok"] is None,
+        f"unexpected absent status payload: {abs_data}",
+    )
+    rc_abs_em, res_abs_em = run_crm(
+        current_step, "status-absent-and-foreign", ["status"], db_env=str(absent_status_db), expect_mode_env="demo",
+    )
+    check(
+        rc_abs_em == 0 and res_abs_em.get("ok") is True and res_abs_em["data"]["kind"] == "absent" and res_abs_em["data"]["expect_mode_ok"] is None,
+        f"absent status with EXPECT_MODE=demo should return expect_mode_ok=null: {res_abs_em}",
+    )
+    check(not absent_status_db.exists(), f"status created absent DB file: {absent_status_db}")
+    for em_val in ("real", "invalid"):
+        rc_ex, res_ex = run_crm(current_step, "status-expect-mode-exempt", ["status"], expect_mode_env=em_val)
+        check(
+            rc_ex == 0 and res_ex.get("ok") is True and res_ex["data"]["kind"] == "current" and res_ex["data"]["expect_mode_ok"] is False,
+            f"status should stay exempt for AGENT_CRM_EXPECT_MODE={em_val!r}: {res_ex}",
+        )
+    record_step(current_step, current_feature, current_entry, True, "status reported demo schema_version=2 with db_id, absent kind without creating file, and EXPECT_MODE exemption")
+
+    current_step, current_feature, current_entry = "legacy.refused", "legacy-v1-and-real-guard", "./crm contact list"
+    legacy_db = Path(work_dir) / "legacy_v1.db"
+    v1_conn = sqlite3.connect(str(legacy_db))
+    v1_conn.executescript(
+        """
+        CREATE TABLE contacts (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('person', 'organization')),
+            name TEXT NOT NULL,
+            email TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE notes (
+            id INTEGER PRIMARY KEY,
+            contact_id INTEGER NOT NULL REFERENCES contacts(id),
+            channel TEXT NOT NULL CHECK (channel IN ('note', 'call', 'email', 'meeting')),
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE followups (
+            id INTEGER PRIMARY KEY,
+            contact_id INTEGER NOT NULL REFERENCES contacts(id),
+            summary TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+            created_at TEXT NOT NULL,
+            closed_at TEXT,
+            CHECK ((status = 'open' AND closed_at IS NULL) OR (status = 'closed' AND closed_at IS NOT NULL))
+        );
+        CREATE TABLE audit_entries (
+            id INTEGER PRIMARY KEY,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL CHECK (action IN ('contact.add', 'note.add', 'followup.add', 'followup.close', 'reset')),
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
+            entity_id INTEGER,
+            changes TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        INSERT INTO contacts (id, kind, name, email, created_at)
+        VALUES (1, 'person', 'Legacy User', 'legacy@example.com', '2025-01-01T00:00:00Z');
+        """
+    )
+    v1_conn.commit()
+    v1_conn.close()
+    v1_bytes = legacy_db.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(legacy_db))
+    check_error(rc, res, 1, "db_error", "contact.list", "legacy v1 contact list")
+    check("reset --yes" in res["error"]["message"], f"legacy v1 error missing reset hint: {res}")
+    check(legacy_db.read_bytes() == v1_bytes, "legacy v1 bytes changed after refused read")
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(legacy_db))
+    check_error(rc, res, 1, "db_error", "init", "legacy v1 init")
+    check("reset --yes" in res["error"]["message"], f"legacy v1 init error missing reset hint: {res}")
+    check(legacy_db.read_bytes() == v1_bytes, "legacy v1 bytes changed after refused init")
+    rc, st_v1 = run_crm(current_step, "status-legacy-and-damaged", ["status"], db_env=str(legacy_db))
+    check(
+        rc == 0
+        and st_v1.get("ok") is True
+        and st_v1["data"]["kind"] == "legacy_v1"
+        and st_v1["data"]["mode"] is None
+        and st_v1["data"]["schema_version"] is None
+        and st_v1["data"]["db_id"] is None
+        and st_v1["data"]["expect_mode_ok"] is None
+        and st_v1["data"]["contacts"] == 1,
+        f"unexpected legacy v1 status: {st_v1}",
+    )
+    check(legacy_db.read_bytes() == v1_bytes, "legacy v1 bytes changed after status")
+    record_step(current_step, current_feature, current_entry, True, "legacy v1 DB refused on contact list and init with reset hint, reported legacy_v1 on status, bytes unchanged")
+
+    current_step, current_feature, current_entry = "legacy.reset_rebuilds", "legacy-v1-and-real-guard", "./crm reset"
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"], db_env=str(legacy_db))
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "reset" and res.get("mode") == "demo", f"legacy reset failed: {res}")
+    for key, count in expected_seed_counts.items():
+        check(res["data"][key] == count, f"legacy reset {key}={res['data'][key]}, expected {count}")
+    check(res["data"]["audit_entries"] == 1 and res["data"]["audit_id"] == 1, f"unexpected legacy reset audit counts: {res['data']}")
+    rc, st_rebuilt = run_crm(current_step, current_feature, ["status"], db_env=str(legacy_db))
+    check(
+        rc == 0
+        and st_rebuilt.get("ok") is True
+        and st_rebuilt.get("mode") == "demo"
+        and st_rebuilt["data"]["kind"] == "current"
+        and st_rebuilt["data"]["mode"] == "demo"
+        and st_rebuilt["data"]["schema_version"] == 2
+        and isinstance(st_rebuilt["data"]["db_id"], str)
+        and bool(re.fullmatch(r"[0-9a-f]{32}", st_rebuilt["data"]["db_id"])),
+        f"unexpected status after legacy reset: {st_rebuilt}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v2 demo with demo counts and db_id")
+
+    current_step, current_feature, current_entry = "meta.insert_or_replace_blocked", "meta-triggers", "sqlite3"
+    meta_db = Path(work_dir) / "meta_probe.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(meta_db))
+    check(rc == 0 and res.get("ok") is True, f"meta probe init failed: {res}")
+    mconn = sqlite3.connect(str(meta_db))
+    try:
+        orig_meta = mconn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
+        for label, sql in (
+            ("INSERT OR REPLACE", "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, 2, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z')"),
+            ("UPDATE mode", "UPDATE crm_meta SET mode = 'real'"),
+            ("DELETE", "DELETE FROM crm_meta"),
+        ):
+            blocked = False
+            try:
+                mconn.execute(sql)
+            except sqlite3.IntegrityError:
+                blocked = True
+            check(blocked, f"crm_meta trigger failed to block {label}")
+        after_meta = mconn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
+        check(after_meta == orig_meta, f"crm_meta changed: before={orig_meta} after={after_meta}")
+    finally:
+        mconn.close()
+    record_step(current_step, current_feature, current_entry, True, "crm_meta triggers blocked INSERT OR REPLACE, mode UPDATE, and DELETE with row unchanged")
+
+    current_step, current_feature, current_entry = "reset.refuses_real", "legacy-v1-and-real-guard", "./crm reset"
+    real_db = Path(work_dir) / "hand_real.db"
+    real_conn = sqlite3.connect(str(real_db))
+    real_conn.executescript(
+        """
+        CREATE TABLE contacts (
+            id INTEGER PRIMARY KEY,
+            kind TEXT NOT NULL CHECK (kind IN ('person', 'organization')),
+            name TEXT NOT NULL,
+            email TEXT,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE notes (
+            id INTEGER PRIMARY KEY,
+            contact_id INTEGER NOT NULL REFERENCES contacts(id),
+            channel TEXT NOT NULL CHECK (channel IN ('note', 'call', 'email', 'meeting')),
+            body TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE followups (
+            id INTEGER PRIMARY KEY,
+            contact_id INTEGER NOT NULL REFERENCES contacts(id),
+            summary TEXT NOT NULL,
+            due_at TEXT NOT NULL,
+            status TEXT NOT NULL CHECK (status IN ('open', 'closed')),
+            created_at TEXT NOT NULL,
+            closed_at TEXT,
+            CHECK ((status = 'open' AND closed_at IS NULL) OR (status = 'closed' AND closed_at IS NOT NULL))
+        );
+        CREATE TABLE audit_entries (
+            id INTEGER PRIMARY KEY,
+            actor TEXT NOT NULL,
+            action TEXT NOT NULL CHECK (action IN ('contact.add', 'note.add', 'followup.add', 'followup.close', 'reset')),
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
+            entity_id INTEGER,
+            changes TEXT NOT NULL,
+            created_at TEXT NOT NULL
+        );
+        CREATE TABLE crm_meta (
+            id INTEGER PRIMARY KEY CHECK (id = 1),
+            schema_version INTEGER NOT NULL CHECK (typeof(schema_version) = 'integer' AND schema_version >= 1),
+            mode TEXT NOT NULL CHECK (typeof(mode) = 'text' AND mode IN ('demo', 'real')),
+            db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) = 32 AND db_id NOT GLOB '*[^0-9a-f]*'),
+            created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0)
+        );
+        CREATE TRIGGER crm_meta_no_second_insert
+        BEFORE INSERT ON crm_meta
+        WHEN (SELECT COUNT(*) FROM crm_meta) >= 1
+        BEGIN
+            SELECT RAISE(ABORT, 'crm_meta already initialized');
+        END;
+        CREATE TRIGGER crm_meta_immutable
+        BEFORE UPDATE ON crm_meta
+        WHEN NEW.id IS NOT OLD.id
+            OR NEW.mode IS NOT OLD.mode
+            OR NEW.db_id IS NOT OLD.db_id
+            OR NEW.created_at IS NOT OLD.created_at
+        BEGIN
+            SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, and created_at are immutable');
+        END;
+        CREATE TRIGGER crm_meta_no_delete
+        BEFORE DELETE ON crm_meta
+        BEGIN
+            SELECT RAISE(ABORT, 'crm_meta cannot be deleted');
+        END;
+        INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at)
+        VALUES (1, 2, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z');
+        INSERT INTO contacts (id, kind, name, email, created_at)
+        VALUES (1, 'person', 'Real Contact', 'real@example.com', '2026-01-01T00:00:00Z');
+        """
+    )
+    real_conn.commit()
+    real_conn.close()
+    real_bytes = real_db.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"], db_env=str(real_db))
+    check_error(rc, res, 1, "refused", "reset", current_step)
+    check(real_db.read_bytes() == real_bytes, "real-mode DB bytes changed after refused reset")
+    rc_init_real, res_init_real = run_crm(current_step, "init-create-and-idempotent", ["init"], db_env=str(real_db))
+    check(
+        rc_init_real == 0 and res_init_real.get("ok") is True and res_init_real.get("mode") == "real" and res_init_real["data"]["created"] is False,
+        f"plain init did not preserve real mode: {res_init_real}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "reset refused hand-built real DB with bytes unchanged and plain init preserved mode='real'")
+
+    current_step, current_feature, current_entry = "expect_mode.mismatch", "expect-mode-guard", "./crm contact list"
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], expect_mode_env="real")
+    check_error(rc, res, 1, "refused", "contact.list", "expect_mode mismatch")
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], expect_mode_env="invalid")
+    check_error(rc, res, 1, "refused", "contact.list", "expect_mode invalid")
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], expect_mode_env="demo")
+    check(rc == 0 and res.get("ok") is True and res.get("mode") == "demo", f"matching AGENT_CRM_EXPECT_MODE=demo failed: {res}")
+    record_step(current_step, current_feature, current_entry, True, "AGENT_CRM_EXPECT_MODE refused mismatch and invalid value while allowing matching demo mode")
+
+    current_step, current_feature, current_entry = "expect_mode.on_create", "expect-mode-guard", "./crm init"
+    expect_create_db = Path(work_dir) / "expect_create.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(expect_create_db), expect_mode_env="real")
+    check_error(rc, res, 1, "refused", "init", "init on create mismatch")
+    check(not expect_create_db.exists(), f"refused init created file: {expect_create_db}")
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "ops"], db_env=str(expect_create_db), expect_mode_env="real")
+    check_error(rc, res, 1, "refused", "reset", "reset on create mismatch")
+    check(not expect_create_db.exists(), f"refused reset created file: {expect_create_db}")
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(expect_create_db), expect_mode_env="bogus")
+    check_error(rc, res, 1, "refused", "init", "init on create invalid expect_mode")
+    check(not expect_create_db.exists(), f"refused invalid-expect init created file: {expect_create_db}")
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(expect_create_db), expect_mode_env="demo")
+    check(rc == 0 and res.get("ok") is True and res.get("mode") == "demo" and res["data"]["created"] is True, f"matching on-create init failed: {res}")
+    check(expect_create_db.is_file(), f"matching on-create init did not create file: {expect_create_db}")
+    record_step(current_step, current_feature, current_entry, True, "AGENT_CRM_EXPECT_MODE checked on file creation for init and reset without creating files on refusal")
+
+    current_step, current_feature, current_entry = "status.damaged_kind", "status-legacy-and-damaged", "./crm status"
+    dmg_db = Path(work_dir) / "damaged.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(dmg_db))
+    check(rc == 0 and res.get("ok") is True, f"damaged fixture init failed: {res}")
+    dconn = sqlite3.connect(str(dmg_db))
+    dconn.execute("DROP TRIGGER crm_meta_no_delete")
+    dconn.execute("DELETE FROM crm_meta")
+    dconn.execute(
+        "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta "
+        "BEGIN SELECT RAISE(ABORT, 'crm_meta cannot be deleted'); END"
+    )
+    dconn.commit()
+    dconn.close()
+    dmg_bytes = dmg_db.read_bytes()
+    rc, st_dmg = run_crm(current_step, current_feature, ["status"], db_env=str(dmg_db))
+    check(
+        rc == 0
+        and st_dmg.get("ok") is True
+        and st_dmg["data"]["kind"] == "damaged"
+        and st_dmg["data"]["mode"] is None
+        and st_dmg["data"]["schema_version"] is None
+        and st_dmg["data"]["db_id"] is None
+        and st_dmg["data"]["contacts"] is None
+        and st_dmg["data"]["expect_mode_ok"] is None,
+        f"expected kind='damaged' with null fields, got {st_dmg}",
+    )
+    check(dmg_db.read_bytes() == dmg_bytes, "status modified damaged DB bytes")
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(dmg_db))
+    check_error(rc, res, 1, "db_error", "contact.list", "damaged contact list")
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "ops"], db_env=str(dmg_db))
+    check_error(rc, res, 1, "db_error", "reset", "damaged reset")
+    check(dmg_db.read_bytes() == dmg_bytes, "refused commands modified damaged DB bytes")
+    rc, st_for = run_crm(current_step, "status-absent-and-foreign", ["status"], db_env=str(bad_db))
+    check(
+        rc == 0
+        and st_for.get("ok") is True
+        and st_for["data"]["kind"] == "foreign"
+        and st_for["data"]["mode"] is None
+        and st_for["data"]["schema_version"] is None
+        and st_for["data"]["db_id"] is None
+        and st_for["data"]["contacts"] is None
+        and st_for["data"]["expect_mode_ok"] is None,
+        f"unexpected foreign status: {st_for}",
+    )
+    check(bad_db.read_bytes() == bad_bytes, "status modified foreign file bytes")
+    record_step(current_step, current_feature, current_entry, True, "status reported damaged and foreign kinds read-only while reads and reset failed closed with db_error")
+
+    current_step, current_feature, current_entry = "status.lookalike_object", "status-legacy-and-damaged", "./crm status"
+    lookalike_db = Path(work_dir) / "lookalike.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(lookalike_db))
+    check(rc == 0 and res.get("ok") is True, f"lookalike fixture init failed: {res}")
+    lconn = sqlite3.connect(str(lookalike_db))
+    lconn.execute("CREATE TABLE sqlitex_shadow (id INTEGER PRIMARY KEY, contact_id INTEGER REFERENCES contacts(id))")
+    lconn.commit()
+    lconn.close()
+    lookalike_bytes = lookalike_db.read_bytes()
+    rc, st_look = run_crm(current_step, current_feature, ["status"], db_env=str(lookalike_db))
+    check(
+        rc == 0
+        and st_look.get("ok") is True
+        and st_look["data"]["kind"] == "damaged"
+        and st_look["data"]["mode"] is None
+        and st_look["data"]["contacts"] is None
+        and st_look["data"]["expect_mode_ok"] is None,
+        f"expected kind='damaged' for sqlitex_shadow table, got {st_look}",
+    )
+    check(lookalike_db.read_bytes() == lookalike_bytes, "status modified lookalike DB bytes")
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(lookalike_db))
+    check_error(rc, res, 1, "db_error", "contact.list", "lookalike contact list")
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "ops"], db_env=str(lookalike_db))
+    check_error(rc, res, 1, "db_error", "reset", "lookalike reset")
+    check(lookalike_db.read_bytes() == lookalike_bytes, "refused commands modified lookalike DB bytes")
+    record_step(current_step, current_feature, current_entry, True, "demo DB with sqlitex_shadow table reported damaged and refused reads and reset with bytes unchanged")
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"

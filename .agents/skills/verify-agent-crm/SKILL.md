@@ -13,12 +13,13 @@ Use this skill to check user-facing behavior of the `./crm` CLI in this reposito
 
 `scripts/verify-loop.sh` drives and asserts these `README.md` behaviors on an isolated temp copy. This list is a summary of what the loop checks, not a full list of every assertion:
 
-- **Loop commands:** `contact add`, `contact list` (`--name`, `--limit`), `contact show`, `note add`, `followup add`, `followup due` (default UTC `as_of`, date-only/full-timestamp `--as-of`, `due_at <= as_of`), `followup close` (including `already_closed`), and `audit` (exact `--by`, `--limit`).
-- **JSON envelope, exit codes, and error precedence:** single-line JSON on `stdout` (`--help`/`-h` plain-text exemption), `0`/`1`/`2` exit codes, `command: null` on no args, bare groups, and unknown subcommand of a known group, and `invalid_args` > `missing_actor` > `db_error` > `not_found`.
-- **Input validation:** exact flag names (no abbreviations, duplicates, or `--flag=value`), text trimming, actor rules (`missing_actor` on `contact add` and `reset`, `--actor` overrides `AGENT_CRM_ACTOR`, `--actor` rejected on reads and `init`), invalid IDs rejected on the probed entry points (`contact show abc`/`0`/`-1`, `note add --contact 0`, `followup close abc`/`0`), `--limit` (`0` and `501` rejected on `contact list`, `501` on `audit`, default `20`), invalid `--kind`/`--channel` rejected (`robot`, `sms`) and `--channel email` and the default `note` accepted, and valid calendar dates (`2026-02-30` rejected).
+- **Loop commands:** `contact add`, `contact list` (`--name`, `--limit`), `contact show`, `note add`, `followup add`, `followup due` (default UTC `as_of`, date-only/full-timestamp `--as-of`, `due_at <= as_of`), `followup close` (including `already_closed`), `audit` (exact `--by`, `--limit`), and `status` (answers for every file kind it can open — `current`, `absent`, `legacy_v1`, `damaged` including lookalike `sqlite_` objects, and `foreign` — with `kind` and `expect_mode_ok`; a path that is not a readable regular file is `db_error`).
+- **JSON envelope, exit codes, and error precedence:** single-line JSON on `stdout` (`--help`/`-h` plain-text exemption), top-level `mode` on every success response, `0`/`1`/`2` exit codes, `command: null` on no args, bare groups, and unknown subcommand of a known group, and `invalid_args` > `missing_actor` > `db_error` > `refused` > `not_found`.
+- **Input validation:** exact flag names (no abbreviations, duplicates, or `--flag=value`), text trimming, actor rules (`missing_actor` on `contact add` and `reset`, `--actor` overrides `AGENT_CRM_ACTOR`, `--actor` rejected on reads including `status` and `init`), invalid IDs rejected on the probed entry points (`contact show abc`/`0`/`-1`, `note add --contact 0`, `followup close abc`/`0`), `--limit` (`0` and `501` rejected on `contact list`, `501` on `audit`, default `20`), invalid `--kind`/`--channel` rejected (`robot`, `sms`) and `--channel email` and the default `note` accepted, and valid calendar dates (`2026-02-30` rejected).
 - **Ordering rules:** `contact list` and notes by `id` ascending, follow-ups in `contact show` and `followup due` by `(due_at, id)` ascending, and `audit` by `id` descending.
-- **`init` idempotency and non-CRM file protection:** creates parent dirs, resolves relative `AGENT_CRM_DB` from CWD, seeds absent or zero-byte DBs, preserves existing CRM DBs (`created: false`), and rejects non-CRM/non-SQLite files untouched.
-- **`reset` guards and reload:** requires `--yes` and an actor, the probe contact is still readable after rejected calls, wipes prior records and audit history, reloads every `demo.json` row, and logs one `reset` audit entry.
+- **`init` idempotency, schema v2 metadata, and non-CRM file protection:** creates parent dirs, resolves relative `AGENT_CRM_DB` from CWD, seeds absent or zero-byte DBs as schema v2 `demo` with `db_id` and `crm_meta` triggers (blocking `INSERT OR REPLACE`, updates to `mode`/`db_id`, and deletes), preserves existing CRM DBs (`created: false`, keeping existing mode), and rejects non-CRM/non-SQLite/damaged/legacy-v1 files untouched.
+- **`reset` guards, legacy v1 rebuild, and real-mode protection:** requires `--yes` and an actor, the probe contact is still readable after rejected calls, refuses `real`-mode databases with `refused` leaving bytes unchanged, refuses damaged and foreign files with `db_error`, rebuilds `demo` and `legacy_v1` databases to schema v2 in one transaction, reloads every `demo.json` row, and logs one `reset` audit entry.
+- **`AGENT_CRM_EXPECT_MODE` enforcement:** refuses mismatched or invalid `AGENT_CRM_EXPECT_MODE` values on reads, writes, and file-creating `init`/`reset` (creating no file), while `status` stays exempt and reports `expect_mode_ok`.
 - **Audit entries per write:** each write appends one `audit_entry` with trimmed actor, entity ID, `changes` payload, and UTC timestamp; failed writes append zero entries.
 
 Harness property: `data/crm.db` in the source checkout is unchanged (or still absent) before and after the run.
@@ -33,17 +34,21 @@ Harness property: `data/crm.db` in the source checkout is unchanged (or still ab
 - Missing or corrupt `demo.json` rollback (manual recipe in [`features/init-reset-safety.md`](features/init-reset-safety.md); covered in `tests/test_crm.py`).
 - Invalid IDs on entry points other than the probes listed above, and empty IDs (covered in `tests/test_crm.py`).
 - Acceptance of `--channel call` and `--channel meeting` (not tested anywhere).
-- Non-CRM file protection on `reset` and other non-`init` commands, and SQLite files with unrelated tables (covered in `tests/test_crm.py`).
+- Non-CRM file protection on `reset` and other non-`init` commands, SQLite files with unrelated tables, and newer/unknown-mode/wrong-typed `crm_meta` fixtures (covered in `tests/test_crm.py`).
+- `status` `mode=ro`-first open (not tested) and `mode=rw` retry on WAL or hot-journal regular files (hot journal, WAL, `//`-prefixed URI, directory, path under a regular file, and unreadable file covered in `tests/test_crm.py`).
+- Empty `AGENT_CRM_EXPECT_MODE=` treated as unset and non-32-hex `db_id` classified as `damaged` (covered in `tests/test_crm.py`).
+- Percent-encoded `status` URI paths containing `#`, `?`, `%`, or spaces (covered in `tests/test_crm.py`).
+- `refused` precedence relative to `invalid_args`, `missing_actor`, `db_error`, and `not_found` (covered in `tests/test_crm.py`).
 - Empty `--body`, `--summary`, `--by`, and `contact list --name` returning `invalid_args`.
 - Read commands and `init` ignoring `AGENT_CRM_ACTOR`.
 - `reset` on an absent DB creating missing parent directories (covered in `tests/test_crm.py`).
-- Mid-transaction crash atomicity.
+- Mid-transaction crash atomicity (mid-reset crash rollback covered in `tests/test_crm.py`).
 - 5-second SQLite busy-timeout lock contention.
 - Arbitrary filesystem or SQLite I/O failures.
 - Invalid UTF-8 or `>64-bit` integer boundaries.
 - 501-row max `--limit 500` saturation (not tested anywhere).
 - Anything `README.md` does not promise.
-- Mutants outside the 65 targeted mutants in `scripts/mutation-check.sh`.
+- Mutants outside the 71 targeted mutants in `scripts/mutation-check.sh`.
 
 ## Launch
 
@@ -77,7 +82,7 @@ export EVIDENCE_DIR="$(cd "$RAW_EVIDENCE_DIR" && pwd -P)"
 export VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR"
 cp crm demo.json "$WORK_DIR/"
 chmod +x "$WORK_DIR/crm"
-unset AGENT_CRM_DB AGENT_CRM_ACTOR
+unset AGENT_CRM_DB AGENT_CRM_ACTOR AGENT_CRM_EXPECT_MODE
 (cd "$WORK_DIR" && ./crm init)
 ```
 
@@ -150,10 +155,10 @@ If `doctor` fails, stop and fix isolation or initialization before running featu
 Run every command from `$WORK_DIR` with `./crm` and parse `stdout` with `python3`. Do not depend on `jq`.
 
 - Write commands (`contact add`, `note add`, `followup add`, `followup close`, `reset`) require `AGENT_CRM_ACTOR` or `--actor <name>` after the subcommand.
-- Read commands (`contact list`, `contact show`, `followup due`, `audit`) and `init` reject `--actor` and ignore `AGENT_CRM_ACTOR`.
+- Read commands (`contact list`, `contact show`, `followup due`, `audit`, `status`) and `init` reject `--actor` and ignore `AGENT_CRM_ACTOR`.
 - Flags must use exact full names separated by spaces. Abbreviated flags, duplicate flags, and `--flag=value` syntax fail with `invalid_args`.
 - Capture both exit code and raw `stdout` on every call. Assert that `stdout` is one single-line JSON object ending in `\n` with no blank lines or surrounding text, except `--help` and `-h`.
-- Follow the per-feature recipes in [`features/README.md`](features/README.md) to cover all six mapped feature areas: contacts, notes, follow-ups, audit trail, init and reset safety, and error envelopes.
+- Follow the per-feature recipes in [`features/README.md`](features/README.md) to cover all seven mapped feature areas: contacts, notes, follow-ups, audit trail, status, init and reset safety, and error envelopes.
 
 ## Evidence
 
@@ -237,10 +242,10 @@ This skill ships two executable scripts under `scripts/`:
   - `contact add` trimming, duplicate organizations, full-list reads via `--limit 500`, LIKE wildcard decoy (`100x RealXCorp`) excluded by `--name "100% real_"`, mid-string non-prefix `--name` probes (`"lovelace"`, `"real_c"`), and seed-derived `--limit 2`.
   - Two notes ordered by `id` ascending and three follow-ups on the probe contact (one pair with id order matching `due_at` order, one pair with id order opposing `due_at` order, and a tie-break pair sharing `due_at`) verifying `(due_at, id)` ascending in both `contact show` and `followup due`, date-only and full-timestamp `--due` and `--as-of`, exact `due_at == as_of` boundary inclusion vs `-1s` exclusion, UTC clock-checked default `as_of`, clock-checked `created_at` and `closed_at >= created_at` on every write, close persistence, and double-close `already_closed`.
   - Input and actor guards: invalid `--kind`, blank/empty `--email`, non-integer/zero/negative IDs, extra positional arguments, invalid `--channel`, duplicate flags, invalid calendar date (`2026-02-30`), abbreviated flags, `--flag=value`, `--actor` rejected on all four read commands and `init`, `--limit` bounds (`0`, `501`), missing contact on `note add` and `followup add` (`not_found`), missing ID on `followup close` and `contact show` (`not_found`), whitespace-only `AGENT_CRM_ACTOR` and `--actor` (`missing_actor`), and trimmed actor attribution.
-  - Full `audit` payload, clock-checked audit timestamps, and zero failed-write assertions, exact `--by`, default `--limit 20` verified with `>20` rows on both `contact list` and `audit`, `reset` guards, full-row `reset` read-back against every row in `demo.json` with clock-checked `reset` audit timestamp, and before/after working-tree DB stat isolation.
+  - Full `audit` payload, clock-checked audit timestamps, and zero failed-write assertions, exact `--by`, default `--limit 20` verified with `>20` rows on both `contact list` and `audit`, `reset` guards, full-row `reset` read-back against every row in `demo.json` with clock-checked `reset` audit timestamp, R1 checks (`status.demo`, `legacy.refused`, `legacy.reset_rebuilds`, `reset.refuses_real`, `meta.insert_or_replace_blocked`, `expect_mode.mismatch`, `expect_mode.on_create`, `status.damaged_kind`, `status.lookalike_object`), and before/after working-tree DB stat isolation.
   - Operational safety: fails closed if `mktemp -d` fails, guards `rm -rf` against unexpected paths (including `RAW_WORK_DIR` on early signals), always writes to a fresh per-run `run.<timestamp>.XXXXXX` subdirectory when `VERIFY_EVIDENCE_DIR` is set, flushes `INCOMPLETE` evidence before setup and after every step, enforces a 30s per-command timeout, and traps `INT`/`TERM` to terminate its Python driver and `./crm` child before cleanup.
   - Known gaps not driven black-box by `verify-loop.sh`: see [`### Does not guarantee`](#does-not-guarantee).
-- `scripts/mutation-check.sh`: regression check applying 65 targeted contract-breaking mutants (22 round-1 + 21 round-2 + 22 round-3) to temporary copies of `crm` and checking that `verify-loop.sh` exits non-zero on each at its expected failing step while exiting `0` on the unmutated control copy. The 65/65 score counts 65 targeted mutants, each caught by `verify-loop.sh` failing on its expected step; this is separate from the number of loop steps in `verify-loop.sh`. Passing 65/65 shows targeted regression detection, not exhaustive contract coverage.
+- `scripts/mutation-check.sh`: regression check applying 71 targeted contract-breaking mutants (22 round-1 + 21 round-2 + 22 round-3 + 6 R1) to temporary copies of `crm` and checking that `verify-loop.sh` exits non-zero on each at its expected failing step while exiting `0` on the unmutated control copy. The 71/71 score counts 71 targeted mutants, each caught by `verify-loop.sh` failing on its expected step; this is separate from the number of loop steps in `verify-loop.sh`. Passing 71/71 shows targeted regression detection, not exhaustive contract coverage.
 
 Invoke `verify-loop.sh` from the repository root:
 

@@ -6,8 +6,8 @@ Error envelope guarantees that every failed `./crm` invocation prints one JSON o
 
 - `error-unknown-command` sets `command` to `null`, `error.code` to `"invalid_args"`, and exits `2`.
 - `error-flag-strictness` rejects abbreviated flags, `--flag=value`, duplicate flags, `--` separators, and `--actor` on read commands or `init`.
-- `error-exit-mapping` maps `invalid_args` and `missing_actor` to exit `2`, and maps `not_found`, `already_closed`, and `db_error` to exit `1`.
-- `error-precedence` evaluates checks in order: `invalid_args`, then `missing_actor`, then `db_error`, then `not_found` or `already_closed`.
+- `error-exit-mapping` maps `invalid_args` and `missing_actor` to exit `2`, and maps `not_found`, `already_closed`, `refused`, and `db_error` to exit `1`.
+- `error-precedence` evaluates checks in order: `invalid_args`, then `missing_actor`, then `db_error`, then `refused`, then `not_found` or `already_closed`.
 - `help-exception` prints plain-text usage and exits `0` for `--help` and `-h`.
 
 ## How to get to it (user POV)

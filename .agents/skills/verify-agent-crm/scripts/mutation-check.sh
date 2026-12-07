@@ -72,16 +72,16 @@ def mut_reset_without_yes(src: str) -> str:
 def mut_read_creates_db_before_init(src: str) -> str:
     return replace_once(
         src,
-        '    if db_file_state(db_path) == "absent":\n        raise CrmError("db_error", f"Database does not exist. Run \'./crm init\' first: {db_path}")',
-        '    if db_file_state(db_path) == "absent":\n        seed_db(db_path)',
+        '    if is_absent_path(target.path):\n        raise CrmError("db_error", f"Database does not exist. Run \'./crm init\' first: {target.path}")',
+        '    if is_absent_path(target.path):\n        handle_init({}, None, target)',
     )
 
 
 def mut_contact_list_empty(src: str) -> str:
     return replace_once(
         src,
-        '    return {"contacts": [dict(row) for row in rows]}',
-        '    return {"contacts": []}',
+        '    return info.mode, {"contacts": [dict(row) for row in rows]}',
+        '    return info.mode, {"contacts": []}',
     )
 
 
@@ -235,15 +235,23 @@ def mut_wrong_audit_entity_id(src: str) -> str:
 def mut_init_wipes_existing_db(src: str) -> str:
     return replace_once(
         src,
-        '            if os.path.getsize(db_path) > 0:\n'
-        '                ensure_agent_crm_tables(conn)\n'
-        '                return {"db_path": db_path, "created": False, **query_counts(conn)}',
-        '            if os.path.getsize(db_path) > 0:\n'
-        '                ensure_agent_crm_tables(conn)\n'
-        '                for table in ("followups", "notes", "contacts", "audit_entries"):\n'
-        '                    conn.execute(f"DELETE FROM {table}")\n'
-        '                insert_seed_rows(conn, load_demo_seed())\n'
-        '                return {"db_path": db_path, "created": False, **query_counts(conn)}',
+        '        try:\n'
+        '            kind = classify(conn)\n'
+        '            if kind != "current":\n'
+        '                raise db_error_for_kind(kind, conn, db_path)\n'
+        '            info = read_db_info(conn)\n'
+        '            check_expect_mode(info.mode)\n'
+        '            return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}',
+        '        try:\n'
+        '            kind = classify(conn)\n'
+        '            if kind != "current":\n'
+        '                raise db_error_for_kind(kind, conn, db_path)\n'
+        '            info = read_db_info(conn)\n'
+        '            check_expect_mode(info.mode)\n'
+        '            for table in ("followups", "notes", "contacts", "audit_entries"):\n'
+        '                conn.execute(f"DELETE FROM {table}")\n'
+        '            insert_seed_rows(conn, load_demo_seed())\n'
+        '            return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}',
     )
 
 
@@ -263,10 +271,14 @@ def mut_name_filter_sql_like(src: str) -> str:
 def mut_reset_alters_seeded_rows(src: str) -> str:
     return replace_once(
         src,
-        '        insert_seed_rows(conn, seed)\n        audit_id: Optional[int] = None',
-        '        if reset_actor is not None and seed["contacts"]:\n'
+        '        create_schema(conn, "demo", uuid.uuid4().hex)\n'
+        '        insert_seed_rows(conn, seed)\n'
+        '        changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}',
+        '        if seed["contacts"]:\n'
         '            seed = {**seed, "contacts": [{**seed["contacts"][0], "name": seed["contacts"][0]["name"] + " (altered)"}, *seed["contacts"][1:]]}\n'
-        '        insert_seed_rows(conn, seed)\n        audit_id: Optional[int] = None',
+        '        create_schema(conn, "demo", uuid.uuid4().hex)\n'
+        '        insert_seed_rows(conn, seed)\n'
+        '        changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}',
     )
 
 
@@ -357,15 +369,15 @@ def mut_full_timestamp_as_of_mangled(src: str) -> str:
 def mut_followup_add_missing_contact_db_error(src: str) -> str:
     return replace_once(
         src,
-        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
         '    contact_id = args["contact"]\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")',
-        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
         '    contact_id = args["contact"]\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        pass',
     )
 
@@ -431,13 +443,13 @@ def mut_subcommand_help_broken(src: str) -> str:
 def mut_contact_add_created_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
-        'def handle_contact_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        created_at = now_utc()',
-        'def handle_contact_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        created_at = "2020-01-01T00:00:00Z"',
     )
 
@@ -511,16 +523,16 @@ def mut_followup_due_tiebreak_id_desc(src: str) -> str:
 def mut_note_add_created_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
-        'def handle_note_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_note_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
         '    contact_id = args["contact"]\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
         '        created_at = now_utc()',
-        'def handle_note_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_note_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
         '    contact_id = args["contact"]\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
         '        created_at = "2020-01-01T00:00:00Z"',
     )
@@ -529,16 +541,16 @@ def mut_note_add_created_at_hardcoded(src: str) -> str:
 def mut_followup_add_created_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
-        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
         '    contact_id = args["contact"]\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
         '        created_at = now_utc()',
-        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], db_path: str) -> Dict[str, Any]:\n'
+        'def handle_followup_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:\n'
         '    assert actor is not None\n'
         '    contact_id = args["contact"]\n'
-        '    with write_tx(db_path) as conn:\n'
+        '    with open_db(target, write=True) as (conn, info):\n'
         '        fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")\n'
         '        created_at = "2020-01-01T00:00:00Z"',
     )
@@ -576,8 +588,8 @@ def mut_audit_created_at_hardcoded(src: str) -> str:
 def mut_reset_audit_created_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
-        '            audit_id = insert_audit_entry(conn, reset_actor, "reset", "database", None, changes, now_utc())',
-        '            audit_id = insert_audit_entry(conn, reset_actor, "reset", "database", None, changes, "2020-01-01T00:00:00Z")',
+        '        audit_id = insert_audit_entry(conn, actor, "reset", "database", None, changes, now_utc())',
+        '        audit_id = insert_audit_entry(conn, actor, "reset", "database", None, changes, "2020-01-01T00:00:00Z")',
     )
 
 
@@ -634,8 +646,8 @@ def mut_extra_positional_ignored(src: str) -> str:
 def mut_actor_accepted_on_init(src: str) -> str:
     return replace_once(
         src,
-        '    ("init",): CommandSpec(\n        "init", None, {}, False, "crm init", lambda _a, _act, db: seed_db(db),\n    ),',
-        '    ("init",): CommandSpec(\n        "init", None, {"--actor": ACTOR_FLAG}, False, "crm init", lambda _a, _act, db: seed_db(db),\n    ),',
+        '    ("init",): CommandSpec(\n        "init", None, {}, False, "crm init", handle_init,\n    ),',
+        '    ("init",): CommandSpec(\n        "init", None, {"--actor": ACTOR_FLAG}, False, "crm init", handle_init,\n    ),',
     )
 
 
@@ -684,6 +696,83 @@ def mut_relative_db_from_script_dir(src: str) -> str:
         src,
         '    return os.path.abspath(env_db) if env_db else os.path.abspath(str(DEFAULT_DB_PATH))',
         '    return os.path.abspath(str(SCRIPT_DIR / env_db)) if env_db else os.path.abspath(str(DEFAULT_DB_PATH))',
+    )
+
+
+# --- R1 mutants (6) ---
+
+def mut_status_reports_wrong_mode(src: str) -> str:
+    return replace_once(
+        src,
+        '        if kind in ("current", "older"):\n'
+        '            info = read_db_info(conn)\n'
+        '            mode = info.mode',
+        '        if kind in ("current", "older"):\n'
+        '            info = read_db_info(conn)\n'
+        '            mode = "real" if info.mode == "demo" else "demo"',
+    )
+
+
+def mut_legacy_check_skipped(src: str) -> str:
+    return replace_once(
+        src,
+        '        kind = classify(conn)\n'
+        '        if kind != "current":\n'
+        '            raise db_error_for_kind(kind, conn, target.path)\n'
+        '        info = read_db_info(conn)',
+        '        kind = classify(conn)\n'
+        '        if kind == "legacy_v1":\n'
+        '            info = DbInfo(mode="demo", schema_version=1, db_id="")\n'
+        '        else:\n'
+        '            if kind != "current":\n'
+        '                raise db_error_for_kind(kind, conn, target.path)\n'
+        '            info = read_db_info(conn)',
+    )
+
+
+def mut_reset_ignores_mode(src: str) -> str:
+    return replace_once(
+        src,
+        '                if info.mode != "demo":\n'
+        '                    raise CrmError("refused", f"Cannot reset a \'{info.mode}\' database.")',
+        '                pass',
+    )
+
+
+def mut_second_row_trigger_missing(src: str) -> str:
+    src = replace_once(
+        src,
+        '    ("trigger", "crm_meta_no_second_insert"),\n',
+        '',
+    )
+    return replace_once(
+        src,
+        '    """CREATE TRIGGER crm_meta_no_second_insert\n'
+        '    BEFORE INSERT ON crm_meta\n'
+        '    WHEN (SELECT COUNT(*) FROM crm_meta) >= 1\n'
+        '    BEGIN\n'
+        '        SELECT RAISE(ABORT, \'crm_meta already initialized\');\n'
+        '    END""",\n',
+        '',
+    )
+
+
+def mut_expect_mode_ignored(src: str) -> str:
+    return replace_once(
+        src,
+        'def check_expect_mode(actual_mode: str) -> None:\n'
+        '    expected = get_expect_mode()',
+        'def check_expect_mode(actual_mode: str) -> None:\n'
+        '    return\n'
+        '    expected = get_expect_mode()',
+    )
+
+
+def mut_manifest_like_wildcard(src: str) -> str:
+    return replace_once(
+        src,
+        '"SELECT type, name FROM sqlite_master WHERE substr(name,1,7) <> \'sqlite_\'"',
+        '"SELECT type, name FROM sqlite_master WHERE name NOT LIKE \'sqlite_%\'"',
     )
 
 
@@ -758,6 +847,13 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("round3-new", "name_filter_prefix_only", "contact.list.filter_midstring", mut_name_filter_prefix_only),
     ("round3-new", "blank_email_accepted", "guard.blank_email", mut_blank_email_accepted),
     ("round3-new", "relative_db_from_script_dir", "init.relative_db_cwd", mut_relative_db_from_script_dir),
+    # 6 R1 mutants
+    ("r1-new", "status_reports_wrong_mode", "status.demo", mut_status_reports_wrong_mode),
+    ("r1-new", "legacy_check_skipped", "legacy.refused", mut_legacy_check_skipped),
+    ("r1-new", "reset_ignores_mode", "reset.refuses_real", mut_reset_ignores_mode),
+    ("r1-new", "second_row_trigger_missing", "meta.insert_or_replace_blocked", mut_second_row_trigger_missing),
+    ("r1-new", "expect_mode_ignored", "expect_mode.mismatch", mut_expect_mode_ignored),
+    ("r1-new", "manifest_like_wildcard", "status.lookalike_object", mut_manifest_like_wildcard),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
