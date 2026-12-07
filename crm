@@ -107,7 +107,7 @@ SCHEMA_STMTS: Tuple[str, ...] = (
         id INTEGER PRIMARY KEY CHECK (id = 1),
         schema_version INTEGER NOT NULL CHECK (typeof(schema_version) = 'integer' AND schema_version >= 1),
         mode TEXT NOT NULL CHECK (typeof(mode) = 'text' AND mode IN ('demo', 'real')),
-        db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) > 0),
+        db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) = 32 AND db_id NOT GLOB '*[^0-9a-f]*'),
         created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0)
     )""",
     """CREATE TRIGGER crm_meta_no_second_insert
@@ -135,6 +135,7 @@ SCHEMA_STMTS: Tuple[str, ...] = (
 DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 BASE10_INT_RE = re.compile(r"^[0-9]+$")
+DB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 class CrmError(Exception):
@@ -193,10 +194,13 @@ def resolve_target() -> Target:
 
 
 def get_expect_mode() -> Optional[str]:
-    return os.environ.get("AGENT_CRM_EXPECT_MODE")
+    val = os.environ.get("AGENT_CRM_EXPECT_MODE")
+    return val if val else None
 
 
-def expect_mode_ok(actual_mode: Optional[str]) -> bool:
+def expect_mode_ok(actual_mode: Optional[str]) -> Optional[bool]:
+    if actual_mode is None:
+        return None
     expected = get_expect_mode()
     if expected is None:
         return True
@@ -296,8 +300,8 @@ def connect_sqlite(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def connect_sqlite_ro(db_path: str) -> sqlite3.Connection:
-    uri = "file:" + quote(os.path.abspath(db_path), safe="/") + "?mode=ro"
+def connect_sqlite_uri(db_path: str, mode: str) -> sqlite3.Connection:
+    uri = "file://" + quote(os.path.abspath(db_path), safe="/") + f"?mode={mode}"
     conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
@@ -309,9 +313,16 @@ def is_absent_path(db_path: str) -> bool:
         st = os.stat(db_path)
     except FileNotFoundError:
         return True
-    if stat.S_ISDIR(st.st_mode):
-        raise CrmError("db_error", f"Database path is a directory: {db_path}")
+    if not stat.S_ISREG(st.st_mode):
+        raise CrmError("db_error", f"Database path is not a regular file: {db_path}")
     return st.st_size == 0
+
+
+def _is_regular_file(db_path: str) -> bool:
+    try:
+        return stat.S_ISREG(os.stat(db_path).st_mode)
+    except OSError:
+        return False
 
 
 def _table_columns(conn: sqlite3.Connection, table: str) -> FrozenSet[str]:
@@ -346,7 +357,7 @@ def _read_meta_row(conn: sqlite3.Connection) -> Optional[Tuple[int, str, str]]:
         return None
     if row[5] != "text" or not row[4]:
         return None
-    if row[7] != "text" or not row[6]:
+    if row[7] != "text" or not DB_ID_RE.fullmatch(row[6]):
         return None
     if row[9] != "text" or not row[8]:
         return None
@@ -356,7 +367,7 @@ def _read_meta_row(conn: sqlite3.Connection) -> Optional[Tuple[int, str, str]]:
 def classify(conn: sqlite3.Connection) -> FileKind:
     try:
         rows = conn.execute(
-            "SELECT type, name FROM sqlite_master WHERE name NOT LIKE 'sqlite_%'"
+            "SELECT type, name FROM sqlite_master WHERE substr(name,1,7) <> 'sqlite_'"
         ).fetchall()
     except sqlite3.DatabaseError as exc:
         if isinstance(exc, sqlite3.OperationalError):
@@ -487,16 +498,6 @@ def query_counts(conn: sqlite3.Connection) -> Dict[str, int]:
     }
 
 
-def safe_query_counts(conn: sqlite3.Connection) -> Dict[str, Optional[int]]:
-    counts: Dict[str, Optional[int]] = {}
-    for table in ("contacts", "notes", "followups", "audit_entries"):
-        try:
-            counts[table] = int(conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0])
-        except sqlite3.Error:
-            counts[table] = None
-    return counts
-
-
 def fetch_by_id(conn: sqlite3.Connection, sql: str, row_id: int, label: str) -> sqlite3.Row:
     if row_id <= SQLITE_MAX_INT:
         row = conn.execute(sql, (row_id,)).fetchone()
@@ -545,18 +546,12 @@ def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) ->
     if not is_absent_path(db_path):
         conn = connect_sqlite(db_path)
         try:
-            try:
-                conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'").fetchall()
-            except sqlite3.DatabaseError as exc:
-                if isinstance(exc, sqlite3.OperationalError):
-                    raise
-            if not is_absent_path(db_path):
-                kind = classify(conn)
-                if kind != "current":
-                    raise db_error_for_kind(kind, conn, db_path)
-                info = read_db_info(conn)
-                check_expect_mode(info.mode)
-                return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}
+            kind = classify(conn)
+            if kind != "current":
+                raise db_error_for_kind(kind, conn, db_path)
+            info = read_db_info(conn)
+            check_expect_mode(info.mode)
+            return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}
         finally:
             conn.close()
 
@@ -580,7 +575,7 @@ def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) ->
             conn.execute("ROLLBACK")
             in_tx = False
             return info.mode, {"db_path": db_path, "created": False, **counts}
-        create_schema(conn, "demo", str(uuid.uuid4()))
+        create_schema(conn, "demo", uuid.uuid4().hex)
         insert_seed_rows(conn, seed)
         counts = query_counts(conn)
         conn.execute("COMMIT")
@@ -637,7 +632,7 @@ def handle_reset(_args: Dict[str, Any], actor: Optional[str], target: Target) ->
         else:
             check_expect_mode("demo")
 
-        create_schema(conn, "demo", str(uuid.uuid4()))
+        create_schema(conn, "demo", uuid.uuid4().hex)
         insert_seed_rows(conn, seed)
         changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}
         audit_id = insert_audit_entry(conn, actor, "reset", "database", None, changes, now_utc())
@@ -664,26 +659,11 @@ def handle_reset(_args: Dict[str, Any], actor: Optional[str], target: Target) ->
     return "demo", {"db_path": db_path, **counts, "audit_id": audit_id}
 
 
-def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
-    if is_absent_path(target.path):
-        mode: Optional[str] = None
-        return mode, {
-            "db_path": target.path,
-            "kind": "absent",
-            "mode": None,
-            "schema_version": None,
-            "db_id": None,
-            "contacts": None,
-            "notes": None,
-            "followups": None,
-            "audit_entries": None,
-            "expect_mode_ok": expect_mode_ok(None),
-        }
-
-    conn = connect_sqlite_ro(target.path)
+def _inspect_status(db_path: str, uri_mode: str) -> Tuple[Optional[str], Dict[str, Any]]:
+    conn = connect_sqlite_uri(db_path, uri_mode)
     try:
         kind = classify(conn)
-        mode = None
+        mode: Optional[str] = None
         schema_version: Optional[int] = None
         db_id: Optional[str] = None
         counts: Dict[str, Optional[int]] = {
@@ -698,20 +678,19 @@ def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) 
             mode = info.mode
             schema_version = info.schema_version
             db_id = info.db_id
-            counts = safe_query_counts(conn)
-        elif kind == "legacy_v1":
-            schema_version = 1
-            counts = safe_query_counts(conn)
-        elif kind in ("newer", "damaged"):
+            if kind == "current":
+                counts = dict(query_counts(conn))
+        elif kind == "newer":
             meta = _read_meta_row(conn)
             if meta is not None:
                 schema_version, mode, db_id = meta
-            counts = safe_query_counts(conn)
+        elif kind == "legacy_v1":
+            counts = dict(query_counts(conn))
     finally:
         conn.close()
 
     return mode, {
-        "db_path": target.path,
+        "db_path": db_path,
         "kind": kind,
         "mode": mode,
         "schema_version": schema_version,
@@ -719,6 +698,29 @@ def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) 
         **counts,
         "expect_mode_ok": expect_mode_ok(mode),
     }
+
+
+def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    if is_absent_path(target.path):
+        return None, {
+            "db_path": target.path,
+            "kind": "absent",
+            "mode": None,
+            "schema_version": None,
+            "db_id": None,
+            "contacts": None,
+            "notes": None,
+            "followups": None,
+            "audit_entries": None,
+            "expect_mode_ok": expect_mode_ok(None),
+        }
+
+    try:
+        return _inspect_status(target.path, "ro")
+    except sqlite3.Error:
+        if _is_regular_file(target.path):
+            return _inspect_status(target.path, "rw")
+        raise
 
 
 def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
