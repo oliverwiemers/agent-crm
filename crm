@@ -762,6 +762,9 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
             bad_ids.append(row_id)
         breaks.append(ChainBreak(id=row_id, reason=reason))
 
+    if not isinstance(genesis, str):
+        record_break(None, "type_error")
+
     try:
         iterator: Optional[Iterator[Any]] = iter(rows)
     except Exception:
@@ -916,7 +919,7 @@ def append_audit(
         except Exception:
             raise CrmError(
                 "db_error",
-                "Audit head hash is undecodable; run verify-audit to inspect the chain.",
+                "Audit head hash is undecodable; run './crm status' or './crm audit' to inspect the chain.",
             ) from None
         next_id = head_id + 1
 

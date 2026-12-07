@@ -2260,8 +2260,8 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(st2["data"]["head_hash"])
         self.assertEqual(st2["data"]["audit_entries"], 2)
 
-        # CLI write fails cleanly with db_error mentioning undecodable head + verify-audit (no raw sqlite text)
-        # and rolls back the contact insert.
+        # CLI write fails cleanly with db_error mentioning undecodable head + ./crm status / ./crm audit
+        # (no verify-audit hint in R2, no raw sqlite text) and rolls back the contact insert.
         code, err, _ = self.run_crm(
             "contact", "add", "--kind", "person", "--name", "Blocked Write", "--actor", "agent-2",
         )
@@ -2269,7 +2269,9 @@ class CrmCliTest(unittest.TestCase):
         self.assertFalse(err["ok"])
         self.assertEqual(err["error"]["code"], "db_error")
         self.assertIn("undecodable", err["error"]["message"].lower())
-        self.assertIn("verify-audit", err["error"]["message"])
+        self.assertNotIn("verify-audit", err["error"]["message"])
+        self.assertIn("./crm status", err["error"]["message"])
+        self.assertIn("./crm audit", err["error"]["message"])
         self.assertNotIn("Could not decode", err["error"]["message"])
 
         code, st3, _ = self.run_crm("status")
@@ -2374,6 +2376,34 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res_iter.bad_ids, (None,))
         self.assertIsNone(res_iter.first_bad_id)
         self.assertEqual(res_iter.first_reason, "type_error")
+
+    def test_r2_verify_chain_non_str_genesis_records_type_error(self) -> None:
+        crm_mod = self._load_crm_module()
+
+        for bad_genesis in (None, 42, b"0" * 64, object()):
+            res = crm_mod.verify_chain([], bad_genesis)  # type: ignore[arg-type]
+            self.assertFalse(res.ok)
+            self.assertEqual(res.entries, 0)
+            self.assertEqual(res.head_hash, "")
+            self.assertEqual(res.bad_count, 1)
+            self.assertEqual(res.bad_ids, (None,))
+            self.assertIsNone(res.first_bad_id)
+            self.assertEqual(res.first_reason, "type_error")
+            self.assertEqual(res.breaks, (crm_mod.ChainBreak(id=None, reason="type_error"),))
+
+        gen = crm_mod.genesis_hash("0123456789abcdef0123456789abcdef", "demo")
+        c1 = json.dumps({"ok": True})
+        c1_h = crm_mod.changes_digest(c1)
+        h1 = crm_mod.audit_hash(gen, crm_mod.AuditRow(1, "a1", "contact.add", "contact", 1, c1_h, "2026-12-07T00:00:00Z"))
+        raw1 = crm_mod.RawAuditRow(1, "a1", "contact.add", "contact", 1, c1, "2026-12-07T00:00:00Z", c1_h, gen, h1)
+        res_with_row = crm_mod.verify_chain([raw1], None)  # type: ignore[arg-type]
+        self.assertFalse(res_with_row.ok)
+        self.assertEqual(res_with_row.entries, 1)
+        self.assertEqual(res_with_row.bad_count, 2)
+        self.assertEqual(res_with_row.bad_ids, (None, 1))
+        self.assertIsNone(res_with_row.first_bad_id)
+        self.assertEqual(res_with_row.first_reason, "type_error")
+        self.assertEqual([b.reason for b in res_with_row.breaks], ["type_error", "link_mismatch"])
 
     def test_r2_append_audit_perf_median_under_1ms(self) -> None:
         crm_mod = self._load_crm_module()
