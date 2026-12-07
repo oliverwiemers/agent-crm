@@ -6,13 +6,14 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
+import math
 import os
 from pathlib import Path
 import re
 import sqlite3
 import stat
 import sys
-from typing import Any, Callable, Dict, FrozenSet, Iterator, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
 from urllib.parse import quote
 import uuid
 
@@ -27,6 +28,7 @@ SCHEMA_VERSION = 3
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
 TOMBSTONE_CHANGES = '{"redacted":true}'
 BAD_IDS_CAP = 100
+MAX_JSON_INT_DIGITS = 4300
 
 VALID_KINDS = ("person", "organization")
 VALID_CHANNELS = ("note", "call", "email", "meeting")
@@ -732,11 +734,22 @@ def fetch_audit_chain_rows(conn: sqlite3.Connection) -> List[RawAuditRow]:
     return [RawAuditRow(*r[:10], col_types=r[10:]) for r in rows]
 
 
-def verify_chain(rows: Sequence[Any], genesis: str) -> ChainResult:
+def _as_raw_bytes(val: Any) -> Optional[bytes]:
+    if isinstance(val, bytes):
+        return val
+    if isinstance(val, str):
+        try:
+            return val.encode("utf-8", errors="strict")
+        except UnicodeEncodeError:
+            return None
+    return None
+
+
+def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
     entries = 0
     expected_id = 1
-    expected_prev: Optional[str] = genesis
-    head_hash = genesis
+    expected_prev_bytes: Optional[bytes] = _as_raw_bytes(genesis) if isinstance(genesis, str) else None
+    head_hash = genesis if isinstance(genesis, str) else ""
     redacted = 0
     bad_count = 0
     bad_ids: List[Optional[int]] = []
@@ -749,15 +762,31 @@ def verify_chain(rows: Sequence[Any], genesis: str) -> ChainResult:
             bad_ids.append(row_id)
         breaks.append(ChainBreak(id=row_id, reason=reason))
 
-    for raw in rows:
+    try:
+        iterator: Optional[Iterator[Any]] = iter(rows)
+    except Exception:
+        record_break(None, "type_error")
+        iterator = None
+
+    while iterator is not None:
+        try:
+            raw = next(iterator)
+        except StopIteration:
+            break
+        except Exception:
+            record_break(None, "type_error")
+            break
+
         entries += 1
         row_id: Optional[int] = None
         stored_hash: Optional[str] = None
+        stored_hash_bytes: Optional[bytes] = None
         try:
             vals, col_types = _unpack_raw_audit_row(raw)
             if col_types is not None and len(col_types) != 10:
                 raise ValueError("invalid col_types length")
             t = col_types if col_types is not None else (None,) * 10
+            stored_hash_bytes = _as_raw_bytes(vals[9])
             try:
                 row_id = _decode_strict_int(vals[0], t[0])
             except Exception:
@@ -780,7 +809,7 @@ def verify_chain(rows: Sequence[Any], genesis: str) -> ChainResult:
         except Exception:
             record_break(row_id, "type_error")
             expected_id = (row_id + 1) if row_id is not None else (expected_id + 1)
-            expected_prev = stored_hash
+            expected_prev_bytes = stored_hash_bytes
             head_hash = stored_hash if stored_hash is not None else ""
             continue
 
@@ -791,7 +820,7 @@ def verify_chain(rows: Sequence[Any], genesis: str) -> ChainResult:
         reason: Optional[str] = None
         if row_id != expected_id:
             reason = "id_gap"
-        elif prev_hash != expected_prev:
+        elif expected_prev_bytes is None or prev_hash.encode("utf-8") != expected_prev_bytes:
             reason = "link_mismatch"
         else:
             if not is_tombstone and changes_digest(changes) != c_hash:
@@ -816,7 +845,7 @@ def verify_chain(rows: Sequence[Any], genesis: str) -> ChainResult:
             record_break(row_id, reason)
 
         expected_id = row_id + 1
-        expected_prev = stored_hash
+        expected_prev_bytes = stored_hash_bytes
         head_hash = stored_hash
 
     first_bad_id = breaks[0].id if breaks else None
@@ -864,14 +893,32 @@ def append_audit(
     created_at: Optional[str] = None,
 ) -> int:
     ts = created_at if created_at is not None else now_utc()
-    head = conn.execute("SELECT id, hash FROM audit_entries ORDER BY id DESC LIMIT 1").fetchone()
+    prev_text_factory = conn.text_factory
+    prev_row_factory = conn.row_factory
+    conn.text_factory = bytes
+    conn.row_factory = None
+    try:
+        head = conn.execute(
+            "SELECT id, hash, typeof(id), typeof(hash) FROM audit_entries ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+    finally:
+        conn.text_factory = prev_text_factory
+        conn.row_factory = prev_row_factory
+
     if head is None:
         next_id = 1
         info = read_db_info(conn)
         prev_hash = genesis_hash(info.db_id, info.mode)
     else:
-        next_id = int(head[0]) + 1
-        prev_hash = str(head[1])
+        try:
+            head_id = _decode_strict_int(head[0], head[2])
+            prev_hash = _decode_strict_text(head[1], head[3])
+        except Exception:
+            raise CrmError(
+                "db_error",
+                "Audit head hash is undecodable; run verify-audit to inspect the chain.",
+            ) from None
+        next_id = head_id + 1
 
     changes_text = json.dumps(changes)
     c_hash = changes_digest(changes_text)
@@ -1215,6 +1262,20 @@ def _reject_json_constant(token: str) -> Any:
     raise ValueError(f"Invalid JSON constant: {token}")
 
 
+def _parse_finite_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON float: {raw}")
+    return val
+
+
+def _parse_bounded_int(raw: str) -> int:
+    digits = raw[1:] if raw.startswith("-") else raw
+    if len(digits) > MAX_JSON_INT_DIGITS:
+        raise ValueError(f"JSON integer exceeds {MAX_JSON_INT_DIGITS} digits")
+    return int(raw)
+
+
 def _decode_audit_listing_row(row: Tuple[Any, ...]) -> Dict[str, Any]:
     undecodable = False
 
@@ -1253,7 +1314,12 @@ def _decode_audit_listing_row(row: Tuple[Any, ...]) -> Dict[str, Any]:
     changes: Any = None
     if changes_text is not None:
         try:
-            changes = json.loads(changes_text, parse_constant=_reject_json_constant)
+            changes = json.loads(
+                changes_text,
+                parse_constant=_reject_json_constant,
+                parse_float=_parse_finite_float,
+                parse_int=_parse_bounded_int,
+            )
         except Exception:
             undecodable = True
             changes = None

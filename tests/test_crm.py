@@ -2004,19 +2004,42 @@ class CrmCliTest(unittest.TestCase):
         c2_hash = crm_mod.changes_digest(c2)
         h2 = crm_mod.audit_hash(h1, crm_mod.AuditRow(2, "p7", "contact.add", "contact", 2, c2_hash, "2026-12-07T00:01:00Z"))
 
+        c3 = '{"a": 1e999}'
+        c3_hash = crm_mod.changes_digest(c3)
+        h3 = crm_mod.audit_hash(h2, crm_mod.AuditRow(3, "p7", "contact.add", "contact", 3, c3_hash, "2026-12-07T00:02:00Z"))
+
+        c4 = '[-1e999]'
+        c4_hash = crm_mod.changes_digest(c4)
+        h4 = crm_mod.audit_hash(h3, crm_mod.AuditRow(4, "p7", "contact.add", "contact", 4, c4_hash, "2026-12-07T00:03:00Z"))
+
+        c5 = '{"n": ' + ('9' * 4300) + ', "neg": -' + ('9' * 4300) + '}'
+        c5_hash = crm_mod.changes_digest(c5)
+        h5 = crm_mod.audit_hash(h4, crm_mod.AuditRow(5, "p7", "contact.add", "contact", 5, c5_hash, "2026-12-07T00:04:00Z"))
+
+        c6 = '{"n": ' + ('9' * 4301) + '}'
+        c6_hash = crm_mod.changes_digest(c6)
+        h6 = crm_mod.audit_hash(h5, crm_mod.AuditRow(6, "p7", "contact.add", "contact", 6, c6_hash, "2026-12-07T00:05:00Z"))
+
+        c7 = '{"n": -' + ('9' * 5000) + '}'
+        c7_hash = crm_mod.changes_digest(c7)
+        h7 = crm_mod.audit_hash(h6, crm_mod.AuditRow(7, "p7", "contact.add", "contact", 7, c7_hash, "2026-12-07T00:06:00Z"))
+
         conn = sqlite3.connect(self.db_path)
-        conn.execute(
-            "INSERT INTO audit_entries "
-            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
-            "VALUES (1, 'p7', 'contact.add', 'contact', 1, ?, '2026-12-07T00:00:00Z', ?, ?, ?)",
-            (c1, c1_hash, gen, h1),
-        )
-        conn.execute(
-            "INSERT INTO audit_entries "
-            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
-            "VALUES (2, 'p7', 'contact.add', 'contact', 2, ?, '2026-12-07T00:01:00Z', ?, ?, ?)",
-            (c2, c2_hash, h1, h2),
-        )
+        for row_id, c_text, c_h, p_h, r_h, ts in (
+            (1, c1, c1_hash, gen, h1, "2026-12-07T00:00:00Z"),
+            (2, c2, c2_hash, h1, h2, "2026-12-07T00:01:00Z"),
+            (3, c3, c3_hash, h2, h3, "2026-12-07T00:02:00Z"),
+            (4, c4, c4_hash, h3, h4, "2026-12-07T00:03:00Z"),
+            (5, c5, c5_hash, h4, h5, "2026-12-07T00:04:00Z"),
+            (6, c6, c6_hash, h5, h6, "2026-12-07T00:05:00Z"),
+            (7, c7, c7_hash, h6, h7, "2026-12-07T00:06:00Z"),
+        ):
+            conn.execute(
+                "INSERT INTO audit_entries "
+                "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                "VALUES (?, 'p7', 'contact.add', 'contact', ?, ?, ?, ?, ?, ?)",
+                (row_id, row_id, c_text, ts, c_h, p_h, r_h),
+            )
         conn.commit()
         conn.close()
 
@@ -2028,11 +2051,11 @@ class CrmCliTest(unittest.TestCase):
             conn.close()
 
         self.assertTrue(res.ok)
-        self.assertEqual(res.entries, 2)
-        self.assertEqual(res.head_hash, h2)
+        self.assertEqual(res.entries, 7)
+        self.assertEqual(res.head_hash, h7)
         self.assertEqual(res.bad_count, 0)
 
-        # CLI audit on NaN + \ud800 rows does not crash; NaN row reports changes=null, undecodable=true.
+        # CLI audit emits strict JSON: NaN, 1e999, [-1e999], and >4300-digit ints are undecodable=true.
         proc = subprocess.run(
             [sys.executable, str(CRM_BIN), "audit"],
             capture_output=True,
@@ -2041,11 +2064,19 @@ class CrmCliTest(unittest.TestCase):
             cwd=str(REPO_ROOT),
         )
         self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-        payload = json.loads(proc.stdout)
+
+        def reject_const(tok: str) -> None:
+            raise AssertionError(f"Non-standard JSON constant emitted: {tok}")
+
+        payload = json.loads(proc.stdout, parse_constant=reject_const)
         self.assertTrue(payload["ok"])
         by_id = {e["id"]: e for e in payload["data"]["entries"]}
-        self.assertIsNone(by_id[2]["changes"])
-        self.assertTrue(by_id[2]["undecodable"])
+        for bad_row_id in (2, 3, 4, 6, 7):
+            self.assertIsNone(by_id[bad_row_id]["changes"], f"row {bad_row_id} should have changes=None")
+            self.assertTrue(by_id[bad_row_id]["undecodable"], f"row {bad_row_id} should be undecodable")
+        self.assertFalse(by_id[5]["undecodable"])
+        self.assertEqual(by_id[5]["changes"]["n"], int("9" * 4300))
+        self.assertEqual(by_id[5]["changes"]["neg"], -int("9" * 4300))
 
     def test_r2_blob_actor_gives_type_error_not_exception(self) -> None:
         crm_mod = self._load_crm_module()
@@ -2196,6 +2227,152 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0], 0)
         finally:
             conn.close()
+
+    def test_r2_undecodable_head_hash_status_null_and_write_error(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        self.create_contact(name="Row One", actor="agent-1")
+
+        code, st1, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st1["data"]["db_id"]
+        h1 = st1["data"]["head_hash"]
+        contacts_before = st1["data"]["contacts"]
+
+        # Plain client inserts linked row 2 with undecodable UTF-8 hash (passes CHECK + trigger).
+        c2 = json.dumps({"note": "bad-head"})
+        c2_hash = crm_mod.changes_digest(c2)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (2, 'plain', 'contact.add', 'contact', 99, ?, '2026-12-07T00:02:00Z', ?, ?, CAST(X'ff' AS TEXT))",
+            (c2, c2_hash, h1),
+        )
+        conn.commit()
+        conn.close()
+
+        # status reports kind='current' and head_hash=None when head hash is undecodable.
+        code, st2, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(st2["data"]["kind"], "current")
+        self.assertIsNone(st2["data"]["head_hash"])
+        self.assertEqual(st2["data"]["audit_entries"], 2)
+
+        # CLI write fails cleanly with db_error mentioning undecodable head + verify-audit (no raw sqlite text)
+        # and rolls back the contact insert.
+        code, err, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Blocked Write", "--actor", "agent-2",
+        )
+        self.assertEqual(code, 1)
+        self.assertFalse(err["ok"])
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertIn("undecodable", err["error"]["message"].lower())
+        self.assertIn("verify-audit", err["error"]["message"])
+        self.assertNotIn("Could not decode", err["error"]["message"])
+
+        code, st3, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        self.assertEqual(st3["data"]["contacts"], contacts_before)
+        self.assertEqual(st3["data"]["audit_entries"], 2)
+
+        # verify_chain reports exactly one bad id (row 2).
+        conn = crm_mod.connect_sqlite(self.db_path)
+        try:
+            rows = crm_mod.fetch_audit_chain_rows(conn)
+            res = crm_mod.verify_chain(rows, crm_mod.genesis_hash(db_id, "demo"))
+        finally:
+            conn.close()
+        self.assertFalse(res.ok)
+        self.assertEqual(res.bad_count, 1)
+        self.assertEqual(res.bad_ids, (2,))
+        self.assertEqual(res.first_reason, "type_error")
+
+    def test_r2_verify_chain_compares_links_on_raw_bytes(self) -> None:
+        crm_mod = self._load_crm_module()
+        db_id = "0123456789abcdef0123456789abcdef"
+        gen = crm_mod.genesis_hash(db_id, "demo")
+
+        c1 = json.dumps({"step": 1})
+        c1_h = crm_mod.changes_digest(c1)
+        h1 = crm_mod.audit_hash(gen, crm_mod.AuditRow(1, "a1", "contact.add", "contact", 1, c1_h, "2026-12-07T00:00:00Z"))
+        raw1 = crm_mod.RawAuditRow(
+            1, b"a1", b"contact.add", b"contact", 1, c1.encode(), b"2026-12-07T00:00:00Z",
+            c1_h.encode(), gen.encode(), h1.encode(),
+            col_types=(b"integer", b"text", b"text", b"text", b"integer", b"text", b"text", b"text", b"text", b"text"),
+        )
+
+        # Row 2: hash stored as BLOB (wrong SQLite type, so undecodable as strict text), raw bytes = b'2'*64.
+        c2 = json.dumps({"step": 2})
+        c2_h = crm_mod.changes_digest(c2)
+        h2_str = "2" * 64
+        raw2_blob_hash = crm_mod.RawAuditRow(
+            2, b"a2", b"contact.add", b"contact", 2, c2.encode(), b"2026-12-07T00:01:00Z",
+            c2_h.encode(), h1.encode(), h2_str.encode(),
+            col_types=(b"integer", b"text", b"text", b"text", b"integer", b"text", b"text", b"text", b"text", b"blob"),
+        )
+
+        # Row 3: valid TEXT prev_hash matching raw bytes of row 2's hash -> only row 2 is bad!
+        c3 = json.dumps({"step": 3})
+        c3_h = crm_mod.changes_digest(c3)
+        h3 = crm_mod.audit_hash(h2_str, crm_mod.AuditRow(3, "a3", "contact.add", "contact", 3, c3_h, "2026-12-07T00:02:00Z"))
+        raw3_linked = crm_mod.RawAuditRow(
+            3, b"a3", b"contact.add", b"contact", 3, c3.encode(), b"2026-12-07T00:02:00Z",
+            c3_h.encode(), h2_str.encode(), h3.encode(),
+            col_types=(b"integer", b"text", b"text", b"text", b"integer", b"text", b"text", b"text", b"text", b"text"),
+        )
+
+        res = crm_mod.verify_chain([raw1, raw2_blob_hash, raw3_linked], gen)
+        self.assertFalse(res.ok)
+        self.assertEqual(res.entries, 3)
+        self.assertEqual(res.bad_count, 1)
+        self.assertEqual(res.bad_ids, (2,))
+        self.assertEqual(res.first_bad_id, 2)
+        self.assertEqual(res.first_reason, "type_error")
+        self.assertEqual(res.head_hash, h3)
+
+        # Row 3 with mismatched prev_hash still fails with link_mismatch.
+        bad_prev = "9" * 64
+        h3_bad = crm_mod.audit_hash(bad_prev, crm_mod.AuditRow(3, "a3", "contact.add", "contact", 3, c3_h, "2026-12-07T00:02:00Z"))
+        raw3_unlinked = crm_mod.RawAuditRow(
+            3, b"a3", b"contact.add", b"contact", 3, c3.encode(), b"2026-12-07T00:02:00Z",
+            c3_h.encode(), bad_prev.encode(), h3_bad.encode(),
+            col_types=(b"integer", b"text", b"text", b"text", b"integer", b"text", b"text", b"text", b"text", b"text"),
+        )
+        res_unlinked = crm_mod.verify_chain([raw1, raw2_blob_hash, raw3_unlinked], gen)
+        self.assertEqual(res_unlinked.bad_ids, (2, 3))
+        self.assertEqual([b.reason for b in res_unlinked.breaks], ["type_error", "link_mismatch"])
+
+    def test_r2_verify_chain_never_raises_on_non_iterable_or_failing_iterator(self) -> None:
+        crm_mod = self._load_crm_module()
+        gen = crm_mod.genesis_hash("0123456789abcdef0123456789abcdef", "demo")
+
+        for non_iter in (None, 42, object()):
+            res = crm_mod.verify_chain(non_iter, gen)  # type: ignore[arg-type]
+            self.assertFalse(res.ok)
+            self.assertEqual(res.entries, 0)
+            self.assertEqual(res.bad_count, 1)
+            self.assertEqual(res.bad_ids, (None,))
+            self.assertIsNone(res.first_bad_id)
+            self.assertEqual(res.first_reason, "type_error")
+
+        c1 = json.dumps({"ok": True})
+        c1_h = crm_mod.changes_digest(c1)
+        h1 = crm_mod.audit_hash(gen, crm_mod.AuditRow(1, "a1", "contact.add", "contact", 1, c1_h, "2026-12-07T00:00:00Z"))
+        raw1 = crm_mod.RawAuditRow(1, "a1", "contact.add", "contact", 1, c1, "2026-12-07T00:00:00Z", c1_h, gen, h1)
+
+        def failing_gen():
+            yield raw1
+            raise RuntimeError("iterator exploded")
+
+        res_iter = crm_mod.verify_chain(failing_gen(), gen)
+        self.assertFalse(res_iter.ok)
+        self.assertEqual(res_iter.entries, 1)
+        self.assertEqual(res_iter.head_hash, h1)
+        self.assertEqual(res_iter.bad_count, 1)
+        self.assertEqual(res_iter.bad_ids, (None,))
+        self.assertIsNone(res_iter.first_bad_id)
+        self.assertEqual(res_iter.first_reason, "type_error")
 
 
 if __name__ == "__main__":
