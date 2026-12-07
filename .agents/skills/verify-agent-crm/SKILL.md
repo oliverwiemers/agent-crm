@@ -20,7 +20,7 @@ Use this skill to check user-facing behavior of the `./crm` CLI in this reposito
 - **`init` idempotency, schema v3 metadata, and non-CRM file protection:** creates parent dirs, resolves relative `AGENT_CRM_DB` from CWD, seeds absent or zero-byte DBs as schema v3 `demo` with `db_id`, `crm_meta` triggers (blocking `INSERT OR REPLACE`, updates to `mode`/`db_id`, and deletes), and append-only audit triggers, preserves existing CRM DBs (`created: false`, keeping existing mode), and rejects non-CRM/non-SQLite/damaged/legacy-v1 files untouched.
 - **`reset` guards, legacy v1 rebuild, and real-mode protection:** requires `--yes` and an actor, the probe contact is still readable after rejected calls, refuses `real`-mode databases with `refused` leaving bytes unchanged, refuses damaged and foreign files with `db_error`, rebuilds `demo` and `legacy_v1` databases to schema v3 in one transaction with a fresh audit chain and append-only triggers, reloads every `demo.json` row, and logs one `reset` audit entry.
 - **`AGENT_CRM_EXPECT_MODE` enforcement:** refuses mismatched or invalid `AGENT_CRM_EXPECT_MODE` values on reads, writes, and file-creating `init`/`reset` (creating no file), while `status` stays exempt and reports `expect_mode_ok`.
-- **Audit entries and append-only hash chain:** each write appends one chained `audit_entry` with trimmed actor, entity ID, `changes` payload, UTC timestamp, and `prev_hash` linkage; failed writes append zero entries; SQLite triggers (`audit.append_only` after `init` and `audit.append_only.after_reset` after `reset`) block `DELETE`, `UPDATE`, `INSERT OR REPLACE` over id 1, omitted IDs, ID gaps, and wrong `prev_hash` (covered by mutants `audit_triggers_not_created`, `audit_insert_trigger_missing`, and `append_audit_skips_prev_hash`).
+- **Audit entries and append-only hash chain:** each write appends one chained `audit_entry` with trimmed actor, entity ID, `changes` payload, UTC timestamp, and `prev_hash` linkage; failed writes append zero entries; SQLite triggers (`audit.append_only` after `init` and `audit.append_only.after_reset` after `reset`) block forged row 1 with a wrong `prev_hash` on an empty chain, `DELETE`, `UPDATE`, `INSERT OR REPLACE` over id 1, omitted IDs, ID gaps, and wrong `prev_hash` (covered by mutants `audit_triggers_not_created`, `audit_insert_trigger_missing`, `genesis_link_unchecked`, and `append_audit_skips_prev_hash`).
 
 Harness property: `data/crm.db` in the source checkout is unchanged (or still absent) before and after the run.
 
@@ -51,7 +51,7 @@ Harness property: `data/crm.db` in the source checkout is unchanged (or still ab
 - Schema v2 `older` classification (demo resettable, real needs migration) and v1 `crm` reset rejection against v3 databases (covered in `tests/test_crm.py`).
 - Preventing a user who has filesystem write access from dropping triggers (dropping a trigger marks the file `damaged` so `crm` fails closed with `db_error`).
 - Anything `README.md` does not promise.
-- Mutants outside the 74 targeted mutants in `scripts/mutation-check.sh`.
+- Mutants outside the 75 targeted mutants in `scripts/mutation-check.sh`.
 
 ## Launch
 

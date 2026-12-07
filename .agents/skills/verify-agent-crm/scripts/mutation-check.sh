@@ -776,7 +776,7 @@ def mut_manifest_like_wildcard(src: str) -> str:
     )
 
 
-# --- R2 mutants (3) ---
+# --- R2 mutants (4) ---
 
 def mut_audit_triggers_not_created(src: str) -> str:
     src = replace_once(
@@ -804,6 +804,10 @@ def mut_audit_triggers_not_created(src: str) -> str:
         '    BEFORE INSERT ON audit_entries\n'
         '    WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1\n'
         '        OR (\n'
+        '            NOT EXISTS (SELECT 1 FROM audit_entries)\n'
+        '            AND NEW.prev_hash IS NOT (SELECT genesis_hash FROM crm_meta WHERE id = 1)\n'
+        '        )\n'
+        '        OR (\n'
         '            EXISTS (SELECT 1 FROM audit_entries)\n'
         '            AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)\n'
         '        )\n'
@@ -826,6 +830,10 @@ def mut_audit_insert_trigger_missing(src: str) -> str:
         '    BEFORE INSERT ON audit_entries\n'
         '    WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1\n'
         '        OR (\n'
+        '            NOT EXISTS (SELECT 1 FROM audit_entries)\n'
+        '            AND NEW.prev_hash IS NOT (SELECT genesis_hash FROM crm_meta WHERE id = 1)\n'
+        '        )\n'
+        '        OR (\n'
         '            EXISTS (SELECT 1 FROM audit_entries)\n'
         '            AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)\n'
         '        )\n'
@@ -836,15 +844,22 @@ def mut_audit_insert_trigger_missing(src: str) -> str:
     )
 
 
+def mut_genesis_link_unchecked(src: str) -> str:
+    return replace_once(
+        src,
+        '        OR (\n'
+        '            NOT EXISTS (SELECT 1 FROM audit_entries)\n'
+        '            AND NEW.prev_hash IS NOT (SELECT genesis_hash FROM crm_meta WHERE id = 1)\n'
+        '        )\n',
+        '',
+    )
+
+
 def mut_append_audit_skips_prev_hash(src: str) -> str:
     return replace_once(
         src,
-        '    else:\n'
-        '        next_id = int(head[0]) + 1\n'
-        '        prev_hash = str(head[1])',
-        '    else:\n'
-        '        next_id = int(head[0]) + 1\n'
-        '        prev_hash = ""',
+        '        next_id = head_id + 1',
+        '        next_id = head_id + 1\n        prev_hash = ""',
     )
 
 
@@ -926,9 +941,10 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r1-new", "second_row_trigger_missing", "meta.insert_or_replace_blocked", mut_second_row_trigger_missing),
     ("r1-new", "expect_mode_ignored", "expect_mode.mismatch", mut_expect_mode_ignored),
     ("r1-new", "manifest_like_wildcard", "status.lookalike_object", mut_manifest_like_wildcard),
-    # 3 R2 mutants
+    # 4 R2 mutants
     ("r2-new", "audit_triggers_not_created", "audit.append_only", mut_audit_triggers_not_created),
     ("r2-new", "audit_insert_trigger_missing", "audit.append_only", mut_audit_insert_trigger_missing),
+    ("r2-new", "genesis_link_unchecked", "audit.append_only", mut_genesis_link_unchecked),
     ("r2-new", "append_audit_skips_prev_hash", "contact.add.duplicates", mut_append_audit_skips_prev_hash),
 ]
 

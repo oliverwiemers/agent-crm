@@ -148,6 +148,7 @@ chmod +x "$WORK_DIR/crm" || exit 1
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -616,9 +617,36 @@ try:
         finally:
             aconn.close()
 
+    def check_audit_empty_chain(db_path: Path, label: str) -> None:
+        aconn = sqlite3.connect(str(db_path))
+        try:
+            before_count = aconn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0]
+            check(before_count == 0, f"{label}: expected 0 audit rows right after init, got {before_count}")
+            blocked = False
+            err_msg = ""
+            try:
+                aconn.execute(
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (1, 'x', 'reset', 'database', NULL, '{}', '2026-01-01T00:00:00Z', 'c', 'wrong-genesis', 'h')"
+                )
+            except sqlite3.IntegrityError as exc:
+                blocked = True
+                err_msg = str(exc)
+            check(blocked, f"{label}: audit_entries trigger failed to block forged row 1 with wrong genesis prev_hash")
+            check("audit_entries is append-only" in err_msg, f"{label}: forged row 1 unexpected error {err_msg!r}")
+            after_count = aconn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0]
+            check(after_count == 0, f"{label}: audit_entries count changed 0 -> {after_count}")
+        finally:
+            aconn.close()
+
     current_step, current_feature, current_entry = "audit.append_only", "audit-append-only", "sqlite3"
+    empty_audit_db = Path(work_dir) / "empty_audit_probe.db"
+    rc_empty, res_empty = run_crm(current_step, current_feature, ["init"], db_env=str(empty_audit_db))
+    check(rc_empty == 0 and res_empty.get("ok") is True and res_empty["data"]["audit_entries"] == 0, f"empty audit probe init failed: {res_empty}")
+    check_audit_empty_chain(empty_audit_db, "empty chain after init")
     check_audit_append_only(work_db, "after init")
-    record_step(current_step, current_feature, current_entry, True, "audit_entries triggers after init blocked DELETE, UPDATE, INSERT OR REPLACE id=1, wrong prev_hash, id gap, and omitted id with count unchanged")
+    record_step(current_step, current_feature, current_entry, True, "audit_entries triggers after init blocked forged row 1 on empty chain plus DELETE, UPDATE, INSERT OR REPLACE id=1, wrong prev_hash, id gap, and omitted id with count unchanged")
 
     current_step, current_feature, current_entry = "init.idempotent", "init-create-and-idempotent", "./crm init"
     rc, res = run_crm(current_step, current_feature, ["init"])
@@ -1402,10 +1430,17 @@ try:
     check(rc == 0 and res.get("ok") is True, f"meta probe init failed: {res}")
     mconn = sqlite3.connect(str(meta_db))
     try:
-        orig_meta = mconn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
+        orig_meta = mconn.execute(
+            "SELECT id, schema_version, mode, db_id, created_at, genesis_hash FROM crm_meta"
+        ).fetchone()
         for label, sql in (
-            ("INSERT OR REPLACE", "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) VALUES (1, 3, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z')"),
+            (
+                "INSERT OR REPLACE",
+                "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash) "
+                "VALUES (1, 3, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z', '0')",
+            ),
             ("UPDATE mode", "UPDATE crm_meta SET mode = 'real'"),
+            ("UPDATE genesis_hash", "UPDATE crm_meta SET genesis_hash = '0'"),
             ("DELETE", "DELETE FROM crm_meta"),
         ):
             blocked = False
@@ -1414,17 +1449,20 @@ try:
             except sqlite3.IntegrityError:
                 blocked = True
             check(blocked, f"crm_meta trigger failed to block {label}")
-        after_meta = mconn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
+        after_meta = mconn.execute(
+            "SELECT id, schema_version, mode, db_id, created_at, genesis_hash FROM crm_meta"
+        ).fetchone()
         check(after_meta == orig_meta, f"crm_meta changed: before={orig_meta} after={after_meta}")
     finally:
         mconn.close()
-    record_step(current_step, current_feature, current_entry, True, "crm_meta triggers blocked INSERT OR REPLACE, mode UPDATE, and DELETE with row unchanged")
+    record_step(current_step, current_feature, current_entry, True, "crm_meta triggers blocked INSERT OR REPLACE, mode/genesis_hash UPDATE, and DELETE with row unchanged")
 
     current_step, current_feature, current_entry = "reset.refuses_real", "legacy-v1-and-real-guard", "./crm reset"
     real_db = Path(work_dir) / "hand_real.db"
+    real_genesis = hashlib.sha256(b"agent-crm-audit/1|11111111111111111111111111111111|real").hexdigest()
     real_conn = sqlite3.connect(str(real_db))
     real_conn.executescript(
-        """
+        f"""
         CREATE TABLE contacts (
             id INTEGER PRIMARY KEY,
             kind TEXT NOT NULL CHECK (kind IN ('person', 'organization')),
@@ -1466,7 +1504,8 @@ try:
             schema_version INTEGER NOT NULL CHECK (typeof(schema_version) = 'integer' AND schema_version >= 1),
             mode TEXT NOT NULL CHECK (typeof(mode) = 'text' AND mode IN ('demo', 'real')),
             db_id TEXT NOT NULL CHECK (typeof(db_id) = 'text' AND length(db_id) = 32 AND db_id NOT GLOB '*[^0-9a-f]*'),
-            created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0)
+            created_at TEXT NOT NULL CHECK (typeof(created_at) = 'text' AND length(created_at) > 0),
+            genesis_hash TEXT NOT NULL CHECK (typeof(genesis_hash) = 'text')
         );
         CREATE TRIGGER crm_meta_no_second_insert
         BEFORE INSERT ON crm_meta
@@ -1480,8 +1519,9 @@ try:
             OR NEW.mode IS NOT OLD.mode
             OR NEW.db_id IS NOT OLD.db_id
             OR NEW.created_at IS NOT OLD.created_at
+            OR NEW.genesis_hash IS NOT OLD.genesis_hash
         BEGIN
-            SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, and created_at are immutable');
+            SELECT RAISE(ABORT, 'crm_meta mode, db_id, id, created_at, and genesis_hash are immutable');
         END;
         CREATE TRIGGER crm_meta_no_delete
         BEFORE DELETE ON crm_meta
@@ -1502,14 +1542,18 @@ try:
         BEFORE INSERT ON audit_entries
         WHEN NEW.id IS NOT COALESCE((SELECT MAX(id) FROM audit_entries), 0) + 1
             OR (
+                NOT EXISTS (SELECT 1 FROM audit_entries)
+                AND NEW.prev_hash IS NOT (SELECT genesis_hash FROM crm_meta WHERE id = 1)
+            )
+            OR (
                 EXISTS (SELECT 1 FROM audit_entries)
                 AND NEW.prev_hash IS NOT (SELECT hash FROM audit_entries ORDER BY id DESC LIMIT 1)
             )
         BEGIN
             SELECT RAISE(ABORT, 'audit_entries is append-only');
         END;
-        INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at)
-        VALUES (1, 3, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z');
+        INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash)
+        VALUES (1, 3, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z', '{real_genesis}');
         INSERT INTO contacts (id, kind, name, email, created_at)
         VALUES (1, 'person', 'Real Contact', 'real@example.com', '2026-01-01T00:00:00Z');
         """

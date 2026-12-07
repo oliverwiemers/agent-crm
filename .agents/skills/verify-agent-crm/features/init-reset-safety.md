@@ -9,7 +9,7 @@ Init and reset safety ensures `./crm init` creates a schema v3 demo database onl
 - `reset-guards` requires both `--yes` (exact flag) and an actor before wiping data and audit history.
 - `reset-wipe-and-audit` rebuilds schema v3 in one `BEGIN IMMEDIATE` transaction, drops tables children first, starts a new audit chain with a new `db_id`, reloads `demo.json`, and writes one `reset` audit entry with `entity_type: "database"` and `entity_id: null`.
 - `legacy-v1-and-real-guard` refuses legacy v1 databases on reads/`init` with a reset hint, rebuilds them to v3 via `reset --yes`, and refuses `reset --yes` on `real`-mode databases with `refused` leaving bytes unchanged.
-- `meta-triggers` blocks second inserts (including `INSERT OR REPLACE`), updates to `mode`/`db_id`/`id`/`created_at`, and deletes on `crm_meta`.
+- `meta-triggers` blocks second inserts (including `INSERT OR REPLACE`), updates to `mode`/`db_id`/`id`/`created_at`/`genesis_hash`, and deletes on `crm_meta`.
 - `expect-mode-guard` enforces `AGENT_CRM_EXPECT_MODE` on reads, writes, and file creation (`init`/`reset`), returning `refused` on mismatches or invalid values without creating or modifying files.
 - `non-crm-file-protection` refuses to modify non-SQLite files, SQLite files missing required `agent-crm` tables, or damaged/newer/unknown-mode databases.
 
