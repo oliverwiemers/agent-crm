@@ -986,7 +986,9 @@ class CrmCliTest(unittest.TestCase):
         conn.commit()
         conn.close()
 
-    def _create_v2_db_with_mode(self, db_path: str, mode: str, db_id: str = "test-db-id") -> None:
+    def _create_v2_db_with_mode(
+        self, db_path: str, mode: str, db_id: str = "a" * 32
+    ) -> None:
         crm_mod = self._load_crm_module()
         conn = crm_mod.connect_sqlite(db_path)
         try:
@@ -1017,14 +1019,22 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(res["data"]["notes"])
         self.assertIsNone(res["data"]["followups"])
         self.assertIsNone(res["data"]["audit_entries"])
-        self.assertTrue(res["data"]["expect_mode_ok"])
+        self.assertIsNone(res["data"]["expect_mode_ok"])
         self.assertFalse(os.path.exists(self.db_path))
+
+        # Absent file with AGENT_CRM_EXPECT_MODE=demo still returns expect_mode_ok=null (not false).
+        for expect_val in ("demo", "real", "bogus", ""):
+            code, res, _ = self.run_crm("status", env_extra={"AGENT_CRM_EXPECT_MODE": expect_val})
+            self.assertEqual(code, 0, f"absent expect={expect_val!r}")
+            self.assertEqual(res["data"]["kind"], "absent")
+            self.assertIsNone(res["data"]["expect_mode_ok"], f"absent expect={expect_val!r}")
 
         # Zero-byte file counts as absent and remains 0 bytes.
         Path(self.db_path).write_bytes(b"")
         code, res, _ = self.run_crm("status")
         self.assertEqual(code, 0)
         self.assertEqual(res["data"]["kind"], "absent")
+        self.assertIsNone(res["data"]["expect_mode_ok"])
         self.assertEqual(Path(self.db_path).stat().st_size, 0)
 
         # Current demo DB.
@@ -1036,7 +1046,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res["data"]["mode"], "demo")
         self.assertEqual(res["data"]["schema_version"], 2)
         self.assertIsInstance(res["data"]["db_id"], str)
-        self.assertGreater(len(res["data"]["db_id"]), 0)
+        self.assertRegex(res["data"]["db_id"], r"^[0-9a-f]{32}$")
         self.assertEqual(res["data"]["contacts"], len(seed["contacts"]))
         self.assertEqual(res["data"]["notes"], len(seed["notes"]))
         self.assertEqual(res["data"]["followups"], len(seed["followups"]))
@@ -1044,10 +1054,52 @@ class CrmCliTest(unittest.TestCase):
         self.assertTrue(res["data"]["expect_mode_ok"])
 
         # status is exempt from AGENT_CRM_EXPECT_MODE refusal and reports expect_mode_ok.
-        for expect_val, expected_ok in (("demo", True), ("real", False), ("bogus", False), ("", False)):
+        # Empty AGENT_CRM_EXPECT_MODE counts as unset.
+        for expect_val, expected_ok in (("demo", True), ("", True), ("real", False), ("bogus", False)):
             code, res, _ = self.run_crm("status", env_extra={"AGENT_CRM_EXPECT_MODE": expect_val})
             self.assertEqual(code, 0, f"expect={expect_val!r}")
             self.assertEqual(res["data"]["expect_mode_ok"], expected_ok, f"expect={expect_val!r}")
+
+        # Leading '//' path works in status URI.
+        double_slash_path = "/" + self.db_path
+        self.assertTrue(double_slash_path.startswith("//"))
+        code, res, _ = self.run_crm("status", db_path=double_slash_path)
+        self.assertEqual(code, 0, f"double-slash status failed: {res}")
+        self.assertEqual(res["data"]["kind"], "current")
+        self.assertEqual(res["data"]["mode"], "demo")
+
+        # WAL-mode DB answers with kind='current' via mode=rw fallback when mode=ro fails.
+        wal_db = os.path.join(self.tmpdir.name, "wal_mode.db")
+        self.init_db(db_path=wal_db)
+        wconn = sqlite3.connect(wal_db)
+        wconn.execute("PRAGMA journal_mode=WAL")
+        wconn.commit()
+        wconn.close()
+        code, res, _ = self.run_crm("status", db_path=wal_db)
+        self.assertEqual(code, 0, f"WAL status failed: {res}")
+        self.assertEqual(res["data"]["kind"], "current")
+        self.assertEqual(res["data"]["mode"], "demo")
+        self.assertEqual(res["data"]["contacts"], len(seed["contacts"]))
+
+        # Directory, path under a regular file, and unreadable file stay db_error.
+        code, err, _ = self.run_crm("status", db_path=self.tmpdir.name)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+
+        code, err, _ = self.run_crm("status", db_path=os.path.join(self.db_path, "child.db"))
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+
+        unreadable_db = os.path.join(self.tmpdir.name, "unreadable.db")
+        self.init_db(db_path=unreadable_db)
+        os.chmod(unreadable_db, 0o000)
+        try:
+            if os.geteuid() != 0:
+                code, err, _ = self.run_crm("status", db_path=unreadable_db)
+                self.assertEqual(code, 1)
+                self.assertEqual(err["error"]["code"], "db_error")
+        finally:
+            os.chmod(unreadable_db, 0o600)
 
         # Percent-encoded URI: path with '#', '?', '%', and spaces works read-only.
         tricky_dir = Path(self.tmpdir.name) / "dir #1 ? %20 space"
@@ -1073,6 +1125,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(res["data"]["schema_version"])
         self.assertIsNone(res["data"]["db_id"])
         self.assertIsNone(res["data"]["contacts"])
+        self.assertIsNone(res["data"]["expect_mode_ok"])
         self.assertEqual(Path(foreign_db).read_bytes(), foreign_bytes)
 
     def test_legacy_v1_refused_then_rebuilt_by_reset(self) -> None:
@@ -1092,12 +1145,18 @@ class CrmCliTest(unittest.TestCase):
             self.assertIn("reset --yes", err["error"]["message"])
             self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
 
-        # status reports legacy_v1 read-only without modifying bytes.
+        # status reports legacy_v1 read-only without modifying bytes; metadata/expect_mode_ok are null, counts populated.
         code, st, _ = self.run_crm("status")
         self.assertEqual(code, 0)
         self.assertEqual(st["data"]["kind"], "legacy_v1")
         self.assertIsNone(st["data"]["mode"])
+        self.assertIsNone(st["data"]["schema_version"])
+        self.assertIsNone(st["data"]["db_id"])
+        self.assertIsNone(st["data"]["expect_mode_ok"])
         self.assertEqual(st["data"]["contacts"], 1)
+        self.assertEqual(st["data"]["notes"], 0)
+        self.assertEqual(st["data"]["followups"], 0)
+        self.assertEqual(st["data"]["audit_entries"], 0)
         self.assertEqual(Path(self.db_path).read_bytes(), before_bytes)
 
         # reset respects AGENT_CRM_EXPECT_MODE on legacy rebuild.
@@ -1127,7 +1186,8 @@ class CrmCliTest(unittest.TestCase):
         self.assertTrue(st_after["data"]["db_id"])
 
     def test_real_mode_reset_refused_and_plain_init_keeps_mode(self) -> None:
-        self._create_v2_db_with_mode(self.db_path, "real", db_id="real-lineage-1")
+        real_id = "0123456789abcdef0123456789abcdef"
+        self._create_v2_db_with_mode(self.db_path, "real", db_id=real_id)
         before_bytes = Path(self.db_path).read_bytes()
 
         # reset refuses real DB with bytes unchanged.
@@ -1155,7 +1215,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(st["mode"], "real")
         self.assertEqual(st["data"]["kind"], "current")
         self.assertEqual(st["data"]["mode"], "real")
-        self.assertEqual(st["data"]["db_id"], "real-lineage-1")
+        self.assertEqual(st["data"]["db_id"], real_id)
 
     def test_crm_meta_triggers_block_second_row_update_delete(self) -> None:
         self.init_db()
@@ -1164,11 +1224,11 @@ class CrmCliTest(unittest.TestCase):
             orig_row = conn.execute("SELECT id, schema_version, mode, db_id, created_at FROM crm_meta").fetchone()
             for sql in (
                 "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) "
-                "VALUES (1, 2, 'real', 'forged', '2026-01-01T00:00:00Z')",
+                "VALUES (1, 2, 'real', '22222222222222222222222222222222', '2026-01-01T00:00:00Z')",
                 "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at) "
-                "VALUES (2, 2, 'demo', 'second', '2026-01-01T00:00:00Z')",
+                "VALUES (2, 2, 'demo', '33333333333333333333333333333333', '2026-01-01T00:00:00Z')",
                 "UPDATE crm_meta SET mode = 'real'",
-                "UPDATE crm_meta SET db_id = 'forged'",
+                "UPDATE crm_meta SET db_id = '44444444444444444444444444444444'",
                 "UPDATE crm_meta SET created_at = '2020-01-01T00:00:00Z'",
                 "DELETE FROM crm_meta",
             ):
@@ -1194,6 +1254,15 @@ class CrmCliTest(unittest.TestCase):
             code, st, _ = self.run_crm("status", db_path=db_file)
             self.assertEqual(code, 0, f"{label} status failed: {st}")
             self.assertEqual(st["data"]["kind"], expected_kind, f"{label}: {st}")
+            if expected_kind == "damaged":
+                for field in ("mode", "schema_version", "db_id", "contacts", "notes", "followups", "audit_entries", "expect_mode_ok"):
+                    self.assertIsNone(st["data"][field], f"{label}: expected {field}=None, got {st['data']}")
+            elif expected_kind == "newer":
+                self.assertIsNotNone(st["data"]["mode"], f"{label}: {st}")
+                self.assertIsNotNone(st["data"]["schema_version"], f"{label}: {st}")
+                self.assertIsNotNone(st["data"]["db_id"], f"{label}: {st}")
+                for field in ("contacts", "notes", "followups", "audit_entries"):
+                    self.assertIsNone(st["data"][field], f"{label}: expected {field}=None, got {st['data']}")
             self.assertEqual(Path(db_file).read_bytes(), before, f"{label}: status modified bytes")
 
             for argv in (("contact", "list"), ("init",), ("reset", "--yes", "--actor", "ops")):
@@ -1216,12 +1285,17 @@ class CrmCliTest(unittest.TestCase):
         conn.close()
         assert_fixture_refused(zero_meta, "damaged", "zero-row crm_meta")
 
-        # 2. Wrong-typed crm_meta (text schema_version, int mode, blob db_id, id=2) -> damaged.
+        # 2. Wrong-typed crm_meta and non-32-hex db_id -> damaged.
+        valid_id = "a" * 32
         for idx, (vals, desc) in enumerate((
-            ("(1, '2', 'demo', 'abc', '2026-01-01T00:00:00Z')", "text schema_version"),
-            ("(1, 2, 123, 'abc', '2026-01-01T00:00:00Z')", "int mode"),
+            (f"(1, '2', 'demo', '{valid_id}', '2026-01-01T00:00:00Z')", "text schema_version"),
+            (f"(1, 2, 123, '{valid_id}', '2026-01-01T00:00:00Z')", "int mode"),
             ("(1, 2, 'demo', X'0102', '2026-01-01T00:00:00Z')", "blob db_id"),
-            ("(2, 2, 'demo', 'abc', '2026-01-01T00:00:00Z')", "id=2"),
+            (f"(2, 2, 'demo', '{valid_id}', '2026-01-01T00:00:00Z')", "id=2"),
+            ("(1, 2, 'demo', '0123456789abcdef:123456789abcdef', '2026-01-01T00:00:00Z')", "colon db_id"),
+            (f"(1, 2, 'demo', '{'A' * 32}', '2026-01-01T00:00:00Z')", "uppercase db_id"),
+            ("(1, 2, 'demo', '12345678-1234-4123-8123-123456789abc', '2026-01-01T00:00:00Z')", "hyphenated uuid db_id"),
+            ("(1, 2, 'demo', 'short', '2026-01-01T00:00:00Z')", "short db_id"),
         )):
             wt_db = os.path.join(self.tmpdir.name, f"wrong_type_{idx}.db")
             self.init_db(db_path=wt_db)
@@ -1273,6 +1347,15 @@ class CrmCliTest(unittest.TestCase):
         conn.close()
         assert_fixture_refused(extra_tbl, "damaged", "extra foreign table")
 
+        # 3c2. Lookalike table sqlitex_shadow referencing contacts -> damaged (no LIKE '_' wildcard hole).
+        lookalike_tbl = os.path.join(self.tmpdir.name, "lookalike_table.db")
+        self.init_db(db_path=lookalike_tbl)
+        conn = sqlite3.connect(lookalike_tbl)
+        conn.execute("CREATE TABLE sqlitex_shadow (id INTEGER PRIMARY KEY, contact_id INTEGER REFERENCES contacts(id))")
+        conn.commit()
+        conn.close()
+        assert_fixture_refused(lookalike_tbl, "damaged", "lookalike sqlitex_shadow table")
+
         # 3d. Hash columns on audit_entries without crm_meta -> damaged (not legacy_v1).
         hash_no_meta = os.path.join(self.tmpdir.name, "hash_no_meta.db")
         self._create_legacy_v1_db(hash_no_meta)
@@ -1310,14 +1393,14 @@ class CrmCliTest(unittest.TestCase):
         conn.execute(
             "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
         )
-        conn.execute("INSERT INTO crm_meta VALUES (1, 2, 'staging', 'abc-1', '2026-01-01T00:00:00Z')")
+        conn.execute(f"INSERT INTO crm_meta VALUES (1, 2, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z')")
         conn.commit()
         conn.close()
         assert_fixture_refused(unk_mode_db, "newer", "unknown mode staging")
 
     def test_expect_mode_rules_and_precedence(self) -> None:
         # On absent DB: init/reset check mode about to be created; invalid values refused.
-        for env_val in ("real", "bogus", ""):
+        for env_val in ("real", "bogus", "   "):
             for argv in (("init",), ("reset", "--yes", "--actor", "ops")):
                 code, err, _ = self.run_crm(*argv, env_extra={"AGENT_CRM_EXPECT_MODE": env_val})
                 self.assertEqual(code, 1, f"argv={argv} expect={env_val!r}")
@@ -1329,14 +1412,30 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 1)
         self.assertEqual(err["error"]["code"], "db_error")
 
-        # Matching EXPECT_MODE=demo allows init.
-        code, res, _ = self.run_crm("init", env_extra={"AGENT_CRM_EXPECT_MODE": "demo"})
+        # Empty AGENT_CRM_EXPECT_MODE counts as unset on create and on existing DB.
+        code, res, _ = self.run_crm("init", env_extra={"AGENT_CRM_EXPECT_MODE": ""})
+        self.assertEqual(code, 0)
+        self.assertEqual(res["mode"], "demo")
+        self.assertTrue(res["data"]["created"])
+
+        for argv in (
+            ("contact", "list"),
+            ("init",),
+            ("reset", "--yes", "--actor", "ops"),
+        ):
+            code, res, _ = self.run_crm(*argv, env_extra={"AGENT_CRM_EXPECT_MODE": ""})
+            self.assertEqual(code, 0, f"empty expect_mode failed for argv={argv}: {res}")
+            self.assertEqual(res["mode"], "demo")
+
+        # Matching EXPECT_MODE=demo allows init on a fresh absent path.
+        fresh_db = os.path.join(self.tmpdir.name, "expect_demo_fresh.db")
+        code, res, _ = self.run_crm("init", db_path=fresh_db, env_extra={"AGENT_CRM_EXPECT_MODE": "demo"})
         self.assertEqual(code, 0)
         self.assertEqual(res["mode"], "demo")
         self.assertTrue(res["data"]["created"])
 
         # Existing demo DB with mismatch or invalid value -> refused.
-        for env_val in ("real", "bogus", ""):
+        for env_val in ("real", "bogus", "   "):
             for argv in (
                 ("contact", "list"),
                 ("init",),
@@ -1372,7 +1471,7 @@ class CrmCliTest(unittest.TestCase):
 
         def fail_after_drops(conn, mode, db_id):
             remaining = conn.execute(
-                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%'"
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND substr(name,1,7) <> 'sqlite_'"
             ).fetchone()[0]
             drops_observed.append(remaining)
             raise RuntimeError("simulated crash after drops")
@@ -1409,7 +1508,7 @@ class CrmCliTest(unittest.TestCase):
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute(
                     "INSERT OR REPLACE INTO crm_meta (id, schema_version, mode, db_id, created_at) "
-                    "VALUES (1, 2, 'real', 'forged', '2026-01-01T00:00:00Z')"
+                    "VALUES (1, 2, 'real', '55555555555555555555555555555555', '2026-01-01T00:00:00Z')"
                 )
             with self.assertRaises(sqlite3.IntegrityError):
                 conn.execute("DELETE FROM crm_meta")
