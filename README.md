@@ -51,9 +51,9 @@ Pass `--actor` after the subcommand on write commands, not before the subcommand
 
 | Command | Arguments and defaults | Notes |
 | --- | --- | --- |
-| `init` | None | Creates a schema v2 `demo` database from `demo.json` if absent or zero bytes. Leaves an existing database untouched and keeps its existing mode. |
-| `status` | None | Inspects a database path and never creates a database file (`mode=ro`, retrying `mode=rw` on a regular file for hot-journal or WAL recovery; opening a WAL database may create SQLite `-wal`/`-shm` sidecars, and the `mode=rw` retry rolls back a hot journal). Answers for every file kind it can open; a path that is not a readable regular file is `db_error`. Reports `kind`, `mode`, `schema_version`, `db_id`, table counts, and `expect_mode_ok`. Exempt from `AGENT_CRM_EXPECT_MODE` refusal. |
-| `reset` | `--yes` (required), `--actor <name>` | Allowed only for absent, `demo`, or legacy v1 databases (`refused` for `real` databases). Rebuilds schema v2 in one transaction, reloads `demo.json`, and writes one `reset` audit entry. |
+| `init` | None | Creates a schema v3 `demo` database from `demo.json` if absent or zero bytes. Leaves an existing database untouched and keeps its existing mode. |
+| `status` | None | Inspects a database path and never creates a database file (`mode=ro`, retrying `mode=rw` on a regular file for hot-journal or WAL recovery; opening a WAL database may create SQLite `-wal`/`-shm` sidecars, and the `mode=rw` retry rolls back a hot journal). Answers for every file kind it can open; a path that is not a readable regular file is `db_error`. Reports `kind`, `mode`, `schema_version`, `db_id`, `head_hash` (for `current` only, `null` otherwise), table counts, and `expect_mode_ok`. Exempt from `AGENT_CRM_EXPECT_MODE` refusal. |
+| `reset` | `--yes` (required), `--actor <name>` | Allowed only for absent, `demo`, legacy v1, or older `demo` databases (`refused` for `real` databases). Rebuilds schema v3 in one transaction with a new `db_id` and new audit chain, reloads `demo.json`, and writes one `reset` audit entry. |
 | `contact add` | `--kind` (`person` or `organization`, required), `--name` (required), `--email` (optional, default `null`), `--actor` | Duplicates are allowed. `id` is the only identity. |
 | `contact list` | `--name <substring>` (optional, case-insensitive substring match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns contacts ordered by `id` ascending. No pagination in v1. |
 | `contact show <id>` | Positional `<id>` (required) | Returns contact, notes (`id` ascending), and follow-ups (`due_at` then `id` ascending). |
@@ -82,7 +82,7 @@ The database stores four record types. All timestamps use UTC ISO 8601 format (`
 | `contact` | `id` integer, `kind` `"person"` or `"organization"`, `name` string, `email` string or `null`, `created_at` string |
 | `note` | `id` integer, `contact_id` integer, `channel` `"note"`, `"call"`, `"email"`, or `"meeting"`, `body` string, `created_at` string |
 | `followup` | `id` integer, `contact_id` integer, `summary` string, `due_at` string, `status` `"open"` or `"closed"`, `created_at` string, `closed_at` string or `null` |
-| `audit_entry` | `id` integer, `actor` string, `action` string, `entity_type` `"contact"`, `"note"`, `"followup"`, or `"database"`, `entity_id` integer or `null`, `changes` object, `created_at` string |
+| `audit_entry` | `id` integer (or `null` if undecodable), `actor` string (or `null`), `action` string (or `null`), `entity_type` `"contact"`, `"note"`, `"followup"`, or `"database"` (or `null`), `entity_id` integer or `null`, `changes` object or `null`, `created_at` string (or `null`), `undecodable` boolean |
 
 Each item in `followup.due` includes all `followup` fields plus an embedded `contact` object with `id`, `kind`, and `name`.
 
@@ -105,7 +105,7 @@ On success, the process exits `0`, sets `ok` to `true`, includes a top-level `mo
 Each command returns fixed keys inside `data`:
 
 - `init` returns `db_path` (string), `created` (boolean), and integer row counts `contacts`, `notes`, `followups`, and `audit_entries`.
-- `status` returns `db_path` (string), `kind` (`"absent"`, `"legacy_v1"`, `"current"`, `"older"`, `"newer"`, `"damaged"`, or `"foreign"`), `mode` (string or `null`), `schema_version` (integer or `null`), `db_id` (string or `null`), table counts `contacts`, `notes`, `followups`, and `audit_entries` (integers or `null`), and `expect_mode_ok` (boolean or `null` when `mode` is `null`).
+- `status` returns `db_path` (string), `kind` (`"absent"`, `"legacy_v1"`, `"current"`, `"older"`, `"newer"`, `"damaged"`, or `"foreign"`), `mode` (string or `null`), `schema_version` (integer or `null`), `db_id` (string or `null`), `head_hash` (64-char hex string for `current` — genesis hash when the chain is empty — or `null` otherwise), table counts `contacts`, `notes`, `followups`, and `audit_entries` (integers or `null`), and `expect_mode_ok` (boolean or `null` when `mode` is `null`).
 - `reset` returns `db_path` (string), integer row counts `contacts`, `notes`, `followups`, and `audit_entries`, and `audit_id` (integer).
 - `contact.add` returns `contact` and `audit_id`.
 - `contact.list` returns `contacts`.
@@ -139,9 +139,16 @@ When multiple errors apply, checks run in this order:
 
 ## Audit trail
 
-Write commands append one `audit_entry` whose `action` is `contact.add`, `note.add`, `followup.add`, `followup.close`, or `reset`. `./crm init` seeds `demo.json` with zero audit entries. The actor is a self-asserted string and the SQLite file is user-writable, so the audit trail provides attribution by convention and is not tamper-evident.
+Write commands append one `audit_entry` whose `action` is `contact.add`, `note.add`, `followup.add`, `followup.close`, or `reset`. `./crm init` seeds `demo.json` with zero audit entries; `./crm reset --yes` starts a new chain with a new `db_id` and records `reset` as entry `1`.
 
-`audit` has no pagination in v1, so entries older than the latest 500 are not reachable from the CLI. Read the 20 most recent entries, or filter with `--by` and `--limit` up to 500:
+Schema v3 protects `audit_entries` with SQLite triggers and a SHA-256 hash chain:
+
+- SQLite triggers block `UPDATE` and `DELETE` on `audit_entries` (`audit_entries is append-only`) and block `INSERT` (including `INSERT OR REPLACE` and omitted IDs) unless `id = max(id) + 1` and `prev_hash` matches the current tail row's `hash`.
+- Each row stores `changes_hash` (`sha256` of the exact stored `changes` text), `prev_hash` (the genesis hash `sha256("agent-crm-audit/1|" + db_id + "|" + mode)` for row `1`, or the previous row's `hash`), and `hash` (`sha256` of `json.dumps(["agent-crm-audit/1", id, actor, action, entity_type, entity_id, changes_hash, created_at, prev_hash])` with default ASCII escaping). All three hash columns are `NOT NULL` with no default and `CHECK (typeof(col) = 'text')`.
+- `./crm status` reports `head_hash` for `current` databases (the genesis hash when `audit_entries` is empty) and `null` otherwise, without verifying the chain.
+- The actor stays self-declared, and anyone who can write the SQLite file can drop triggers (which marks the file `damaged` for `crm`); full CLI chain verification (`verify-audit`) is planned for the next phase.
+
+`audit` decodes each row strictly as UTF-8 and JSON and reports any undecodable field (such as invalid UTF-8 bytes, a BLOB column, or corrupted JSON in `changes`) as `null` with `"undecodable": true` instead of failing the listing. `audit` has no pagination, so entries older than the latest 500 are not reachable from the CLI. Read the 20 most recent entries, or filter with `--by` and `--limit` up to 500:
 
 ```sh
 ./crm audit
@@ -151,22 +158,22 @@ Write commands append one `audit_entry` whose `action` is `contact.add`, `note.a
 An `audit` call returns entries in this shape:
 
 ```json
-{"ok": true, "command": "audit", "mode": "demo", "data": {"entries": [{"id": 1, "actor": "outreach-agent", "action": "contact.add", "entity_type": "contact", "entity_id": 3, "changes": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "created_at": "2026-12-07T15:00:00Z"}]}}
+{"ok": true, "command": "audit", "mode": "demo", "data": {"entries": [{"id": 1, "actor": "outreach-agent", "action": "contact.add", "entity_type": "contact", "entity_id": 3, "changes": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "created_at": "2026-12-07T15:00:00Z", "undecodable": false}]}}
 ```
 
 ## Storage and reset
 
 By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/` and `*.db`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. `init` and `reset` create missing parent directories for the database path. Do not store real personal data in v1.
 
-A zero-byte database file counts as absent. Schema v2 stores `schema_version` (`2`), `mode` (`demo` or `real`), `db_id` (32 lowercase hex characters), and `created_at` in `crm_meta`, protected by SQLite triggers that block inserting a second row (including `INSERT OR REPLACE`), changing `mode`/`db_id`/`id`/`created_at`, or deleting the row.
+A zero-byte database file counts as absent. Schema v3 stores `schema_version` (`3`), `mode` (`demo` or `real`), `db_id` (32 lowercase hex characters), and `created_at` in `crm_meta`, protected by SQLite triggers that block inserting a second row (including `INSERT OR REPLACE`), changing `mode`/`db_id`/`id`/`created_at`, or deleting the row, plus append-only hash-chain triggers on `audit_entries`.
 
 Set `AGENT_CRM_EXPECT_MODE` to `demo` or `real` to require that the target database matches that mode. An empty `AGENT_CRM_EXPECT_MODE` counts as unset. On commands that create a database (`init` or `reset` on an absent file, or `reset` on a legacy v1 file), the check compares against the mode about to be created (`demo`). A mismatch or any non-empty value other than `demo` or `real` returns `refused` (exit `1`) without modifying or creating the file. `status` is exempt from `AGENT_CRM_EXPECT_MODE` refusal and reports `expect_mode_ok` instead (`null` when `mode` is `null`).
 
-Commands other than `init`, `reset`, and `status` require a current schema v2 `agent-crm` database and fail closed with `db_error` when the file is absent, foreign, legacy v1, older, newer, unknown-mode, or damaged (for example, missing or extra schema objects, zero-row or wrong-typed `crm_meta`, invalid `db_id`, or `schema_version` disagreeing with the objects present). Legacy v1 files return `db_error` with a hint to run `./crm reset --yes`; newer and unknown-mode files tell you to upgrade `crm`; damaged and foreign files fail closed without modification.
+Commands other than `init`, `reset`, and `status` require a current schema v3 `agent-crm` database and fail closed with `db_error` when the file is absent, foreign, legacy v1, older (such as schema v2), newer, unknown-mode, or damaged (for example, missing or extra schema objects, missing audit or meta triggers, zero-row or wrong-typed `crm_meta`, invalid `db_id`, or `schema_version` disagreeing with the objects present). Legacy v1 and older `demo` files return `db_error` with a hint to run `./crm reset --yes`; older `real` files return `db_error` noting migration is needed (never resettable); newer and unknown-mode files tell you to upgrade `crm`; damaged and foreign files fail closed without modification.
 
-`./crm status` opens an existing file read-only (`file://...?mode=ro`), retrying once with `mode=rw` on a regular file if needed to recover a hot journal or open a WAL file. It never creates a database file; opening a WAL database may create SQLite `-wal`/`-shm` sidecars, and the `mode=rw` retry rolls back a hot journal. It answers for every file kind it can open (`absent`, `legacy_v1`, `current`, `older`, `newer`, `damaged`, `foreign`); a path that is not a readable regular file is `db_error`. For kinds other than `current`, `older`, and `newer`, `mode`, `schema_version`, and `db_id` are `null`; counts are reported for `current` and `legacy_v1` and `null` otherwise; `expect_mode_ok` is `null` when `mode` is `null`.
+`./crm status` opens an existing file read-only (`file://...?mode=ro`), retrying once with `mode=rw` on a regular file if needed to recover a hot journal or open a WAL file. It never creates a database file; opening a WAL database may create SQLite `-wal`/`-shm` sidecars, and the `mode=rw` retry rolls back a hot journal. It answers for every file kind it can open (`absent`, `legacy_v1`, `current`, `older`, `newer`, `damaged`, `foreign`); a path that is not a readable regular file is `db_error`. For kinds other than `current`, `older`, and `newer`, `mode`, `schema_version`, and `db_id` are `null`; `head_hash` is reported for `current` only (genesis hash when empty) and `null` otherwise; counts are reported for `current` and `legacy_v1` and `null` otherwise; `expect_mode_ok` is `null` when `mode` is `null`.
 
-`./crm reset` is allowed only on an absent, `demo`, or legacy v1 database (and older `demo` databases). On a `real` database it returns `refused` (exit `1`) before any DDL with the file bytes unchanged; on foreign, damaged, newer, or unknown-mode files it returns `db_error` unchanged. When allowed, `reset` runs inside one `BEGIN IMMEDIATE` transaction, refuses unknown objects, drops tables children first, recreates schema v2 in `demo` mode with a new `db_id`, loads `demo.json`, and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
+`./crm reset` is allowed only on an absent, `demo`, legacy v1, or older `demo` database. On a `real` database it returns `refused` (exit `1`) before any DDL with the file bytes unchanged; on foreign, damaged, newer, or unknown-mode files it returns `db_error` unchanged. When allowed, `reset` runs inside one `BEGIN IMMEDIATE` transaction, refuses unknown objects, drops tables children first, recreates schema v3 in `demo` mode with a new `db_id` and new audit chain, loads `demo.json`, and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
 
 ```sh
 ./crm reset --yes --actor "triage-agent"
