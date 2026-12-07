@@ -56,7 +56,8 @@ class DbInfo:                 # parsed once from crm_meta, at the boundary
     schema_version: int
     db_id: str
 
-def classify(conn) -> FileKind     # read-only; for writes, run on the same connection inside the transaction
+def classify(conn) -> FileKind     # never returns 'absent': open_db decides absent from os.stat first (zero bytes counts)
+                                   # read-only; for writes, run on the same connection inside the transaction
                                    # manifest per schema version by object name + type (not SQL text)
 def outside_repo(path) -> bool     # absolute + samefile walk on lexical and resolved nearest existing ancestor
 def open_db(target: Target, write: bool) -> ContextManager[Tuple[Connection, DbInfo]]
@@ -78,7 +79,7 @@ def verify_chain(rows, genesis: str) -> ChainResult     # pure; never raises
 | `damaged` (anything else with crm objects: hash columns without `crm_meta`, `crm_meta` with zero rows or wrong types, `schema_version` disagreeing with the objects present) | `db_error`, no hint, `reset` refuses | same |
 | `foreign` (non-SQLite, or SQLite without crm tables) | `db_error`, file untouched | same |
 
-`status` answers for every kind, with a `kind` field, so the CLI never goes silent when a file is damaged.
+`status` is the exception to every `db_error` and `refused` in this table: it answers for every kind with a `kind` field, so the CLI never goes silent when a file is damaged. For `absent` and `foreign`, `mode`, `schema_version`, `db_id`, the counts and `head_hash` are null.
 
 Mode has exactly one owner, `crm_meta.mode`. A missing `crm_meta` never means demo unless the file is exactly the v1 object set. `classify` keeps the manifest of known objects, and every command goes through it.
 
@@ -88,14 +89,14 @@ Mode has exactly one owner, `crm_meta.mode`. A missing `crm_meta` never means de
 | --- | --- |
 | every command | Success responses add a top-level `"mode"`. If `AGENT_CRM_EXPECT_MODE` is set and differs from the file's mode, the command returns `refused`. When `init` or `reset` would create a file, the check compares against the mode about to be created. A value other than `demo` or `real` is always `refused`. `status` is exempt and returns `expect_mode_ok`. The verify harness and `tests/test_crm.py` clear this variable. This catches the reverse mistake: real contacts written into the demo DB because `AGENT_CRM_DB` was forgotten. |
 | `init [--mode demo\|real]` | Without `--mode`, an existing DB keeps its mode and a new one is demo. `--mode real` requires `path_ok_for_real`, otherwise `refused`. A real init writes an empty schema with no seed. It pre-creates the file with `os.open(O_CREAT|O_EXCL, 0o600)` (a zero-byte file counts as absent) and creates new parent directories `0700`. Asking an existing DB for the other mode returns `refused`. |
-| `status` (new, read) | Opens the file read-only (`file:<percent-encoded path>?mode=ro`), so it never creates one. Returns `kind`, and `db_path`, `mode`, `schema_version`, `db_id`, counts, `head_hash` (the genesis hash when the chain is empty), and `path_ok`. It answers even when the path rule fails, so an agent can see why it was refused. It does not verify the chain. |
+| `status` (new, read) | Opens the file read-only (`file:<percent-encoded path>?mode=ro`), so it never creates one. Returns `kind`, `expect_mode_ok`, and `db_path`, `mode`, `schema_version`, `db_id`, counts, `head_hash` (the genesis hash when the chain is empty), and `path_ok`. It answers even when the path rule fails, so an agent can see why it was refused. It does not verify the chain. |
 | `reset --yes` | Allowed only when the mode is exactly `demo` (or `legacy_v1`), otherwise `refused` before any DDL. Runs as one `BEGIN IMMEDIATE`: refuse if `sqlite_master` has objects outside the manifest; drop tables children first; run `create_schema('demo', new db_id)`; seed; append the `reset` row as the first entry of a new chain. |
-| `verify-audit [--anchor-file PATH [--anchor-new]]` (new; reads the DB, writes only the anchor file) | Recomputes the chain from the genesis hash over the stored `prev_hash` values. It continues past a break, using the stored `hash` as the next `prev`, and returns `entries`, `head_hash`, `redacted`, `bad_ids` (at most 100) and `first_bad_id`. A chain counts as intact when `bad_ids` is empty. Anchor lines are `db_id:N:H:B`, where B is the bad-id count at that time. Every line must hold as a prefix: entry N exists, has hash H, and at most B bad ids fall at or before N. `0:<genesis>` is valid for an empty chain. After a pass, the current line is appended. A missing anchor file is `invalid_args` unless `--anchor-new` is given. A line with another `db_id` is `refused`. A malformed line is `audit_broken` with reason `anchor_malformed` and its line number. For a real DB, the anchor path must satisfy `outside_repo`. Failures return `audit_broken` with `error.details`: `{reason: hash_mismatch\|link_mismatch\|id_gap\|type_error, first_bad_id, bad_ids}` for the chain, or `{reason: anchor_mismatch\|anchor_beyond_tail\|anchor_malformed, anchor_entries, line}` for anchors. |
+| `verify-audit [--anchor-file PATH [--anchor-new]]` (new; reads the DB, writes only the anchor file) | Recomputes the chain from the genesis hash over the stored `prev_hash` values. It continues past a break, using the stored `hash` as the next `prev`, and returns `entries`, `head_hash`, `redacted`, `bad_ids` (at most 100) and `first_bad_id`. A chain counts as intact when `bad_ids` is empty. Anchor lines are `db_id:N:H:B:R`, where B is the bad-id count and R the redacted count at that time. Every line must also satisfy: redacted count at or before N is at most R. Every line must hold as a prefix: entry N exists, has hash H, and at most B bad ids fall at or before N. `0:<genesis>` is valid for an empty chain. The current line is appended whenever every existing anchor line holds, even when the response is `audit_broken` because of a known bad row. B then carries the known bad-id count forward, and a new break shows as more bad ids than B. A missing anchor file is `invalid_args` unless `--anchor-new` is given. A line with another `db_id` is `refused`. A malformed line is `audit_broken` with reason `anchor_malformed` and its line number. For a real DB, the anchor path must satisfy `outside_repo`. Failures return `audit_broken` with `error.details`: `{reason: hash_mismatch\|link_mismatch\|id_gap\|type_error, first_bad_id, bad_ids}` for the chain, or `{reason: anchor_mismatch\|anchor_beyond_tail\|anchor_malformed, anchor_entries, line}` for anchors. |
 | `backup --out <path>` (new, read) | Claims `--out` with `O_CREAT\|O_EXCL`, so an existing file or a dangling symlink is refused. Copies with `sqlite3.Connection.backup`, then sets the file read-only (`0400`). A real DB's backup must satisfy `outside_repo(--out)`. Removes the partial file on failure. Returns the path, mode, `db_id`, counts, and `head_hash` and `chain_ok` read from the destination. A broken chain is still backed up and reported. To restore: copy the backup to a new path, `chmod 600` it, and point `AGENT_CRM_DB` at it. There is no restore command. After a restore to an earlier state, start a new anchor file and keep the old one. The copy keeps the source `db_id`, because `db_id` names a lineage, not a file. |
 
 ### Errors
 
-- New codes: `refused` (exit 1) for a mode, path or expect-mode rule, and `audit_broken` (exit 1, from `verify-audit` only).
+- New codes: `refused` (exit 1) for a mode, path, expect-mode or anchor-`db_id` rule, and `audit_broken` (exit 1, from `verify-audit` only).
 - Precedence: `invalid_args`, then `missing_actor`, then `db_error`, then `refused`, then `not_found` / `already_closed`.
 - `init --mode real` without an explicit absolute `AGENT_CRM_DB` is `refused`, not `invalid_args`, because it is an environment fault, not a syntax fault.
 - `error.details` is optional and appears only on `audit_broken`. The envelope is otherwise unchanged.
@@ -106,9 +107,9 @@ Mode has exactly one owner, `crm_meta.mode`. A missing `crm_meta` never means de
 - `changes_hash` is a stored column: `sha256(changes_text)` of the exact stored TEXT, which is never parsed.
 - Row: `sha256(json.dumps(["agent-crm-audit/1", id, actor, action, entity_type, entity_id, changes_hash, created_at, prev_hash]))` with default `json.dumps` settings (ASCII escapes).
 - The verifier also checks `sha256(changes) == changes_hash`, unless `changes` equals the tombstone literal `{"redacted":true}`, in which case it counts the row as `redacted`.
-  - A duplicate-key rewrite changes the hash (P7).
+  - A duplicate-key rewrite is caught by the `changes_hash` comparison. P7 showed it changes the digest.
   - A payload can later be replaced by the tombstone, and the chain still verifies. The redaction tooling itself is out of scope.
-- `verify_chain` reads rows with `text_factory = bytes` and decodes strictly per row inside its try block. A BLOB, invalid UTF-8 (`CAST(X'ff' AS TEXT)` passes the CHECK but fails decoding), a wrong type, or any per-row exception is a `type_error` at that id, never a crash or `db_error`.
+- The caller fetches chain rows with `text_factory = bytes`, and the pure `verify_chain` decodes strictly per row inside its try block. The `audit` listing uses the same per-row decoding and reports undecodable fields as `null` with an `undecodable` flag. A BLOB, invalid UTF-8 (`CAST(X'ff' AS TEXT)` passes the CHECK but fails decoding), a wrong type, or any per-row exception is a `type_error` at that id, never a crash or `db_error`.
 - `append_audit` reads the head inside `BEGIN IMMEDIATE` and inserts with an explicit id. The insert trigger enforces id and linkage for every client, but cannot check `hash`. A client can still append a linked row with a garbage hash. That shows up as one bad id, and because the verifier continues past it, it does not mask later tampering.
 
 ### Schema versions
@@ -116,7 +117,7 @@ Mode has exactly one owner, `crm_meta.mode`. A missing `crm_meta` never means de
 | Version | Introduced in | Contents |
 | --- | --- | --- |
 | 1 | v1, today | four tables |
-| 2 | R1 | `crm_meta` with the final mode CHECK, `db_id`, meta triggers. v2 gives no protection against v1 code: main's `reset` succeeds on a v2 file. That is acceptable because no CLI can create a real DB before R4, which lands after v3. |
+| 2 | R1 | `crm_meta` with the final mode CHECK, `db_id`, meta triggers. v2 gives no protection against v1 code: main's `reset` succeeds on a v2 file. That is acceptable because no CLI can create a real DB before R4, and the plan makes R4 depend on R2 (v3). |
 | 3 | R2 | `changes_hash`, `prev_hash` and `hash` with type CHECKs, audit triggers. v1 code's `DELETE` is blocked here. |
 
 Every PR that changes DDL bumps the version. R3–R6 change no DDL. No migration code ships in this stage: older demo files are reset, and there are no older real files. P1 showed an in-place migration works, for when one is needed.
@@ -145,7 +146,7 @@ P1–P4: Neon wrote and ran them on Python 3.9.6 (SQLite 3.54.0) and 3.15.2 (SQL
 | P2 | Demo reset by `os.replace` vs one transaction, against a writer doing 200 transactions | `os.replace`: 3–5 commits returned OK and were then lost, plus "readonly database" errors. A forced probe lost the write every time. One transaction: 0 errors, 0 lost; a crash after `DROP TRIGGER` left the triggers intact 10/10. | Reset is one transaction. |
 | P3 | What the chain detects | Edits, a deleted middle row, a forged insert and swapped ids were each caught at the exact first bad id. A truncated tail and a full rewrite were caught only against an external `(count, head)` anchor. | Anchor file, as a prefix check. |
 | P4 | `Connection.backup` during 500 writes | Every snapshot was consistent with a valid chain, the mode was preserved, 0 writer errors. A 10k-contact DB took 8–11 ms. | `backup` uses the backup API. |
-| P5–P7 | Reset as designed, the insert triggers, hash v3 | See below. | Adopted as designed. |
+| P5–P7 | Reset as designed, the insert triggers, hash v3 | See below. | Adopted. `changes_hash`, the tombstone and continue-past are not prototyped. |
 
 ### P5–P7 results
 
@@ -155,7 +156,7 @@ Neon wrote these scripts. I ran them myself on 3.9.6 and 3.15.2 and got identica
 - **P6, triggers.** Blocked: `INSERT OR REPLACE` into `crm_meta`, a second `crm_meta` row, `INSERT OR REPLACE` over audit id 1, id = max+2, a wrong `prev_hash`, an omitted id, `UPDATE` of mode or `db_id`, `DELETE` from `crm_meta`, and `UPDATE`/`DELETE` on `audit_entries`. Allowed: a valid append and a `schema_version` update. `DROP TABLE crm_meta` is allowed because SQLite has no DDL triggers, which is why `classify` treats such a file as `damaged`. Two processes appending 200 rows each with explicit ids: 400 rows, 0 errors, 0 chain breaks.
 - **P7, hash v3.** The fixed vector hashes identically on both Pythons (genesis `a159dd54…`, row `e9b42b44…`). A duplicate-key rewrite now breaks at id 1, where hashing the parsed object was fooled. A stored `\ud800` escape and a stored `NaN` hash as text: valid rows, no crash (the parsed version crashed with `UnicodeEncodeError`). A BLOB actor gives a `type_error` break at id 2, not an exception.
 
-Settled: reset as one drop-and-create transaction is safe under concurrency and crashes. The insert triggers close the `INSERT OR REPLACE` hole. Stored-text hashing is portable and never crashes the verifier.
+Settled: reset as one drop-and-create transaction is safe under concurrency and crashes. The insert triggers close the `INSERT OR REPLACE` hole. Stored-text hashing is portable and did not crash the verifier on any P7 input. Not prototyped, and covered by R2/R3 tests instead: the `changes_hash` column, the tombstone, continuing past a break, and bytes decoding.
 
 ## Claude's objections and resolutions
 
@@ -184,6 +185,15 @@ Round 2 (24 of 27 resolved, 3 partly, 13 new findings: 1 blocker, 6 major, 6 min
 - **N12:** R4 file-mode and case steps.
 - **N13:** wording fixes.
 
+Round 3 (14 of 16 resolved; 2 majors, 3 minors, nits). All are fixed in this text:
+- **F1:** anchors are appended whenever the existing anchors hold, so B carries forward.
+- **F2:** R4 depends on R2.
+- **F3:** `absent` is decided by `os.stat`.
+- **F4:** `status` overrides the table.
+- **F5:** tamper steps recreate the triggers.
+- **F6:** the redacted count is in the anchor, and listed under Does not guarantee.
+- **F7:** stale sentences fixed.
+
 ## Does not guarantee (this stage)
 
 - Detecting a full chain rewrite or a truncated tail without an anchor recorded outside the DB.
@@ -193,5 +203,6 @@ Round 2 (24 of 27 resolved, 3 partly, 13 new findings: 1 blocker, 6 major, 6 min
 - Isolation between clones. "Inside the repo" means inside the checkout that runs `crm`, so another clone or worktree counts as outside.
 - Showing every attested entry: `verify-audit` checks all entries, but `audit` shows at most 500 with no pagination.
 - Anchor-file integrity: the same user who can rewrite the DB can truncate the anchor file.
+- Detecting a tombstone added after the last anchor. Anyone who drops the update trigger can tombstone a payload. Before the next anchor it shows only as a higher `redacted` count. After an anchor it breaks the `R` check.
 - Case-variant path checks on case-sensitive volumes, where that step is recorded as skipped.
 - Encryption at rest.

@@ -8,7 +8,7 @@ Design: [design-real-data-and-audit.md](design-real-data-and-audit.md). Nothing 
 R1 schema v2 ──> R2 append-only + chain ──> R3 verify-audit ──> R4 real mode ──> R5 backup ──> R6 real-data docs
 ```
 
-The PRs land strictly in order. R1–R5 all edit `crm`, `README.md`, `tests/test_crm.py` and the verify skill, so parallel branches would only conflict. R4 depends on R1 in logic and could move up if R2 or R3 stalls.
+The PRs land strictly in order. R1–R5 all edit `crm`, `README.md`, `tests/test_crm.py` and the verify skill, so parallel branches would only conflict. R4 must not move ahead of R2: a real DB at v2 has no protection against v1 code (see the design's schema versions).
 
 The bar for every PR:
 
@@ -60,12 +60,12 @@ The bar for every PR:
 
 - [ ] Depends on: R2.
 - [ ] Files: `crm`, `README.md`, `tests/test_crm.py`, `features/audit-trail.md`, `verify-loop.sh`, `mutation-check.sh`.
-- [ ] Change: add the `verify-audit [--anchor-file PATH [--anchor-new]]` command, the `audit_broken` code and `error.details`, with the anchor semantics exactly as in the design: `db_id:N:H:B` lines, prefix check, `0:<genesis>`, a missing file is `invalid_args` without `--anchor-new`, a foreign `db_id` is `refused`, a malformed line is `anchor_malformed`, and `outside_repo` applies for real DBs.
+- [ ] Change: add the `verify-audit [--anchor-file PATH [--anchor-new]]` command, the `audit_broken` code and `error.details`, with the anchor semantics exactly as in the design: `db_id:N:H:B:R` lines, appended whenever the existing anchors hold, prefix check, `0:<genesis>`, a missing file is `invalid_args` without `--anchor-new`, a foreign `db_id` is `refused`, a malformed line is `anchor_malformed`, and `outside_repo` applies for real DBs.
 - [ ] Result: on a clean DB, `verify-audit` returns `entries` and `head_hash`. With an anchor file recorded earlier and new writes since, it still passes. After tampering it returns `audit_broken` with `details.first_bad_id`.
 - [ ] Verification, unit: the P3 tamper matrix. Edit, delete-middle, forged insert and id swap are caught without an anchor. A truncated tail and a full rewrite are caught only with the anchor file.
 - [ ] Verification, live: loop steps:
   - `audit.verify_clean`;
-  - `audit.verify_edit`: drop the trigger in a temp copy, edit row 1, recreate the trigger so the file stays `current`;
+  - `audit.verify_edit`: in a temp copy, edit row 1. Every tamper step drops only the triggers it needs and recreates them afterwards, so the file stays `current` and gives `audit_broken`, not `db_error`;
   - `audit.verify_delete_middle`;
   - `audit.verify_forged_row`: rewrite row k with a self-consistent hash, expect `first_bad_id = k+1`;
   - `audit.verify_dupkey_rewrite`;
@@ -73,14 +73,16 @@ The bar for every PR:
   - `audit.verify_anchor_mismatch`;
   - `audit.verify_anchor_truncated`: tail removed, anchor beyond the tail;
   - `audit.verify_anchor_missing_file`;
-  - `audit.verify_anchor_foreign_db`.
+  - `audit.verify_anchor_foreign_db`;
+  - `audit.verify_anchor_known_bad`: a garbage-hash row is anchored with B=1, a later edit then fails, and the anchor line is still appended;
+  - `audit.verify_anchor_redacted`: a tombstone added after an anchor fails the R check.
 
-  Mutants: the verifier always returns intact, prev linkage isn't checked, the hash covers parsed `changes`, the anchor is ignored, the anchor is an exact match, anchors with N > entries are skipped, the verifier stops at the first break.
+  Mutants: the verifier always returns intact, prev linkage isn't checked, the hash covers parsed `changes`, the anchor is ignored, the anchor is an exact match, anchors with N > entries are skipped, the verifier stops at the first break, B is ignored, R is ignored.
 - [ ] Verification, perf: verify 10k entries. Fail at 2 s or more.
 
 ## R4 `feat(crm): real mode behind explicit outside-repo path`
 
-- [ ] Depends on: R1. In practice it lands after R3.
+- [ ] Depends on: R2 (v3 must exist before any real DB). In practice it lands after R3.
 - [ ] Files: `crm`, `README.md` (Storage and reset), `tests/test_crm.py`, new `features/modes-and-paths.md`, `features/init-reset-safety.md`, `verify-loop.sh`, `mutation-check.sh`.
 - [ ] Change: add `init --mode real`, `outside_repo(path)` and the `path_ok_for_real` rule (explicit absolute `AGENT_CRM_DB`, `outside_repo`, `st_nlink <= 1`). Real files are pre-created with `os.open(O_CREAT|O_EXCL, 0o600)`, and new parent directories get `0700`. `status` answers with `path_ok: false` instead of refusing.
 - [ ] Result: `AGENT_CRM_DB=/tmp/x/crm.db ./crm init --mode real` gives mode `real` with zero rows, and the README loop works against it. Each of the following returns `refused` with the file bytes unchanged:
