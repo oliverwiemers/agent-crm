@@ -1,6 +1,6 @@
 # agent-crm
 
-`agent-crm` is a local command-line CRM for AI agents that have shell access. It has no web UI, no MCP server, and no HTTP API. The CLI runs on Python 3 with the standard library only, stores all data in one local SQLite file, and makes no network calls. The default in-repo database holds synthetic demo data only. See [Using real data](#using-real-data) before storing real contacts. Every write command records an audit entry that stores which actor changed what and when.
+`agent-crm` is a local command-line CRM for AI agents that have shell access. It has no web UI, no MCP server, and no HTTP API. The CLI runs on Python 3 with the standard library only, stores all data in one local SQLite file, and makes no network calls. The default in-repo database is for synthetic demo data only. See [Using real data](#using-real-data) before storing real contacts. Every write command records an audit entry that stores which actor changed what and when.
 
 ## Install
 
@@ -243,10 +243,10 @@ The restored copy keeps the source `db_id`, because `db_id` names a lineage rath
 
 ## Using real data
 
-Follow this checklist in order before storing real contacts. Replace `/path/outside/repo` with an absolute directory outside this repository.
+Follow this checklist in order to store real contacts. Replace `/path/outside/repo` with an absolute directory outside this repository.
 
 1. Wait until after the Grok for Builders application. Do not load real contacts before then.
-2. Export `AGENT_CRM_DB` to an absolute path outside the repository and set `AGENT_CRM_EXPECT_MODE=real`. Setting `AGENT_CRM_EXPECT_MODE=real` makes commands refuse to touch a `demo` database:
+2. Export `AGENT_CRM_DB` to an absolute path outside the repository and set `AGENT_CRM_EXPECT_MODE=real`. Set both variables in every shell or agent environment before running any `./crm` command. Without them, `crm` uses the in-repo demo database. With `AGENT_CRM_EXPECT_MODE=real`, every command except `status` refuses a `demo` database (`status` reports `expect_mode_ok` instead). Check `"mode": "real"` in each response:
 
    ```sh
    export AGENT_CRM_DB="/path/outside/repo/crm.db"
@@ -266,33 +266,37 @@ Follow this checklist in order before storing real contacts. Replace `/path/outs
    ./crm backup --out "/path/outside/repo/backups/crm-$(date -u +%Y%m%dT%H%M%SZ).db"
    ```
 
-5. Run `verify-audit` with an anchor file outside the repository after each session. Pass `--anchor-new` on the first run to create the anchor file. Omitting `--anchor-new` when the anchor file is missing or empty returns `invalid_args`. Omit `--anchor-new` on every later session:
+5. Run `verify-audit` with an anchor file outside the repository after each session. Keep the anchor file in a different place from the database (such as a separate directory or a copy kept elsewhere). `verify-audit` creates the anchor file with default umask permissions (typically `0644`, not `0600`). Pass `--anchor-new` on the first run to create the anchor file, then omit it on every later session. Omitting `--anchor-new` when the anchor file is missing or empty returns `invalid_args`. After the first session, a missing or empty anchor file means the anchor was lost or tampered with; investigate before passing `--anchor-new`, and keep any old anchor file:
 
    ```sh
+   mkdir -p /path/outside/repo/anchors
    # First session only, to create the anchor file:
-   ./crm verify-audit --anchor-file /path/outside/repo/crm.anchor --anchor-new
+   ./crm verify-audit --anchor-file /path/outside/repo/anchors/crm.anchor --anchor-new
 
    # After each later session:
-   ./crm verify-audit --anchor-file /path/outside/repo/crm.anchor
+   ./crm verify-audit --anchor-file /path/outside/repo/anchors/crm.anchor
    ```
 
-6. Enter contacts through the existing write commands (`contact add`, `note add`, `followup add`, and `followup close`). There is no import command. Pass `--actor <name>` after the subcommand or export `AGENT_CRM_ACTOR`:
+6. Enter contacts through the existing write commands (`contact add`, `note add`, `followup add`, and `followup close`). There is no import command and no delete command, and the audit trail is append-only, so do not paste example rows into the real database. Replace `<name>` with a real contact name and `<id>` with the ID from each preceding command's JSON output. Pass `--actor <name>` after the subcommand or export `AGENT_CRM_ACTOR`:
 
    ```sh
-   ./crm contact add --kind person --name "Ada Lovelace" --email "ada@example.com" --actor "operator"
-   ./crm note add --contact 1 --channel email --body "Sent intro note." --actor "operator"
-   ./crm followup add --contact 1 --summary "Check reply" --due "$(date -u +%Y-%m-%d)" --actor "operator"
-   ./crm followup close 1 --actor "operator"
+   ./crm contact add --kind person --name "<name>" --actor "operator"
+   ./crm note add --contact <id> --channel email --body "Sent intro note." --actor "operator"
+   ./crm followup add --contact <id> --summary "Check reply" --due "$(date -u +%Y-%m-%d)" --actor "operator"
+   ./crm followup close <id> --actor "operator"
    ```
 
 To restore from a backup, follow the restore recipe in [Backup and restore](#backup-and-restore). For path-guard and anchor-file rules, see [Storage and reset](#storage-and-reset) and [Audit trail](#audit-trail).
 
 ### Limits
 
-This stage does not guarantee the following:
+This list is not complete. This stage does not guarantee the following:
 
 - Authenticated identity. The actor name is self-declared through `--actor` or `AGENT_CRM_ACTOR`.
+- Encryption at rest. The SQLite database, backups, and anchor files are stored unencrypted on disk.
+- Integrity of `contacts`, `notes`, or `followups` rows. The hash chain covers audit entries only.
 - Detecting a truncated audit tail or a full database rewrite without an anchor file kept outside the database.
+- Anchor-file integrity. An anchor file only helps if the same user who can rewrite the database cannot also rewrite or truncate the anchor file.
 - Migrating real databases. No migration command ships yet, so older `real` databases return `db_error` and cannot be reset.
 
 See [Does not guarantee](docs/design-real-data-and-audit.md#does-not-guarantee-this-stage) and the verification limits in [`.agents/skills/verify-agent-crm/SKILL.md`](.agents/skills/verify-agent-crm/SKILL.md#does-not-guarantee) for the full list.
