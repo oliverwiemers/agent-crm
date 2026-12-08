@@ -49,3 +49,5 @@ Keep internal code details out of the map. Name only CLI commands, flags, enviro
 - [Modes and paths](./modes-and-paths.md) covers `init --mode real`, `0600`/`0700` file and directory permissions, zero-byte refusal, real-mode outside-repo and `st_nlink <= 1` path guards (including case-variants, symlinks, hardlinks, and `data/` copies), `status.path_ok`, and real-DB `--anchor-file` outside-repo enforcement.
 - [Backup](./backup.md) covers `backup --out <path>`, `O_CREAT|O_EXCL` existing-file and dangling-symlink refusal, same-directory and existing destination sidecar refusal, real-DB outside-repo `--out` enforcement, `0400` read-only permissions, destination-read `head_hash` and `chain_ok` (including broken chains), and the restore-and-write recipe.
 - [Error envelope](./error-envelope.md) covers JSON error shapes, exit codes `1` and `2`, flag rules, and error precedence.
+
+For the real-data checklist, see [Using real data](../../../../README.md#using-real-data), backed by [Modes and paths](./modes-and-paths.md), [Audit trail](./audit-trail.md), and [Backup](./backup.md).
