@@ -9,11 +9,17 @@ Run black-box verification of `./crm` against the CLI contract in [`README.md`](
 
 ## Safety rule
 
-Never run verification against `data/crm.db` in the working tree. Use the helper scripts below, or an isolated temp copy / temp `AGENT_CRM_DB` under `/tmp`. `verify-loop.sh` copies `crm` and `demo.json` into a fresh `/tmp/verify-agent-crm-work.*` directory, scrubs `AGENT_CRM_DB`, `AGENT_CRM_ACTOR`, and `AGENT_CRM_EXPECT_MODE`, and checks that `data/crm.db` in the source checkout is unchanged (or still absent) afterward.
+Never run verification against `data/crm.db` in the working tree. The helper scripts below are the only supported path: they create temp directories with `mktemp -d` and clean up only the temp directories they created (never the evidence directory). `verify-loop.sh` copies `crm` and `demo.json` into a fresh `/tmp/verify-agent-crm-work.*` directory, scrubs `AGENT_CRM_DB`, `AGENT_CRM_ACTOR`, and `AGENT_CRM_EXPECT_MODE`, and checks that `data/crm.db` in the source checkout is unchanged (or still absent) afterward.
 
 ## Running verification
 
-From the repository root, run the verification loop (optionally passing an alternate repo directory as the first argument):
+From the repository root, run the unit test suite first (Python 3.9+ required; also run under the newest Python you have):
+
+```sh
+python3 -m unittest discover -s tests
+```
+
+Then run the verification loop (optionally passing an alternate repo directory as the first argument):
 
 ```sh
 .agents/skills/verify-agent-crm/scripts/verify-loop.sh
@@ -33,7 +39,7 @@ To verify mutant detection after changing `verify-loop.sh` or `crm` (also accept
 
 ## Limits
 
-- **Scope:** `verify-loop.sh` covers what `README.md` promises and nothing more. `mutation-check.sh` provides targeted regression detection, not exhaustive contract coverage.
+- **Scope:** `verify-loop.sh` drives a subset of the `README.md` contract; `tests/test_crm.py` covers more, and these `README.md` promises are untested anywhere: `--channel call` / `--channel meeting` acceptance, `--limit 500` saturation at 501 rows, and `status` `mode=ro`-first open. `mutation-check.sh` provides targeted regression detection, not exhaustive contract coverage.
 - **Same-user path races (TOCTOU):** post-open re-checks on real-mode opens and `fchmod`/`lstat` checks on `backup --out` narrow the race window (`backup` reports `db_error`, never false success), but a concurrent same-user process swapping paths during check-to-open or racing SQLite's by-name open can still win. The guards target mistakes, not an adversary with write access.
 - **Trigger removal:** anyone with write access can drop triggers; dropping one without recreating it marks the DB `damaged`, so every command except `status` (including `verify-audit`) returns `db_error`.
 - **Anchor-file integrity:** an anchor file detects truncated tails and full rewrites only if the user who can rewrite the DB cannot also rewrite or truncate the anchor file.

@@ -291,6 +291,59 @@ class VerifySkillSafetyTest(unittest.TestCase):
         leaked_dir = Path(recorded_work.read_text(encoding="utf-8").strip())
         self.assertFalse(leaked_dir.exists(), f"RAW_WORK_DIR leaked after early SIGTERM: {leaked_dir}")
 
+    def test_caller_agent_crm_env_vars_scrubbed_and_temp_db_untouched(self) -> None:
+        fakerepo = self._make_fake_repo("envscrub")
+        caller_db_dir = self.tmpdir / "caller-db"
+        caller_db_dir.mkdir()
+        caller_db = caller_db_dir / "existing.db"
+
+        init_env = os.environ.copy()
+        init_env["AGENT_CRM_DB"] = str(caller_db)
+        init_env.pop("AGENT_CRM_ACTOR", None)
+        init_env.pop("AGENT_CRM_EXPECT_MODE", None)
+        init_proc = subprocess.run(
+            [sys.executable, str(CRM_BIN), "init"],
+            cwd=str(REPO_ROOT),
+            env=init_env,
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        self.assertEqual(
+            init_proc.returncode,
+            0,
+            f"Failed to initialise caller temp DB:\n{init_proc.stdout}\n{init_proc.stderr}",
+        )
+        self.assertTrue(caller_db.is_file())
+        before_bytes = caller_db.read_bytes()
+
+        ev_parent = self.tmpdir / "env-scrub-ev"
+        env = os.environ.copy()
+        env["VERIFY_EVIDENCE_DIR"] = str(ev_parent)
+        env["VERIFY_PYTHON"] = sys.executable
+        env["AGENT_CRM_DB"] = str(caller_db)
+        env["AGENT_CRM_ACTOR"] = "caller-actor"
+        env["AGENT_CRM_EXPECT_MODE"] = "real"
+
+        proc = subprocess.run(
+            [str(VERIFY_LOOP), str(fakerepo)],
+            cwd=str(fakerepo),
+            env=env,
+            capture_output=True,
+            text=True,
+            timeout=90,
+        )
+        self.assertEqual(
+            proc.returncode,
+            0,
+            f"verify-loop.sh failed with caller AGENT_CRM_* env vars set:\n{proc.stdout}\n{proc.stderr}",
+        )
+        self.assertEqual(
+            caller_db.read_bytes(),
+            before_bytes,
+            "verify-loop.sh modified caller's AGENT_CRM_DB file",
+        )
+
 
 if __name__ == "__main__":
     unittest.main()
