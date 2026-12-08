@@ -503,31 +503,15 @@ def _precreate_real_file(db_path: str) -> Tuple[int, int]:
         os.close(fd)
 
 
-def _is_source_sidecar_path(out_path: str, source_path: str) -> bool:
+def _claimed_is_source_sidecar(created_key: Tuple[int, int], source_path: str) -> bool:
     src_candidates = {os.path.abspath(source_path), os.path.realpath(source_path)}
-    out_candidates = {os.path.abspath(out_path), os.path.realpath(out_path)}
     for src in src_candidates:
-        src_dir = os.path.dirname(src)
-        src_base = os.path.basename(src)
-        sidecars = tuple(f"{src_base}{suffix}" for suffix in SOURCE_SIDECAR_SUFFIXES)
-        case_insensitive = False
-        swapped = src_base.swapcase()
-        if swapped != src_base:
+        for suffix in SOURCE_SIDECAR_SUFFIXES:
             try:
-                case_insensitive = os.path.samefile(os.path.join(src_dir, swapped), src)
+                st = os.stat(f"{src}{suffix}")
             except OSError:
-                case_insensitive = False
-        sidecars_folded = tuple(name.lower() for name in sidecars) if case_insensitive else ()
-        for out in out_candidates:
-            out_dir = os.path.dirname(out)
-            out_base = os.path.basename(out)
-            try:
-                same_dir = os.path.samefile(out_dir, src_dir)
-            except OSError:
-                same_dir = False
-            if not same_dir:
                 continue
-            if out_base in sidecars or (case_insensitive and out_base.lower() in sidecars_folded):
+            if (st.st_dev, st.st_ino) == created_key:
                 return True
     return False
 
@@ -553,6 +537,17 @@ def _claim_backup_file(out_path: str) -> Tuple[int, Tuple[int, int]]:
         raise CrmError(
             "db_error",
             f"Backup directory does not exist: {out_dir}",
+        ) from None
+    except NotADirectoryError:
+        out_dir = os.path.dirname(out_path) or "."
+        raise CrmError(
+            "db_error",
+            f"Backup directory is not a directory: {out_dir}",
+        ) from None
+    except PermissionError:
+        raise CrmError(
+            "db_error",
+            f"Permission denied creating backup: {out_path}",
         ) from None
     try:
         os.fchmod(fd, 0o600)
@@ -2042,15 +2037,15 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
                 "refused",
                 f"Backup path for a real database must be outside the repository: {out_path}",
             )
-        if _is_source_sidecar_path(out_path, target.path):
-            raise CrmError(
-                "refused",
-                f"Refusing to write backup to source database sidecar path: {out_path}",
-            )
         claim_fd, created_key = _claim_backup_file(out_path)
         dst_conn: Optional[sqlite3.Connection] = None
         verify_conn: Optional[sqlite3.Connection] = None
         try:
+            if _claimed_is_source_sidecar(created_key, target.path):
+                raise CrmError(
+                    "refused",
+                    f"Refusing to write backup to source database sidecar path: {out_path}",
+                )
             if not _is_same_regular_file(out_path, created_key):
                 raise CrmError("db_error", f"Backup output path changed before write: {out_path}")
             dst_conn = connect_sqlite(out_path)
