@@ -34,7 +34,7 @@ Preconditions:
 - **Refuse an in-repo `--out` for a `real` database.** Run `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm backup --out "$WORK_DIR/in-repo-real-bak.db"` (plus case-variant on case-insensitive volumes, in-repo symlink pointing outside, outside symlink pointing into the repo, and macOS `/.vol` path into the repo when available). Every call exits `1` with `error.code` equal to `"refused"` and creates no file.
 - **Verify `0400` read-only backup mode.** Under a permissive umask (`0022`), run `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm backup --out "$REAL_DIR/backups/ro-bak.db"`. Exit code is `0`, `ro-bak.db` has mode `0400`, and running `AGENT_CRM_DB="$REAL_DIR/backups/ro-bak.db" ./crm contact add --kind person --name "Blocked" --actor ops` exits `1` with `error.code` equal to `"db_error"` leaving `ro-bak.db` bytes unchanged.
 - **Follow the restore recipe and write.** Copy `$REAL_DIR/backups/real-bak.db` to `$REAL_DIR/restored.db`, run `chmod 600 "$REAL_DIR/restored.db"`, then run `AGENT_CRM_DB="$REAL_DIR/restored.db" ./crm verify-audit --anchor-file "$REAL_DIR/restored.anchor" --anchor-new` (exits `0`, `data.head_hash` equals the `head_hash` printed by `backup`), `AGENT_CRM_DB="$REAL_DIR/restored.db" ./crm status` (shows `mode: "real"`, source `db_id`, `path_ok: true`), and `AGENT_CRM_DB="$REAL_DIR/restored.db" ./crm contact add --kind person --name "Restored Contact" --actor ops` (exits `0`, confirmed via `contact show`).
-- **Proof.** `verify-loop.sh` records all command outputs, file modes, and byte-equality checks in the run's `transcript.log`.
+- **Proof.** `verify-loop.sh` checks the behavior, and its `transcript.log` records all command outputs, file modes, and byte-equality checks.
 
 ## Gotchas
 

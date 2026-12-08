@@ -23,10 +23,10 @@ Preconditions:
 
 - **Add an email note.** Log an interaction on the target contact. Run `./crm note add --contact "$CONTACT_ID" --channel email --body "Sent v1 project scope."`. Exit code is `0`, `ok` is `true`, `command` is `"note.add"`, `data.note.channel` is `"email"`, `data.note.body` is `"Sent v1 project scope."`, and `data.audit_id` is set.
 - **Add a default-channel note.** Omit `--channel`. Run `./crm note add --contact "$CONTACT_ID" --body "Follow-up call prep."`. Exit code is `0`, `data.note.channel` is `"note"`, and `data.note.id` is greater than the first note ID.
-- **Confirm persistence and ordering.** Read the contact back. Run `./crm contact show "$CONTACT_ID"`. Exit code is `0` and `data.notes` lists both notes in ascending `id` order with matching `channel`, `body`, and UTC `created_at`.
+- **Confirm persistence and ordering (`verify-loop.sh` compares the note IDs and their order in `contact show`; the `channel`, `body` and `created_at` values are covered by `tests/test_crm.py`).** Read the contact back. Run `./crm contact show "$CONTACT_ID"`. Exit code is `0` and `data.notes` lists both notes in ascending `id` order with matching `channel`, `body`, and UTC `created_at`.
 - **Reject missing contact.** Target an absent contact ID. Run `./crm note add --contact 9999 --body "Orphan note"`. Exit code is `1`, `ok` is `false`, `command` is `"note.add"`, and `error.code` is `"not_found"`.
 - **Reject invalid channel.** Pass an unsupported channel name. Run `./crm note add --contact "$CONTACT_ID" --channel sms --body "Bad channel"`. Exit code is `2` and `error.code` is `"invalid_args"`.
-- **Proof.** `verify-loop.sh` records the `note add`, `contact show`, and `audit` transcripts in the run's `transcript.log` and confirms the failed `note add` calls created zero audit entries.
+- **Proof.** `verify-loop.sh` checks the behavior, and its `transcript.log` records the `note add`, `contact show`, and `audit` transcripts and confirms the failed `note add` calls created zero audit entries.
 
 ## Gotchas
 

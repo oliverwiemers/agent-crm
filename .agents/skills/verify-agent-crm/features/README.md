@@ -1,8 +1,8 @@
 # agent-crm verification map
 
-This directory is the maintained source for verifying the user-facing behavior of `./crm`. Read this index before running commands, then follow the matching feature file.
+This directory is the maintained source for verifying the user-facing behavior of `./crm`. Read this index, then the matching feature file.
 
-Run the recipes through `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` (or `python3 -m unittest discover -s tests` for unit-test-only cases); `verify-loop.sh` creates the isolated temp workspace and writes the evidence transcript. Manual launch/Doctor snippets are not maintained.
+Run the recipes through `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` (or `python3 -m unittest discover -s tests` for unit-test-only cases); `verify-loop.sh` creates the isolated temp workspace and writes the evidence transcript. The recipes describe the behavior to verify; `$WORK_DIR`, `$EVIDENCE_DIR`, `$REAL_DIR` and `$BAD_DB` in them are the loop's internal temp paths, not variables to set by hand. Steps marked as not driven by `verify-loop.sh` are covered by the unit tests or listed in the `SKILL.md` limits.
 
 ## Baseline preconditions
 

@@ -28,7 +28,7 @@ Preconditions:
 - **Limit list results.** Cap the returned list size. Run `./crm contact list --limit 2`. Exit code is `0` and `data.contacts` contains the two lowest-ID contacts (`1` and `2` in demo data).
 - **Show a contact.** Inspect the newly created contact by ID. Run `./crm contact show "$CONTACT_ID"`. Exit code is `0`, `command` is `"contact.show"`, `data.contact` matches the created record, and `data.notes` and `data.followups` are arrays.
 - **Verify missing contact.** Request an absent ID. Run `./crm contact show 9999`. Exit code is `1`, `ok` is `false`, `command` is `"contact.show"`, and `error.code` is `"not_found"`.
-- **Proof.** `verify-loop.sh` records all command transcripts in the run's `transcript.log` and confirms `contact show` returns the stored fields from SQLite rather than trusting `contact add` alone.
+- **Proof.** `verify-loop.sh` checks the behavior, and its `transcript.log` records all command transcripts and confirms `contact show` returns the stored fields from SQLite rather than trusting `contact add` alone.
 
 ## Gotchas
 

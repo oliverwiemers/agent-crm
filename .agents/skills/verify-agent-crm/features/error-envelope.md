@@ -29,7 +29,7 @@ Preconditions:
 - **Precedence 3 over 4 (`db_error` over `not_found`).** Before `./crm init`, run `./crm contact show 999`. Exit code is `1`, `command` is `"contact.show"`, and `error.code` is `"db_error"`.
 - **Strict flag parsing on an initialized DB.** Run `./crm init`, then test `./crm contact list --lim 5`, `./crm contact add --kind=person --name=Ada --actor=a`, and `./crm contact list --actor a`. Every call exits `2` with `error.code` equal to `"invalid_args"`.
 - **Help exception.** Run `./crm --help` and `./crm contact add --help`. Both exit `0` and print plain-text lines starting with `Usage:` (not JSON).
-- **Proof.** `verify-loop.sh` records exit codes and raw `stdout` for every case in the run's `transcript.log` and confirms every non-help error response parses as a single JSON object (e.g. with `python3 -m json.tool`).
+- **Proof.** `verify-loop.sh` checks the behavior, and its `transcript.log` records exit codes and raw `stdout` for every case and confirms every non-help error response parses as a single JSON object (e.g. with `python3 -m json.tool`).
 
 ## Gotchas
 
