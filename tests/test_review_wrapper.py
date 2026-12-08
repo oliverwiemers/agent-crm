@@ -16,8 +16,9 @@ REVIEW_SCRIPT = REPO_ROOT / "scripts" / "review.sh"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
 
 EXPECTED_MODEL_RULE_LINE = (
-    "Model rule: Neon xHigh via agy implements; Claude Opus reviews once per change; "
-    "no Fable; stop on agy failure."
+    "Model rule: Neon xHigh via agy implements; Claude Opus reviews once per change "
+    "via scripts/review.sh; if agy's Gemini quota runs out, use Claude Opus inside agy "
+    "for coding and review; never Fable; no grok CLI."
 )
 EXPECTED_READONLY_TOOLS = ["Read", "Grep", "Glob"]
 EXPECTED_PERMISSION_MODE = "dontAsk"
@@ -621,8 +622,27 @@ class ReviewWrapperTest(unittest.TestCase):
             lines,
             f"AGENTS.md must contain exact model rule line: {EXPECTED_MODEL_RULE_LINE!r}",
         )
+        model_rule_lines = [
+            line
+            for line in lines
+            if re.search(r"\bmodel[\s_-]*rules?\b", line, re.IGNORECASE)
+        ]
+        self.assertEqual(
+            model_rule_lines,
+            [EXPECTED_MODEL_RULE_LINE],
+            f"AGENTS.md must contain no other model-rule line: {model_rule_lines!r}",
+        )
+        fable_lines = [line for line in lines if "fable" in line.lower()]
+        self.assertEqual(
+            fable_lines,
+            [EXPECTED_MODEL_RULE_LINE],
+            f"AGENTS.md must not mention Fable outside the model rule line: {fable_lines!r}",
+        )
         self.assertTrue(
-            any("scripts/review.sh" in line for line in lines),
+            any(
+                line != EXPECTED_MODEL_RULE_LINE and "scripts/review.sh" in line
+                for line in lines
+            ),
             "AGENTS.md must point to scripts/review.sh as the review wrapper.",
         )
 
