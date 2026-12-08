@@ -40,23 +40,144 @@ _COUNT_MODIFIER_RE = (
     r"(?:unit|integration|regression|contract|targeted|loop|mutation|mutant|"
     r"black-box|end-to-end|e2e|smoke|cli|doc|docs|skill|verification|verify|"
     r"safety|guard|path-guard|total|new|existing|automated|passing|failing|"
-    r"distinct|named|r\d+|round-\d+)"
+    r"distinct|named|recorded|r\d+|round-\d+)"
+)
+_NUMBER_WORD_RE = (
+    r"(?:two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|"
+    r"thirteen|fourteen|fifteen|sixteen|seventeen|eighteen|nineteen|"
+    r"twenty|thirty|forty|fifty|sixty|seventy|eighty|ninety|hundred)"
+)
+_COUNT_CONTEXT_PREFIX_RE = (
+    r"(?:all|total|runs?|ran|pass(?:es|ed|ing)?|fail(?:s|ed|ing)?|"
+    r"covers?|covered|includes?|included|contains?|has|have|across)"
 )
 HARDCODED_COUNT_RE = re.compile(
     r"(?:"
     r"(?<![/\w-])(?<!\d\.)(?!50/50(?![/\w-]))(?:([2-9]|[1-9]\d+)/\1|[1-9]\d+/[1-9]\d+)(?!\.\d)(?![/\w-])"
     r"|\b[1-9]\d+\s+of\s+[1-9]\d+\b"
-    r"|\b\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,5}(?:mutants|mutations)\b"
+    r"|(?<!\w)`?\d+`?\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,5}(?:mutants|mutations|mutators)\b"
     r"|\b\d+-mutants?\b"
-    r"|\b(?:mutants|mutations|steps|tests|checks|assertions)\s*[:(]\s*\d+\b"
-    r"|\b(?:mutant|mutation|step|test|check|assertion)\s+count\s*(?:is|=|:|of)?\s*\d+\b"
+    r"|\b(?:mutants|mutations|mutators|steps|tests|checks|assertions|cases)\s*[:(]\s*(?:(?:currently|now|total|about|at\s+least|over)\s+)?[~>=<]*\s*\d+\b"
+    r"|\b(?:mutant|mutation|mutator|step|test|check|assertion|case)\s+(?:count|total)\s*(?:is|=|:|of)?\s*\d+\b"
     r"|\b[1-9]\d+\s+(?:are|were)\s+caught\b"
-    r"|\b[1-9]\d*\+?(?:/\d+)?\s+(?:" + _COUNT_MODIFIER_RE + r"\s+){0,2}(?:tests|checks|steps|assertions)\b(?!/)"
+    r"|(?<!`)\b[1-9]\d*\+?(?:/\d+)?(?!`)\s+(?:" + _COUNT_MODIFIER_RE + r"\s+){1,2}(?:tests|checks|steps|assertions|mutators|cases)\b(?!/)(?!\s+(?:below|above)\b)"
+    r"|\b" + _COUNT_CONTEXT_PREFIX_RE + r"\s+(?<!`)[1-9]\d*\+?(?:/\d+)?(?!`)\s+checks\b(?!/)(?!\s+(?:below|above)\b)"
+    r"|(?<!`)\b[1-9]\d*(?:\+|/\d+)(?!`)\s+checks\b(?!/)(?!\s+(?:below|above)\b)"
+    r"|(?<!\bat most )(?<!\bup to )(?<!\bto )(?<!\bexit )(?<!`)\b[1-9]\d*\+?(?:/\d+)?(?!`)\s+(?:tests|steps|assertions)\b(?!/)(?!\s+(?:below|above)\b)"
     r"|\b\d+-step\s+(?:[\w,-]+\s+){0,2}loop\b"
     r"|\b\d+\s+(?:round-\d+|R\d+)\s*\+\s*\d+\s+(?:round-\d+|R\d+)\b"
+    r"|\b" + _NUMBER_WORD_RE + r"\s+(?:(?:[\w,-]+\s+){0,2}(?:mutants|mutations|mutators)|feature\s+(?:areas|files|recipes|docs|pages)|(?:" + _COUNT_MODIFIER_RE + r"\s+){1,2}(?:tests|checks|steps|assertions|cases))\b"
     r")",
     re.IGNORECASE,
 )
+
+# Pinned mutant floor: every mutant name here must remain present in mutation-check.sh
+# MUTANTS so deleting any mutant (even on a multi-mutant step) fails test_docs.py.
+# New mutants may be added freely; the mutant set only grows.
+REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
+    "abbreviated_flags_accepted",
+    "actor_accepted_on_audit",
+    "actor_accepted_on_contact_show",
+    "actor_accepted_on_followup_due",
+    "actor_accepted_on_init",
+    "actor_flag_untrimmed",
+    "actor_override_ignored",
+    "anchor_empty_rebaselines",
+    "anchor_n_by_row_id",
+    "append_audit_skips_prev_hash",
+    "audit_by_substring_match",
+    "audit_created_at_hardcoded",
+    "audit_default_limit_500",
+    "audit_default_limit_7",
+    "audit_insert_trigger_missing",
+    "audit_triggers_not_created",
+    "backup_chmod_0400_skipped",
+    "backup_existing_check_removed",
+    "backup_head_hash_from_source",
+    "backup_in_repo_check_removed",
+    "backup_raw_file_copy",
+    "backup_same_dir_check_removed",
+    "bare_group_prints_help",
+    "blank_email_accepted",
+    "blank_lines_on_stdout",
+    "close_not_persisted",
+    "closing_twice_allowed",
+    "contact_add_created_at_hardcoded",
+    "contact_list_default_limit_500",
+    "contact_list_default_limit_7",
+    "contact_list_returns_empty",
+    "contact_show_followups_desc",
+    "contact_show_followups_id_asc",
+    "contact_show_followups_id_desc",
+    "contact_show_followups_tiebreak_id_desc",
+    "date_only_as_of_midnight",
+    "default_as_of_hardcoded",
+    "duplicate_flags_accepted",
+    "empty_changes_on_contact_add",
+    "equals_flag_syntax_accepted",
+    "every_error_exits_0",
+    "expect_mode_ignored",
+    "extra_positional_ignored",
+    "followup_add_created_at_hardcoded",
+    "followup_add_missing_contact_db_error",
+    "followup_close_before_created_at",
+    "followup_close_closed_at_hardcoded",
+    "followup_close_missing_id_already_closed",
+    "followup_due_ignores_status",
+    "followup_due_strict_lt",
+    "followup_due_tiebreak_id_desc",
+    "full_timestamp_as_of_mangled",
+    "full_timestamp_due_mangled",
+    "genesis_link_unchecked",
+    "init_wipes_existing_db",
+    "invalid_calendar_date_accepted",
+    "invalid_channel_accepted",
+    "invalid_kind_accepted",
+    "legacy_check_skipped",
+    "limit_cap_removed",
+    "manifest_like_wildcard",
+    "name_filter_prefix_only",
+    "name_filter_sql_like",
+    "no_args_prints_help",
+    "no_text_trimming",
+    "non_int_id_not_found",
+    "note_add_created_at_hardcoded",
+    "notes_ordered_descending",
+    "outside_repo_lexical_only",
+    "outside_repo_no_realpath",
+    "read_creates_db_before_init",
+    "real_anchor_outside_repo_removed",
+    "real_case_folding_removed",
+    "real_file_mode_umask",
+    "real_init_seeds_demo",
+    "real_nlink_check_removed",
+    "real_path_check_removed",
+    "real_symlink_check_removed",
+    "relative_db_from_script_dir",
+    "reset_alters_seeded_rows",
+    "reset_audit_created_at_hardcoded",
+    "reset_ignores_mode",
+    "reset_without_yes",
+    "second_row_trigger_missing",
+    "short_help_broken",
+    "status_reports_wrong_mode",
+    "stdout_noise",
+    "subcommand_help_broken",
+    "verify_always_intact",
+    "verify_anchor_appends_new_break",
+    "verify_anchor_exact_match",
+    "verify_anchor_ignored",
+    "verify_anchor_ignores_b",
+    "verify_anchor_ignores_r",
+    "verify_anchor_skips_beyond_tail",
+    "verify_hashes_parsed_changes",
+    "verify_skips_prev_link",
+    "verify_stops_at_first_break",
+    "whitespace_env_actor_accepted",
+    "writes_accepted_without_actor",
+    "wrong_audit_entity_id",
+    "zero_id_accepted",
+})
 
 # Recorded verify-loop.sh steps that intentionally lack a dedicated mutant entry in
 # mutation-check.sh (e.g. setup/happy-path/harness steps whose regressions fail an
@@ -264,8 +385,7 @@ def _iter_markdown_blocks(text: str) -> Iterator[Tuple[int, str]]:
 
 
 def _strip_markdown_inline_formatting(text: str) -> str:
-    cleaned = text.replace("`", "")
-    cleaned = re.sub(r"\*+", "", cleaned)
+    cleaned = re.sub(r"\*+", "", text)
     cleaned = re.sub(r"(?<!\w)_+|_+(?!\w)", "", cleaned)
     return cleaned
 
@@ -320,8 +440,9 @@ def _parse_link_target(raw: str) -> str:
 def _scan_line_links(line: str) -> Tuple[List[str], List[str]]:
     """Return (inline_targets, reference_labels) on a single non-fenced markdown line.
 
-    Handles nested brackets in link labels (e.g. [a [b] c](target)), inline code spans
-    inside labels, and full/collapsed reference links ([text][ref], [text][]).
+    Handles links and images, nested brackets in labels (e.g. [a [b] c](target) or
+    [![alt](img.png)](target)), inline code spans inside labels, and full/collapsed
+    reference links ([text][ref], [text][], ![alt][ref], ![alt][]).
     """
     masked = _mask_code_spans(line)
     inline_targets: List[str] = []
@@ -337,8 +458,6 @@ def _scan_line_links(line: str) -> Tuple[List[str], List[str]]:
         if ch != "[":
             i += 1
             continue
-
-        is_image = i > 0 and masked[i - 1] == "!" and not (i > 1 and masked[i - 2] == "\\")
 
         # Find the matching ']' allowing nested [...] in the label.
         depth = 0
@@ -363,7 +482,7 @@ def _scan_line_links(line: str) -> Tuple[List[str], List[str]]:
             continue
 
         k = close_bracket + 1
-        # Inline link: [label](target)
+        # Inline link or image: [label](target) / ![alt](target)
         if k < n and masked[k] == "(":
             p_depth = 0
             in_angle = False
@@ -389,14 +508,17 @@ def _scan_line_links(line: str) -> Tuple[List[str], List[str]]:
                 j += 1
 
             if close_paren != -1:
-                if not is_image:
-                    target = _parse_link_target(line[k + 1 : close_paren])
-                    if target:
-                        inline_targets.append(target)
+                if "![" in masked[i + 1 : close_bracket]:
+                    nested_inline, nested_refs = _scan_line_links(line[i + 1 : close_bracket])
+                    inline_targets.extend(nested_inline)
+                    ref_labels.extend(nested_refs)
+                target = _parse_link_target(line[k + 1 : close_paren])
+                if target:
+                    inline_targets.append(target)
                 i = close_paren + 1
                 continue
 
-        # Full or collapsed reference link: [label][ref] or [label][]
+        # Full or collapsed reference link or image: [label][ref] / [label][] / ![alt][ref]
         if k < n and masked[k] == "[":
             j = k + 1
             close_ref = -1
@@ -415,12 +537,15 @@ def _scan_line_links(line: str) -> Tuple[List[str], List[str]]:
                 j += 1
 
             if not invalid_ref and close_ref != -1:
-                if not is_image:
-                    raw_ref = line[k + 1 : close_ref]
-                    if not raw_ref.strip():
-                        raw_ref = line[i + 1 : close_bracket]
-                    if raw_ref.strip():
-                        ref_labels.append(raw_ref)
+                if "![" in masked[i + 1 : close_bracket]:
+                    nested_inline, nested_refs = _scan_line_links(line[i + 1 : close_bracket])
+                    inline_targets.extend(nested_inline)
+                    ref_labels.extend(nested_refs)
+                raw_ref = line[k + 1 : close_ref]
+                if not raw_ref.strip():
+                    raw_ref = line[i + 1 : close_bracket]
+                if raw_ref.strip():
+                    ref_labels.append(raw_ref)
                 i = close_ref + 1
                 continue
 
@@ -429,9 +554,13 @@ def _scan_line_links(line: str) -> Tuple[List[str], List[str]]:
     return inline_targets, ref_labels
 
 
-def _resolve_case_exact_path(base_dir: Path, path_part: str) -> Tuple[Optional[Path], Optional[str]]:
-    if path_part.startswith("/"):
-        cur = Path("/")
+def _resolve_case_exact_path(
+    base_dir: Path, path_part: str, repo_root: Optional[Path] = None,
+) -> Tuple[Optional[Path], Optional[str]]:
+    root_dir = (repo_root if repo_root is not None else REPO_ROOT).resolve()
+    is_repo_abs = path_part.startswith("/")
+    if is_repo_abs:
+        cur = root_dir
         parts = [p for p in path_part.split("/") if p]
     else:
         cur = base_dir.resolve()
@@ -457,6 +586,8 @@ def _resolve_case_exact_path(base_dir: Path, path_part: str) -> Tuple[Optional[P
         cur = cur / comp
 
     dest = cur.resolve()
+    if is_repo_abs and dest != root_dir and root_dir not in dest.parents:
+        return None, f"root-relative link escapes repository root: {path_part}"
     if not dest.exists():
         return None, f"target file does not exist: {dest}"
     return dest, None
@@ -509,12 +640,13 @@ def _find_broken_links_in_text(
     for lineno, target in targets:
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
             continue
-        path_part, _, anchor = target.partition("#")
+        path_and_query, _, anchor = target.partition("#")
+        path_part, _, _query = path_and_query.partition("?")
         path_part = unquote(path_part)
         anchor = unquote(anchor)
 
         if path_part:
-            dest, path_err = _resolve_case_exact_path(md_path.parent, path_part)
+            dest, path_err = _resolve_case_exact_path(md_path.parent, path_part, repo_root=repo_root)
             if path_err is not None or dest is None:
                 failures.append(
                     f"{rel_src}:{lineno}: broken link '{target}' ({path_err}). "
@@ -562,6 +694,7 @@ def _find_hardcoded_counts(text: str, rel_path: str) -> List[str]:
         cleaned = VERSION_REF_RE.sub(" ", cleaned)
         cleaned = _strip_markdown_inline_formatting(cleaned)
         cleaned = FLAG_VALUE_NUM_RE.sub(" ", cleaned)
+        cleaned = re.sub(r"\s+", " ", cleaned)
         for m in HARDCODED_COUNT_RE.finditer(cleaned):
             violations.append(
                 f"{rel_path}:{lineno}: hard-coded count '{m.group(0)}' in line: {block.strip()!r}. "
@@ -1260,6 +1393,7 @@ def _check_mutant_step_coverage(
     mutants: Sequence[Tuple[str, str, str, str]],
     defined_funcs: Set[str],
     allowlist: FrozenSet[str] = STEPS_WITHOUT_DEDICATED_MUTANT,
+    required_mutants: FrozenSet[str] = REQUIRED_MUTANT_NAMES,
 ) -> List[str]:
     problems: List[str] = []
     loop_set = set(loop_steps)
@@ -1288,6 +1422,14 @@ def _check_mutant_step_coverage(
     if unknown_steps:
         problems.append(
             "Mutants targeting non-existent verify-loop.sh steps: " + ", ".join(sorted(unknown_steps))
+        )
+
+    missing_required = sorted(set(required_mutants) - seen_names)
+    if missing_required:
+        problems.append(
+            "Pinned mutants missing from MUTANTS in mutation-check.sh: "
+            + ", ".join(missing_required)
+            + ". The mutant set only grows; restore deleted mutants or replace them in REQUIRED_MUTANT_NAMES."
         )
 
     uncovered_steps = sorted(loop_set - covered_steps - set(allowlist))
@@ -1472,6 +1614,54 @@ class DocsContractTest(unittest.TestCase):
                 "True indented code blocks inside or after lists should remain ignored",
             )
 
+            # Leading '/' resolves against repo_root (not filesystem root), images are checked, and ?query is stripped.
+            (root / "docs").mkdir()
+            design = root / "docs" / "design.md"
+            design.write_text("# Design\n\n## Verify\n\nDetails.\n", encoding="utf-8")
+            (root / "img").mkdir()
+            (root / "img" / "diagram.png").write_bytes(b"PNG")
+            nested_doc = root / "docs" / "nested.md"
+            nested_doc.write_text("# Nested\n", encoding="utf-8")
+
+            good_root_img_query = (
+                "Root-relative [design](/docs/design.md#verify) and [skill](/SKILL.md#limits).\n"
+                "Query params [skill-rel](../SKILL.md?plain=1#limits), [design](/docs/design.md?plain=1#verify), "
+                "and [self](?plain=1#nested).\n"
+                "Images ![diag](/img/diagram.png), ![rel](../img/diagram.png?raw=true), "
+                "![ref][diag-ref], [![badge](/img/diagram.png)](/SKILL.md#limits), "
+                "and external ![ext](https://example.com/pic.png).\n\n"
+                "[diag-ref]: /img/diagram.png\n"
+            )
+            self.assertEqual(
+                _find_broken_links_in_text(nested_doc, good_root_img_query, repo_root=root),
+                [],
+                "Root-relative repo links, valid image paths, and ?query links should pass",
+            )
+
+            bad_fs_root = "See [hosts](/etc/hosts) and [escape](/../etc/hosts).\n"
+            bad_fs_failures = _find_broken_links_in_text(nested_doc, bad_fs_root, repo_root=root)
+            self.assertEqual(len(bad_fs_failures), 2, f"Expected 2 root-relative failures, got {bad_fs_failures}")
+            self.assertTrue(any("/etc/hosts" in f for f in bad_fs_failures))
+            self.assertTrue(any("/../etc/hosts" in f for f in bad_fs_failures))
+
+            bad_images = (
+                "Inline ![missing](img/missing.png), root ![missing2](/img/nope.png), "
+                "ref ![missing3][bad-img], linked [![missing4](img/bad-badge.png)](SKILL.md#limits).\n\n"
+                "[bad-img]: img/missing-ref.png\n"
+            )
+            bad_img_failures = _find_broken_links_in_text(doc, bad_images, repo_root=root)
+            self.assertEqual(len(bad_img_failures), 4, f"Expected 4 broken-image failures, got {bad_img_failures}")
+            self.assertTrue(any("img/missing.png" in f for f in bad_img_failures))
+            self.assertTrue(any("/img/nope.png" in f for f in bad_img_failures))
+            self.assertTrue(any("img/missing-ref.png" in f for f in bad_img_failures))
+            self.assertTrue(any("img/bad-badge.png" in f for f in bad_img_failures))
+
+            bad_query_anchor = "See [bad](SKILL.md?plain=1#no-such-anchor) and [missing](missing.md?plain=1).\n"
+            bad_qa_failures = _find_broken_links_in_text(doc, bad_query_anchor, repo_root=root)
+            self.assertEqual(len(bad_qa_failures), 2, f"Expected 2 ?query failures, got {bad_qa_failures}")
+            self.assertTrue(any("#no-such-anchor" in f for f in bad_qa_failures))
+            self.assertTrue(any("missing.md?plain=1" in f for f in bad_qa_failures))
+
     def test_readme_documents_all_commands_and_error_codes(self) -> None:
         crm = _load_crm_module()
         readme_text = README_PATH.read_text(encoding="utf-8")
@@ -1612,6 +1802,23 @@ class DocsContractTest(unittest.TestCase):
             f"Expected missing-mutant failure for status.demo, got {deleted_problems}",
         )
 
+        # Deleting even one mutant from a multi-mutant step must fail via REQUIRED_MUTANT_NAMES.
+        without_one_multi = [m for m in mutants if m[1] != "backup_raw_file_copy"]
+        self.assertEqual(len(without_one_multi), len(mutants) - 1)
+        multi_problems = _check_mutant_step_coverage(loop_steps, without_one_multi, defined_funcs)
+        self.assertTrue(
+            any("backup_raw_file_copy" in p for p in multi_problems),
+            f"Expected pinned-mutant floor failure for backup_raw_file_copy, got {multi_problems}",
+        )
+
+        # Adding a new mutant (superset of REQUIRED_MUTANT_NAMES) must pass.
+        with_added = list(mutants) + [("R5", "brand_new_mutant", mutants[0][2], mutants[0][3])]
+        self.assertEqual(
+            _check_mutant_step_coverage(loop_steps, with_added, defined_funcs),
+            [],
+            "Adding a new mutant on an existing step should pass the mutant floor check",
+        )
+
         # Pointing a mutant at a non-existent step must fail.
         with_stale = list(mutants) + [("R1", "fake_mutant", "nonexistent.step", mutants[0][3])]
         stale_problems = _check_mutant_step_coverage(loop_steps, with_stale, defined_funcs)
@@ -1705,6 +1912,13 @@ class DocsContractTest(unittest.TestCase):
             "steps: 9",
             "tests (412)",
             "checks: 9",
+            "mutants (currently 102)",
+            "mutant total: 102",
+            "102 targeted mutators",
+            "65 recorded steps",
+            "each of the 102 targeted cases",
+            "nine feature areas",
+            "twelve mutants",
         ]
         for phrase in positive_cases:
             matches = _find_hardcoded_counts(f"Prose with {phrase} here.\n", "<positive>")
@@ -1727,6 +1941,10 @@ class DocsContractTest(unittest.TestCase):
             "Wait 10 seconds between checks.\n",
             "Use --limit 500 checks sparingly.\n",
             "Set mode 600 before the checks.\n",
+            "On failure, exit `1` checks the error code.\n",
+            "Allow at most 100 checks per batch.\n",
+            "Supports 1 to 500 checks in one call.\n",
+            "Run the 3 checks below before shipping.\n",
             "```sh\nRan 412 tests in 1.234s\n102/102\n```\n",
             "~~~\n102 targeted mutants\n~~~\n",
         ]

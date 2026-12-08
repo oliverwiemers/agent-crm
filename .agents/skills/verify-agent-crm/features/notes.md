@@ -17,7 +17,7 @@ Notes lets a user attach a timestamped note or interaction log to an existing co
 
 Preconditions:
 
-- `$WORK_DIR` holds a fresh copy of `crm` and `demo.json` initialized with `./crm init`.
+- `$WORK_DIR` is the isolated temp workspace created by `verify-loop.sh`, holding a fresh copy of `crm` and `demo.json` initialized with `./crm init`.
 - `AGENT_CRM_ACTOR` is set to `outreach-agent`.
 - `CONTACT_ID` is set to an existing contact ID (for example `CONTACT_ID=1` from `demo.json`, or captured via `CONTACT_ID=$(./crm contact add --kind person --name "Ada Lovelace" | python3 -c "import json, sys; print(json.load(sys.stdin)['data']['contact']['id'])")`).
 
@@ -26,7 +26,7 @@ Preconditions:
 - **Confirm persistence and ordering.** Read the contact back. Run `./crm contact show "$CONTACT_ID"`. Exit code is `0` and `data.notes` lists both notes in ascending `id` order with matching `channel`, `body`, and UTC `created_at`.
 - **Reject missing contact.** Target an absent contact ID. Run `./crm note add --contact 9999 --body "Orphan note"`. Exit code is `1`, `ok` is `false`, `command` is `"note.add"`, and `error.code` is `"not_found"`.
 - **Reject invalid channel.** Pass an unsupported channel name. Run `./crm note add --contact "$CONTACT_ID" --channel sms --body "Bad channel"`. Exit code is `2` and `error.code` is `"invalid_args"`.
-- **Proof.** Record the `note add`, `contact show`, and `audit` transcripts in `$EVIDENCE_DIR/transcript.log`. Confirm the failed `note add` calls created zero audit entries.
+- **Proof.** `verify-loop.sh` records the `note add`, `contact show`, and `audit` transcripts in the run's `transcript.log` and confirms the failed `note add` calls created zero audit entries.
 
 ## Gotchas
 

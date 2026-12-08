@@ -19,7 +19,7 @@ Error envelope guarantees that every failed `./crm` invocation prints one JSON o
 
 Preconditions:
 
-- `$WORK_DIR` holds a fresh copy of `crm` and `demo.json`.
+- `$WORK_DIR` is the isolated temp workspace created by `verify-loop.sh`, holding a fresh copy of `crm` and `demo.json`.
 - For precedence checks against an absent database, `data/crm.db` does not exist yet in `$WORK_DIR`.
 
 - **Unknown or missing subcommand.** Run `./crm` and `./crm contact delete 1`. Both exit `2`, print one JSON line with `"ok": false`, `"command": null`, and `"error": {"code": "invalid_args", ...}`.
@@ -29,7 +29,7 @@ Preconditions:
 - **Precedence 3 over 4 (`db_error` over `not_found`).** Before `./crm init`, run `./crm contact show 999`. Exit code is `1`, `command` is `"contact.show"`, and `error.code` is `"db_error"`.
 - **Strict flag parsing on an initialized DB.** Run `./crm init`, then test `./crm contact list --lim 5`, `./crm contact add --kind=person --name=Ada --actor=a`, and `./crm contact list --actor a`. Every call exits `2` with `error.code` equal to `"invalid_args"`.
 - **Help exception.** Run `./crm --help` and `./crm contact add --help`. Both exit `0` and print plain-text lines starting with `Usage:` (not JSON).
-- **Proof.** Record exit codes and raw `stdout` for every case in `$EVIDENCE_DIR/transcript.log` and confirm `python3 -m json.tool` parses every non-help error response as a single JSON object.
+- **Proof.** `verify-loop.sh` records exit codes and raw `stdout` for every case in the run's `transcript.log` and confirms every non-help error response parses as a single JSON object (e.g. with `python3 -m json.tool`).
 
 ## Gotchas
 

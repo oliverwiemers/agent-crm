@@ -21,7 +21,7 @@ Audit trail records one hash-chained, append-only attribution entry for every su
 
 Preconditions:
 
-- `$WORK_DIR` holds a fresh copy of `crm` and `demo.json` initialized with `./crm init`.
+- `$WORK_DIR` is the isolated temp workspace created by `verify-loop.sh`, holding a fresh copy of `crm` and `demo.json` initialized with `./crm init`.
 - No write commands have run yet when starting the recipe.
 
 - **Confirm empty trail after init.** Run `./crm audit`. Exit code is `0`, `ok` is `true`, `command` is `"audit"`, and `data.entries` is `[]`.
@@ -52,7 +52,7 @@ Preconditions:
   - A hash mismatch, a prefix edit in the first `N` entries exceeding `B` (`B > 0` recorded via `--anchor-new`), or a tombstone added in the first `N` entries exceeding `R` exits `1` with `audit_broken`, `reason: "anchor_mismatch"` and appends no line.
   - An edit after position `N` on a `B=1` anchored DB exits `1` with `audit_broken`, `reason: "new_break"`, `new_bad_ids` populated, and appends no line.
   - Baselining a chain with an ID gap (e.g., 5 entries with id `2` deleted) via `--anchor-new` writes `N=4` with the hash of the 4th entry in id order (`id=5`), passes immediate re-verify, and advances to `N=5` after a subsequent CLI write.
-- **Proof.** Record all `audit` and `verify-audit` outputs in `$EVIDENCE_DIR/transcript.log` and confirm failed writes do not increment the entry count and failed anchor checks leave anchor files unchanged.
+- **Proof.** `verify-loop.sh` records all `audit` and `verify-audit` outputs in the run's `transcript.log` and confirms failed writes do not increment the entry count and failed anchor checks leave anchor files unchanged.
 
 ## Gotchas
 

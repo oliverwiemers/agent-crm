@@ -18,7 +18,7 @@ Modes and paths enforces the boundary between `demo` and `real` databases: `init
 
 Preconditions:
 
-- `$WORK_DIR` holds a fresh isolated copy of `crm` and `demo.json` (which acts as the checkout running `crm`).
+- `$WORK_DIR` is the isolated temp workspace created by `verify-loop.sh`, holding a fresh copy of `crm` and `demo.json` (which acts as the checkout running `crm`).
 - `$REAL_DIR` is a fresh temporary directory outside `$WORK_DIR` (for example under `/tmp`) so its paths satisfy the outside-repo rule.
 - `AGENT_CRM_DB`, `AGENT_CRM_ACTOR`, and `AGENT_CRM_EXPECT_MODE` are unset unless passed explicitly on a command.
 
@@ -36,7 +36,7 @@ Preconditions:
 - **Refuse a `real` database copied into `data/`.** Copy `$REAL_DIR/loop.db` to `$WORK_DIR/data/crm.db`. With `AGENT_CRM_DB` unset, every command other than `status` exits `1` with `"refused"` and leaves bytes unchanged, while `./crm status` exits `0` with `mode: "real"`, `data.kind: "current"`, and `data.path_ok: false`.
 - **Refuse mode switch on existing databases.** Run `AGENT_CRM_DB="$REAL_DIR/existing_demo.db" ./crm init --mode real` against a `demo` DB and `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm init --mode demo` against a `real` DB. Both exit `1` with `"refused"` and leave file bytes unchanged.
 - **Refuse in-repo `--anchor-file` for a `real` database.** Run `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm verify-audit --anchor-file "$WORK_DIR/bad.anchor" --anchor-new` (and against an existing anchor file or in-repo symlink to `$REAL_DIR/loop.anchor`). All exit `1` with `error.code` equal to `"refused"`, no `error.details`, and no file created or modified.
-- **Proof.** Record all command outputs, permission checks, and byte-equality checks in `$EVIDENCE_DIR/transcript.log`.
+- **Proof.** `verify-loop.sh` records all command outputs, permission checks, and byte-equality checks in the run's `transcript.log`.
 
 ## Gotchas
 

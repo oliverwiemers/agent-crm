@@ -19,7 +19,7 @@ Status inspects a database path and never creates a database file; opening a WAL
 
 Preconditions:
 
-- `$WORK_DIR` holds a fresh copy of `crm` and `demo.json`.
+- `$WORK_DIR` is the isolated temp workspace created by `verify-loop.sh`, holding a fresh copy of `crm` and `demo.json`.
 - `AGENT_CRM_DB`, `AGENT_CRM_ACTOR`, and `AGENT_CRM_EXPECT_MODE` are unset unless explicitly passed to a command.
 
 - **Inspect an absent path.** Run `AGENT_CRM_DB="$WORK_DIR/missing.db" ./crm status`. Exit code is `0`, top-level `mode` is `null`, `data.kind` is `"absent"`, metadata, counts, and `data.expect_mode_ok` are `null`, and `$WORK_DIR/missing.db` still does not exist.
@@ -28,7 +28,7 @@ Preconditions:
 - **Inspect a legacy v1 or damaged file.** Point `AGENT_CRM_DB` at a v1 database (the four v1 tables without `crm_meta`) or a damaged database (for example, zero-row `crm_meta`, a dropped meta trigger, or an extra `sqlitex_shadow` table) and run `./crm status`. Exit code is `0`, `data.kind` is `"legacy_v1"` (counts populated, metadata and `expect_mode_ok` `null`) or `"damaged"` (metadata, counts, and `expect_mode_ok` `null`), and the file bytes are unchanged.
 - **Inspect a foreign file.** Write `"not a sqlite file\n"` to `$WORK_DIR/other.db` and run `AGENT_CRM_DB="$WORK_DIR/other.db" ./crm status`. Exit code is `0`, `data.kind` is `"foreign"`, metadata, counts, and `expect_mode_ok` are `null`, and the file bytes are unchanged.
 - **Reject `--actor`.** Run `./crm status --actor a`. Exit code is `2` with `error.code` equal to `"invalid_args"`.
-- **Proof.** Record command outputs and before/after file byte checks in `$EVIDENCE_DIR/transcript.log`.
+- **Proof.** `verify-loop.sh` records command outputs and before/after file byte checks in the run's `transcript.log`.
 
 ## Gotchas
 

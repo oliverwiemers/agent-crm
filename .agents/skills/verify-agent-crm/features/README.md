@@ -2,12 +2,14 @@
 
 This directory is the maintained source for verifying the user-facing behavior of `./crm`. Read this index before running commands, then follow the matching feature file.
 
+Run the recipes through `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` (or `python3 -m unittest discover -s tests` for unit-test-only cases); `verify-loop.sh` creates the isolated temp workspace and writes the evidence transcript. Manual launch/Doctor snippets are not maintained.
+
 ## Baseline preconditions
 
-- Create a disposable temp workspace containing copies of `crm` and `demo.json`, or set `AGENT_CRM_DB` to a disposable file under `/tmp`.
+- Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh`, which creates an isolated temp workspace (`$WORK_DIR`) containing copies of `crm` and `demo.json` under `/tmp`.
 - Never run verification against `data/crm.db` in the working tree.
 - Initialize the disposable database with `./crm init` so it starts with the 4 demo contacts, 3 demo notes, 4 demo follow-ups, and 0 audit entries.
-- Confirm Python 3.9 or newer with `sqlite3` is available and the `Doctor` check in [`../SKILL.md`](../SKILL.md) passes.
+- Confirm Python 3.9 or newer with `sqlite3` is available (see [`../SKILL.md`](../SKILL.md) for running `verify-loop.sh` and `mutation-check.sh`).
 - Export `AGENT_CRM_ACTOR` or pass `--actor <name>` after the subcommand for write commands.
 
 ## Driving conventions
@@ -16,7 +18,7 @@ This directory is the maintained source for verifying the user-facing behavior o
 - Treat every command and flag as literal. Keep full flag names and space-separated values unchanged.
 - Parse `stdout` with `python3`. Do not depend on `jq`.
 - Verify that every non-help command prints one JSON object to `stdout` and nothing else to `stdout`.
-- Delete temporary workspaces and temporary databases during cleanup, and keep evidence files under `/tmp`.
+- `verify-loop.sh` deletes its temporary workspaces and temporary databases during cleanup while keeping evidence files (`transcript.log` and `summary.json`) under `/tmp` (or `VERIFY_EVIDENCE_DIR`).
 
 ## Proof and skip reporting
 

@@ -22,7 +22,7 @@ Init and reset safety ensures `./crm init` creates a schema v3 `demo` database o
 
 Preconditions:
 
-- `$WORK_DIR` holds a fresh copy of `crm` and `demo.json` with no `data/crm.db` yet.
+- `$WORK_DIR` is the isolated temp workspace created by `verify-loop.sh`, holding a fresh copy of `crm` and `demo.json` with no `data/crm.db` yet.
 - `AGENT_CRM_DB` is unset or points inside `$WORK_DIR`.
 - `AGENT_CRM_ACTOR` and `AGENT_CRM_EXPECT_MODE` are unset in the shell session (or cleared with `env -u AGENT_CRM_ACTOR -u AGENT_CRM_EXPECT_MODE` when testing guards).
 
@@ -36,8 +36,8 @@ Preconditions:
 - **Verify legacy v1 refusal and rebuild.** Create a v1 database with only the four v1 tables (no `crm_meta`). Run `./crm contact list` and `./crm init` against it: both exit `1` with `error.code` equal to `"db_error"` and a reset hint, leaving bytes unchanged. Then run `./crm reset --yes --actor "triage-agent"`: exit code is `0`, `mode` is `"demo"`, counts match `demo.json`, and `./crm status` reports `kind: "current"` and `schema_version: 3`.
 - **Verify `real` mode reset refusal and `crm_meta` triggers.** Against a schema v3 database with `mode: "real"` at an explicit outside-repo path (outside `$WORK_DIR`), run `./crm reset --yes --actor "triage-agent"`. Exit code is `1`, `error.code` is `"refused"`, and the file bytes are unchanged; plain `./crm init` preserves `mode: "real"` with `created: false`. Against an initialized demo database, confirm `sqlite3` `INSERT OR REPLACE INTO crm_meta ...` fails with `IntegrityError`. See [`modes-and-paths.md`](./modes-and-paths.md) for the full `init --mode real` and path-guard recipes.
 - **Verify `AGENT_CRM_EXPECT_MODE` mismatch and on-create guard.** Run `AGENT_CRM_EXPECT_MODE=real ./crm contact list` and `AGENT_CRM_EXPECT_MODE=invalid ./crm contact list` on a demo database (both exit `1` with `"refused"`). On an absent path, run `AGENT_CRM_EXPECT_MODE=real ./crm init` and `AGENT_CRM_EXPECT_MODE=real ./crm reset --yes --actor ops` (both exit `1` with `"refused"` and create no file).
-- **Verify missing or invalid `demo.json` handling (manual recipe; not driven by `verify-loop.sh`).** Create `$WORK_DIR/bad-seed/`, copy only `crm` into it (no `demo.json`), and run `(cd "$WORK_DIR/bad-seed" && ./crm init)`. Exit code is `1`, `error.code` is `"db_error"`, and `$WORK_DIR/bad-seed/data/crm.db` is not created.
-- **Proof.** Record command outputs and byte-equality checks on `$BAD_DB` and `$WORK_DIR/zero_tables.db` in `$EVIDENCE_DIR/transcript.log`.
+- **Verify missing or invalid `demo.json` handling (covered by `python3 -m unittest discover -s tests`; not driven by `verify-loop.sh`).** Create `$WORK_DIR/bad-seed/`, copy only `crm` into it (no `demo.json`), and run `(cd "$WORK_DIR/bad-seed" && ./crm init)`. Exit code is `1`, `error.code` is `"db_error"`, and `$WORK_DIR/bad-seed/data/crm.db` is not created.
+- **Proof.** `verify-loop.sh` records command outputs and byte-equality checks on `$BAD_DB` and `$WORK_DIR/zero_tables.db` in the run's `transcript.log`.
 
 ## Gotchas
 
