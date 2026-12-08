@@ -12,6 +12,7 @@ import statistics
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -3936,6 +3937,7 @@ class CrmCliTest(unittest.TestCase):
 
         # Build valid CLI invocations for every command in crm.COMMANDS.
         out_anchor = outside / "copied.anchor"
+        out_backup = outside / "copied_backup.db"
         cmd_invocations: dict[tuple[str, ...], list[list[str]]] = {
             ("init",): [["init"], ["init", "--mode", "real"], ["init", "--mode", "demo"]],
             ("status",): [["status"]],
@@ -3951,6 +3953,7 @@ class CrmCliTest(unittest.TestCase):
             ("followup", "close"): [["followup", "close", str(fid), "--actor", "ops"]],
             ("audit",): [["audit"]],
             ("verify-audit",): [["verify-audit"], ["verify-audit", "--anchor-file", str(out_anchor), "--anchor-new"]],
+            ("backup",): [["backup", "--out", str(out_backup)]],
         }
         self.assertEqual(
             set(cmd_invocations.keys()),
@@ -3978,6 +3981,7 @@ class CrmCliTest(unittest.TestCase):
                     self.assertEqual(payload["error"]["code"], "refused", f"argv={argv}: {payload}")
                 self.assertEqual(copied_db.read_bytes(), before_bytes, f"bytes changed for argv={argv}")
                 self.assertFalse(out_anchor.exists(), f"anchor created during refused argv={argv}")
+                self.assertFalse(out_backup.exists(), f"backup created during refused argv={argv}")
 
     def test_r4_verify_audit_anchor_outside_repo_rule_for_real_db(self) -> None:
         checkout = self._make_checkout_copy("r4_anchor_checkout")
@@ -4509,6 +4513,644 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "refused")
             self.assertIn("Database already exists in 'real' mode; cannot initialize as 'demo'", ctx.exception.message)
             self.assertEqual(raced_demo.read_bytes(), demo_bytes["data"])
+
+    def test_r5_backup_demo_and_restore_recipe(self) -> None:
+        self.init_db()
+        code, st0, _ = self.run_crm("status")
+        self.assertEqual(code, 0, st0)
+        db_id = st0["data"]["db_id"]
+        gen_hash = st0["data"]["head_hash"]
+
+        # 1. Backup empty-chain demo DB under permissive umask -> mode 0400, genesis head_hash, chain_ok=True.
+        bak0 = Path(self.tmpdir.name) / "demo_empty_bak.db"
+        prev_umask = os.umask(0o022)
+        try:
+            code, res0, _ = self.run_crm("backup", "--out", str(bak0))
+        finally:
+            os.umask(prev_umask)
+        self.assertEqual(code, 0, res0)
+        self.assertEqual(res0["command"], "backup")
+        self.assertEqual(res0["mode"], "demo")
+        self.assertEqual(
+            res0["data"],
+            {
+                "path": os.path.abspath(str(bak0)),
+                "mode": "demo",
+                "db_id": db_id,
+                "contacts": 4,
+                "notes": 3,
+                "followups": 4,
+                "audit_entries": 0,
+                "head_hash": gen_hash,
+                "chain_ok": True,
+            },
+        )
+        self.assertEqual(os.stat(bak0).st_mode & 0o777, 0o400)
+
+        # Direct write against the 0400 backup fails with db_error and leaves bytes unchanged.
+        bak0_bytes = bak0.read_bytes()
+        code, ro_err, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Should Fail", "--actor", "ops",
+            db_path=str(bak0),
+        )
+        self.assertEqual(code, 1, ro_err)
+        self.assertEqual(ro_err["error"]["code"], "db_error")
+        self.assertEqual(bak0.read_bytes(), bak0_bytes)
+
+        # 2. Write a contact, take a populated backup, and follow the restore recipe.
+        code, add_res, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Ada Lovelace", "--actor", "ops",
+        )
+        self.assertEqual(code, 0, add_res)
+        code, va_src, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 0, va_src)
+        src_head = va_src["data"]["head_hash"]
+
+        bak1 = Path(self.tmpdir.name) / "demo_pop_bak.db"
+        code, res1, _ = self.run_crm("backup", "--out", str(bak1))
+        self.assertEqual(code, 0, res1)
+        self.assertEqual(res1["mode"], "demo")
+        self.assertEqual(res1["data"]["db_id"], db_id)
+        self.assertEqual(res1["data"]["contacts"], 5)
+        self.assertEqual(res1["data"]["audit_entries"], 1)
+        self.assertEqual(res1["data"]["head_hash"], src_head)
+        self.assertTrue(res1["data"]["chain_ok"])
+        self.assertEqual(os.stat(bak1).st_mode & 0o777, 0o400)
+
+        # Restore recipe: copy, chmod 600, verify-audit, status, new anchor, contact add.
+        restored = Path(self.tmpdir.name) / "demo_restored.db"
+        shutil.copy2(bak1, restored)
+        os.chmod(restored, 0o600)
+
+        code, va_rest, _ = self.run_crm("verify-audit", db_path=str(restored))
+        self.assertEqual(code, 0, va_rest)
+        self.assertEqual(va_rest["data"]["head_hash"], res1["data"]["head_hash"])
+        self.assertEqual(va_rest["data"]["entries"], 1)
+
+        code, st_rest, _ = self.run_crm("status", db_path=str(restored))
+        self.assertEqual(code, 0, st_rest)
+        self.assertEqual(st_rest["mode"], "demo")
+        self.assertEqual(st_rest["data"]["db_id"], db_id)
+
+        rest_anchor = Path(self.tmpdir.name) / "demo_restored.anchor"
+        code, va_anc, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(rest_anchor), "--anchor-new",
+            db_path=str(restored),
+        )
+        self.assertEqual(code, 0, va_anc)
+        self.assertTrue(rest_anchor.exists())
+
+        code, post_add, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Grace Hopper", "--actor", "ops",
+            db_path=str(restored),
+        )
+        self.assertEqual(code, 0, post_add)
+        new_cid = post_add["data"]["contact"]["id"]
+        code, show_res, _ = self.run_crm("contact", "show", str(new_cid), db_path=str(restored))
+        self.assertEqual(code, 0, show_res)
+        self.assertEqual(show_res["data"]["contact"]["name"], "Grace Hopper")
+
+    def test_r5_backup_real_outside_and_in_repo_refusals(self) -> None:
+        checkout = self._make_checkout_copy("r5_real_checkout")
+        outside = Path(self.tmpdir.name) / "r5_real_outside"
+        outside.mkdir()
+        real_db = outside / "real.db"
+
+        code, init_res, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, init_res)
+        code, add_res, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Real Person", "--actor", "ops",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, add_res)
+        code, st_src, _ = self.run_crm(
+            "status", crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, st_src)
+        db_id = st_src["data"]["db_id"]
+        head_hash = st_src["data"]["head_hash"]
+
+        # Outside backup succeeds (absolute and relative when cwd is outside).
+        real_bak = outside / "real_bak.db"
+        code, bak_res, _ = self.run_crm(
+            "backup", "--out", str(real_bak),
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+            env_extra={"AGENT_CRM_EXPECT_MODE": "real"},
+        )
+        self.assertEqual(code, 0, bak_res)
+        self.assertEqual(bak_res["mode"], "real")
+        self.assertEqual(bak_res["data"]["mode"], "real")
+        self.assertEqual(bak_res["data"]["db_id"], db_id)
+        self.assertEqual(bak_res["data"]["contacts"], 1)
+        self.assertEqual(bak_res["data"]["audit_entries"], 1)
+        self.assertEqual(bak_res["data"]["head_hash"], head_hash)
+        self.assertTrue(bak_res["data"]["chain_ok"])
+        self.assertEqual(os.stat(real_bak).st_mode & 0o777, 0o400)
+
+        code, rel_bak_res, _ = self.run_crm(
+            "backup", "--out", "rel_outside_bak.db",
+            crm_bin=checkout / "crm", cwd=str(outside), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, rel_bak_res)
+        self.assertTrue((outside / "rel_outside_bak.db").exists())
+
+        # Restore recipe on real backup.
+        restored = outside / "real_restored.db"
+        shutil.copy2(real_bak, restored)
+        os.chmod(restored, 0o600)
+        code, va_r, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(outside / "restored.anchor"), "--anchor-new",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(restored),
+        )
+        self.assertEqual(code, 0, va_r)
+        self.assertEqual(va_r["data"]["head_hash"], head_hash)
+        code, st_r, _ = self.run_crm(
+            "status", crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(restored),
+        )
+        self.assertEqual(code, 0, st_r)
+        self.assertEqual(st_r["mode"], "real")
+        self.assertEqual(st_r["data"]["db_id"], db_id)
+        self.assertTrue(st_r["data"]["path_ok"])
+        code, add_r, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Restored Real", "--actor", "ops",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(restored),
+        )
+        self.assertEqual(code, 0, add_r)
+        self.assertEqual(add_r["mode"], "real")
+
+        # In-repo backup paths for real DB must all be refused without creating files.
+        in_repo_link_out = checkout / "link_to_outside"
+        os.symlink(str(outside), str(in_repo_link_out))
+        outside_link_in = outside / "link_to_repo"
+        os.symlink(str(checkout), str(outside_link_in))
+        (checkout / "data").mkdir(exist_ok=True)
+
+        bad_targets: list[tuple[str, str, Path]] = [
+            ("direct", str(checkout / "bad_direct.db"), checkout / "bad_direct.db"),
+            ("nested", str(checkout / "data" / "bad_nested.db"), checkout / "data" / "bad_nested.db"),
+            ("rel_in_repo", "bad_rel.db", checkout / "bad_rel.db"),
+            ("in_repo_symlink", str(in_repo_link_out / "bad_via_in_sym.db"), outside / "bad_via_in_sym.db"),
+            ("out_symlink_to_repo", str(outside_link_in / "bad_via_out_sym.db"), checkout / "bad_via_out_sym.db"),
+        ]
+        swapped = checkout.name.swapcase()
+        case_checkout = checkout.parent / swapped
+        if swapped != checkout.name and case_checkout.exists() and os.path.samefile(str(case_checkout), str(checkout)):
+            bad_targets.append(("case_variant", str(case_checkout / "bad_case.db"), checkout / "bad_case.db"))
+        data_st = os.stat(checkout / "data")
+        volfs_data = f"/.vol/{data_st.st_dev}/{data_st.st_ino}"
+        if (
+            sys.platform == "darwin"
+            and os.path.isdir("/.vol")
+            and os.path.isdir(volfs_data)
+            and os.path.samefile(volfs_data, str(checkout / "data"))
+        ):
+            bad_targets.append(("volfs", f"{volfs_data}/bad_volfs.db", checkout / "data" / "bad_volfs.db"))
+
+        for label, out_arg, check_path in bad_targets:
+            code, err, _ = self.run_crm(
+                "backup", "--out", out_arg,
+                crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+            )
+            self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
+            self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
+            self.assertFalse(check_path.exists(), f"{label}: created file {check_path}")
+
+    def test_r5_backup_refuses_existing_paths_and_symlinks(self) -> None:
+        self.init_db()
+        base = Path(self.tmpdir.name)
+
+        existing_file = base / "existing.db"
+        existing_file.write_bytes(b"sentinel-bytes")
+        zero_file = base / "zero.db"
+        zero_file.write_bytes(b"")
+        existing_dir = base / "existing_dir"
+        existing_dir.mkdir()
+        link_to_existing = base / "link_existing.db"
+        os.symlink(str(existing_file), str(link_to_existing))
+        dangling_target = base / "missing_target.db"
+        dangling_link = base / "dangling.db"
+        os.symlink(str(dangling_target), str(dangling_link))
+        dangling_deep_target = base / "no_such_dir" / "deep.db"
+        dangling_deep = base / "dangling_deep.db"
+        os.symlink(str(dangling_deep_target), str(dangling_deep))
+        src_bytes = Path(self.db_path).read_bytes()
+
+        for label, target_path in [
+            ("existing_file", existing_file),
+            ("zero_file", zero_file),
+            ("existing_dir", existing_dir),
+            ("link_to_existing", link_to_existing),
+            ("dangling_link", dangling_link),
+            ("dangling_deep", dangling_deep),
+            ("self_db", Path(self.db_path)),
+        ]:
+            code, err, _ = self.run_crm("backup", "--out", str(target_path))
+            self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
+            self.assertEqual(err["command"], "backup", f"{label}: {err}")
+            self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
+
+        self.assertEqual(existing_file.read_bytes(), b"sentinel-bytes")
+        self.assertEqual(zero_file.read_bytes(), b"")
+        self.assertTrue(existing_dir.is_dir())
+        self.assertTrue(os.path.islink(link_to_existing))
+        self.assertTrue(os.path.islink(dangling_link) and not dangling_target.exists())
+        self.assertTrue(os.path.islink(dangling_deep) and not dangling_deep_target.exists())
+        self.assertEqual(Path(self.db_path).read_bytes(), src_bytes)
+
+    def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
+        self.init_db()
+        code, add_res, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Alice", "--actor", "ops",
+        )
+        self.assertEqual(code, 0, add_res)
+
+        # 1. Tamper audit entry 1 while keeping triggers intact -> backup succeeds with chain_ok=False.
+        broken_db = Path(self.tmpdir.name) / "broken_src.db"
+        shutil.copy2(self.db_path, broken_db)
+        conn = sqlite3.connect(str(broken_db))
+        try:
+            trig_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='audit_entries_no_update'"
+            ).fetchone()[0]
+            conn.execute("DROP TRIGGER audit_entries_no_update")
+            conn.execute("UPDATE audit_entries SET actor = 'tampered' WHERE id = 1")
+            conn.execute(trig_sql)
+            expected_head = conn.execute("SELECT hash FROM audit_entries WHERE id = 1").fetchone()[0]
+            conn.commit()
+        finally:
+            conn.close()
+
+        broken_bak = Path(self.tmpdir.name) / "broken_bak.db"
+        code, bak_res, _ = self.run_crm("backup", "--out", str(broken_bak), db_path=str(broken_db))
+        self.assertEqual(code, 0, bak_res)
+        self.assertEqual(bak_res["data"]["chain_ok"], False)
+        self.assertEqual(bak_res["data"]["head_hash"], expected_head)
+        self.assertEqual(os.stat(broken_bak).st_mode & 0o777, 0o400)
+
+        restored_broken = Path(self.tmpdir.name) / "restored_broken.db"
+        shutil.copy2(broken_bak, restored_broken)
+        os.chmod(restored_broken, 0o600)
+        code, va_err, _ = self.run_crm("verify-audit", db_path=str(restored_broken))
+        self.assertEqual(code, 1, va_err)
+        self.assertEqual(va_err["error"]["code"], "audit_broken")
+
+        # 2. Undecodable tail hash -> backup still succeeds with chain_ok=False and head_hash=None.
+        undec_db = Path(self.tmpdir.name) / "undec_src.db"
+        shutil.copy2(self.db_path, undec_db)
+        conn = sqlite3.connect(str(undec_db))
+        try:
+            trig_sql = conn.execute(
+                "SELECT sql FROM sqlite_master WHERE type='trigger' AND name='audit_entries_no_update'"
+            ).fetchone()[0]
+            conn.execute("DROP TRIGGER audit_entries_no_update")
+            conn.execute("UPDATE audit_entries SET hash = CAST(X'fffe' AS TEXT) WHERE id = 1")
+            conn.execute(trig_sql)
+            conn.commit()
+        finally:
+            conn.close()
+
+        undec_bak = Path(self.tmpdir.name) / "undec_bak.db"
+        code, undec_res, _ = self.run_crm("backup", "--out", str(undec_bak), db_path=str(undec_db))
+        self.assertEqual(code, 0, undec_res)
+        self.assertEqual(undec_res["data"]["chain_ok"], False)
+        self.assertIsNone(undec_res["data"]["head_hash"])
+        self.assertEqual(os.stat(undec_bak).st_mode & 0o777, 0o400)
+
+    def test_r5_backup_validation_precedence_and_wal(self) -> None:
+        base = Path(self.tmpdir.name)
+
+        # Missing --out, empty --out, --actor rejected -> invalid_args (exit 2).
+        for argv in (
+            ["backup"],
+            ["backup", "--out", "   "],
+            ["backup", "--out", str(base / "x.db"), "--actor", "alice"],
+        ):
+            code, err, _ = self.run_crm(*argv)
+            self.assertEqual(code, 2, f"argv={argv}: {err}")
+            self.assertEqual(err["command"], "backup")
+            self.assertEqual(err["error"]["code"], "invalid_args")
+
+        # Absent DB + existing --out -> db_error beats refused; existing file untouched.
+        existing = base / "existing_prec.db"
+        existing.write_bytes(b"keep-me")
+        code, err, _ = self.run_crm("backup", "--out", str(existing))
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertEqual(existing.read_bytes(), b"keep-me")
+
+        self.init_db()
+
+        # AGENT_CRM_ACTOR ignored on read command backup.
+        bak_actor = base / "bak_ignore_actor.db"
+        code, ok_res, _ = self.run_crm(
+            "backup", "--out", str(bak_actor), env_extra={"AGENT_CRM_ACTOR": "ignored"},
+        )
+        self.assertEqual(code, 0, ok_res)
+
+        # AGENT_CRM_EXPECT_MODE mismatch -> refused, creates no file.
+        bak_exp = base / "bak_exp_mismatch.db"
+        code, exp_err, _ = self.run_crm(
+            "backup", "--out", str(bak_exp), env_extra={"AGENT_CRM_EXPECT_MODE": "real"},
+        )
+        self.assertEqual(code, 1, exp_err)
+        self.assertEqual(exp_err["error"]["code"], "refused")
+        self.assertFalse(bak_exp.exists())
+
+        # Missing parent directory -> db_error.
+        code, mp_err, _ = self.run_crm("backup", "--out", str(base / "no_parent_dir" / "bak.db"))
+        self.assertEqual(code, 1, mp_err)
+        self.assertEqual(mp_err["error"]["code"], "db_error")
+
+        # WAL-mode source DB produces clean 0400 backup with no -wal/-shm sidecars and restores cleanly.
+        wal_dir = base / "wal_check"
+        wal_dir.mkdir()
+        wal_src = wal_dir / "src.db"
+        shutil.copy2(self.db_path, wal_src)
+        wconn = sqlite3.connect(str(wal_src))
+        try:
+            self.assertEqual(wconn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+        finally:
+            wconn.close()
+        code, add_w, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "WAL User", "--actor", "ops",
+            db_path=str(wal_src),
+        )
+        self.assertEqual(code, 0, add_w)
+        wal_bak_dir = base / "wal_bak_out"
+        wal_bak_dir.mkdir()
+        wal_bak = wal_bak_dir / "wal_bak.db"
+        code, wal_res, _ = self.run_crm("backup", "--out", str(wal_bak), db_path=str(wal_src))
+        self.assertEqual(code, 0, wal_res)
+        self.assertTrue(wal_res["data"]["chain_ok"])
+        self.assertEqual(wal_res["data"]["contacts"], 5)
+        self.assertEqual(os.stat(wal_bak).st_mode & 0o777, 0o400)
+        self.assertEqual(sorted(p.name for p in wal_bak_dir.iterdir()), ["wal_bak.db"])
+
+        wal_restored = base / "wal_restored.db"
+        shutil.copy2(wal_bak, wal_restored)
+        os.chmod(wal_restored, 0o600)
+        code, va_w, _ = self.run_crm("verify-audit", db_path=str(wal_restored))
+        self.assertEqual(code, 0, va_w)
+        self.assertEqual(va_w["data"]["head_hash"], wal_res["data"]["head_hash"])
+
+    def test_r5_backup_unlinks_partial_on_failure_and_reads_from_destination(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        code, add_res, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Initial", "--actor", "ops",
+        )
+        self.assertEqual(code, 0, add_res)
+        code, st1, _ = self.run_crm("status")
+        self.assertEqual(code, 0, st1)
+        initial_head = st1["data"]["head_hash"]
+
+        target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
+        base = Path(self.tmpdir.name)
+        real_connect = crm_mod.connect_sqlite
+
+        # 1. Failure mid-backup unlinks partial file.
+        partial1 = base / "partial_backup_fail.db"
+
+        class FailingBackupConn:
+            def __init__(self, inner: sqlite3.Connection) -> None:
+                self._inner = inner
+
+            def backup(self, dst: sqlite3.Connection) -> None:
+                dst.execute("CREATE TABLE partial_marker(x INT)")
+                dst.commit()
+                raise sqlite3.OperationalError("simulated disk full")
+
+            def __getattr__(self, name: str):
+                return getattr(self._inner, name)
+
+        def connect_failing_src(path: str):
+            c = real_connect(path)
+            if os.path.abspath(path) == os.path.abspath(self.db_path):
+                return FailingBackupConn(c)
+            return c
+
+        with mock.patch.object(crm_mod, "connect_sqlite", side_effect=connect_failing_src):
+            with self.assertRaises(sqlite3.OperationalError):
+                crm_mod.handle_backup({"out": str(partial1)}, None, target)
+        self.assertFalse(partial1.exists(), "partial backup file was not unlinked on backup failure")
+
+        # 2. Failure on chmod 0400 unlinks partial file.
+        partial2 = base / "partial_chmod_fail.db"
+        with mock.patch.object(crm_mod.os, "chmod", side_effect=PermissionError("chmod failed")):
+            with self.assertRaises(PermissionError):
+                crm_mod.handle_backup({"out": str(partial2)}, None, target)
+        self.assertFalse(partial2.exists(), "partial backup file was not unlinked on chmod failure")
+
+        # 3. Failure after chmod 0400 (during destination verify) still unlinks the 0400 partial file.
+        partial3 = base / "partial_verify_fail.db"
+        with mock.patch.object(crm_mod, "verify_chain", side_effect=RuntimeError("verify boom")):
+            with self.assertRaises(RuntimeError):
+                crm_mod.handle_backup({"out": str(partial3)}, None, target)
+        self.assertFalse(partial3.exists(), "0400 partial backup file was not unlinked on verify failure")
+
+        # 4. Concurrent inode swap at --out before failure must NOT unlink the replacement inode.
+        swapped_out = base / "swapped_out.db"
+        other_file = base / "other_owner.db"
+        other_file.write_bytes(b"other-owner-data")
+        other_st = os.stat(other_file)
+        other_key = (other_st.st_dev, other_st.st_ino)
+
+        def chmod_swap_then_fail(path: str, mode: int) -> None:
+            os.replace(str(other_file), path)
+            raise RuntimeError("boom after swap")
+
+        with mock.patch.object(crm_mod.os, "chmod", side_effect=chmod_swap_then_fail):
+            with self.assertRaises(RuntimeError):
+                crm_mod.handle_backup({"out": str(swapped_out)}, None, target)
+        self.assertTrue(swapped_out.exists(), "cleanup unlinked a concurrently replaced file")
+        st_after = os.stat(swapped_out)
+        self.assertEqual((st_after.st_dev, st_after.st_ino), other_key)
+
+        # 5. Proof that head_hash, counts, and chain_ok are read from DESTINATION, not source:
+        #    advance source immediately after conn.backup(dst_conn) finishes.
+        dest_proof_bak = base / "dest_proof.db"
+        real_chmod = os.chmod
+
+        def advance_source_on_chmod(path: str, mode: int) -> None:
+            real_chmod(path, mode)
+            wconn = real_connect(self.db_path)
+            try:
+                wconn.execute("BEGIN IMMEDIATE")
+                cur = wconn.execute(
+                    "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
+                    ("person", "Post-Backup Contact", None, "2026-12-08T00:00:00Z"),
+                )
+                contact = {
+                    "id": int(cur.lastrowid), "kind": "person",
+                    "name": "Post-Backup Contact", "email": None, "created_at": "2026-12-08T00:00:00Z",
+                }
+                crm_mod.append_audit(wconn, "writer", "contact.add", "contact", contact["id"], contact, "2026-12-08T00:00:00Z")
+                wconn.execute("COMMIT")
+            finally:
+                wconn.close()
+
+        with mock.patch.object(crm_mod.os, "chmod", side_effect=advance_source_on_chmod):
+            mode, data = crm_mod.handle_backup({"out": str(dest_proof_bak)}, None, target)
+        self.assertEqual(mode, "demo")
+        self.assertEqual(data["head_hash"], initial_head, "backup read head_hash from source instead of destination")
+        self.assertEqual(data["contacts"], 5)
+        self.assertEqual(data["audit_entries"], 1)
+        self.assertTrue(data["chain_ok"])
+
+        code, st_src_after, _ = self.run_crm("status")
+        self.assertEqual(code, 0, st_src_after)
+        self.assertNotEqual(st_src_after["data"]["head_hash"], initial_head)
+        self.assertEqual(st_src_after["data"]["audit_entries"], 2)
+
+    def test_r5_backup_concurrent_writes_200x_consistent(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        code, st0, _ = self.run_crm("status")
+        self.assertEqual(code, 0, st0)
+        db_id = st0["data"]["db_id"]
+        gen = crm_mod.genesis_hash(db_id, "demo")
+
+        target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
+        stop = threading.Event()
+        writes = [0]
+        writer_errors: list[str] = []
+
+        def writer() -> None:
+            wconn = crm_mod.connect_sqlite(self.db_path)
+            try:
+                while not stop.is_set():
+                    try:
+                        wconn.execute("BEGIN IMMEDIATE")
+                        ts = crm_mod.now_utc()
+                        idx = writes[0] + 1
+                        cur = wconn.execute(
+                            "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
+                            ("person", f"Concurrent {idx}", None, ts),
+                        )
+                        contact = {
+                            "id": int(cur.lastrowid), "kind": "person",
+                            "name": f"Concurrent {idx}", "email": None, "created_at": ts,
+                        }
+                        crm_mod.append_audit(wconn, "p4-writer", "contact.add", "contact", contact["id"], contact, ts)
+                        wconn.execute("COMMIT")
+                        writes[0] += 1
+                        time.sleep(0.002)
+                    except Exception as exc:
+                        try:
+                            wconn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                        writer_errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                wconn.close()
+
+        th = threading.Thread(target=writer)
+        th.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while writes[0] < 5 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertGreaterEqual(writes[0], 5, "background writer did not start writing")
+
+            bak_dir = Path(self.tmpdir.name) / "p4_baks"
+            bak_dir.mkdir()
+            seen_audit_counts: set[int] = set()
+            prev_audit_count = 0
+            for i in range(200):
+                bak_path = bak_dir / f"bak_{i:03d}.db"
+                mode, data = crm_mod.handle_backup({"out": str(bak_path)}, None, target)
+                self.assertEqual(mode, "demo")
+                self.assertEqual(data["mode"], "demo")
+                self.assertEqual(data["db_id"], db_id)
+                self.assertTrue(data["chain_ok"], f"backup {i} had broken chain: {data}")
+                self.assertEqual(os.stat(bak_path).st_mode & 0o777, 0o400)
+                self.assertGreaterEqual(data["audit_entries"], prev_audit_count)
+                prev_audit_count = data["audit_entries"]
+                seen_audit_counts.add(data["audit_entries"])
+
+                vconn = crm_mod.connect_sqlite_uri(str(bak_path), "ro", immutable=True)
+                try:
+                    integ = [r[0] for r in vconn.execute("PRAGMA integrity_check").fetchall()]
+                    self.assertEqual(integ, ["ok"], f"backup {i} integrity_check failed: {integ}")
+                    self.assertEqual(crm_mod.classify(vconn), "current")
+                    vinfo = crm_mod.read_db_info(vconn)
+                    self.assertEqual(vinfo.mode, "demo")
+                    self.assertEqual(vinfo.db_id, db_id)
+                    vcounts = crm_mod.query_counts(vconn)
+                    self.assertEqual(vcounts["contacts"], data["contacts"])
+                    self.assertEqual(vcounts["audit_entries"], data["audit_entries"])
+                    self.assertEqual(
+                        vcounts["contacts"], 4 + vcounts["audit_entries"],
+                        f"backup {i} saw torn transaction: {vcounts}",
+                    )
+                    vchain = crm_mod.verify_chain(crm_mod.fetch_audit_chain_rows(vconn), gen)
+                    self.assertTrue(vchain.ok, f"backup {i} chain failed: {vchain}")
+                    self.assertEqual(vchain.head_hash, data["head_hash"])
+                    self.assertEqual(vchain.entries, data["audit_entries"])
+                finally:
+                    vconn.close()
+                bak_path.unlink()
+        finally:
+            stop.set()
+            th.join(timeout=10.0)
+            self.assertFalse(th.is_alive(), "background writer thread did not stop")
+
+        self.assertEqual(writer_errors, [], f"writer encountered errors: {writer_errors[:5]}")
+        self.assertGreaterEqual(writes[0], 20, f"expected active concurrent writes, got {writes[0]}")
+        self.assertGreaterEqual(
+            len(seen_audit_counts), 5,
+            f"backups did not observe advancing concurrent writes: {sorted(seen_audit_counts)}",
+        )
+
+    def test_r5_backup_10k_contacts_perf_under_1s(self) -> None:
+        crm_mod = self._load_crm_module()
+        outside = Path(self.tmpdir.name) / "perf_10k"
+        outside.mkdir()
+        perf_db = outside / "contacts_10k.db"
+        code, init_res, _ = self.run_crm("init", "--mode", "real", db_path=str(perf_db))
+        self.assertEqual(code, 0, init_res)
+
+        conn = crm_mod.connect_sqlite(str(perf_db))
+        ts = "2026-12-08T00:00:00Z"
+        batch = [("person", f"Contact {i}", f"c{i}@example.com", ts) for i in range(1, 10001)]
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany(
+                "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
+                batch,
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+        target = crm_mod.Target(path=str(perf_db), explicit=True, path_ok_for_real=True)
+        bak_inproc = outside / "bak_10k_inproc.db"
+        t0 = time.perf_counter()
+        mode, data = crm_mod.handle_backup({"out": str(bak_inproc)}, None, target)
+        inproc_s = time.perf_counter() - t0
+
+        self.assertEqual(mode, "real")
+        self.assertEqual(data["contacts"], 10000)
+        self.assertTrue(data["chain_ok"])
+
+        bak_cli = outside / "bak_10k_cli.db"
+        t1 = time.perf_counter()
+        code, cli_res, _ = self.run_crm("backup", "--out", str(bak_cli), db_path=str(perf_db))
+        cli_s = time.perf_counter() - t1
+
+        print(
+            f"test_r5_backup_10k_contacts_perf_under_1s: "
+            f"inproc={inproc_s * 1000:.2f}ms ({inproc_s:.4f}s) "
+            f"cli={cli_s * 1000:.2f}ms ({cli_s:.4f}s) (limit < 1.0s)"
+        )
+        self.assertEqual(code, 0, cli_res)
+        self.assertEqual(cli_res["data"]["contacts"], 10000)
+        self.assertTrue(cli_res["data"]["chain_ok"])
+        self.assertLess(inproc_s, 1.0, f"10k-contact in-process backup took {inproc_s:.4f}s (>= 1.0s)")
+        self.assertLess(cli_s, 1.0, f"10k-contact CLI backup took {cli_s:.4f}s (>= 1.0s)")
 
 
 if __name__ == "__main__":
