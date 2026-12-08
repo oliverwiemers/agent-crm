@@ -5066,7 +5066,7 @@ class CrmCliTest(unittest.TestCase):
 
         for label, exc_to_raise in (
             ("ENAMETOOLONG", OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))),
-            ("EACCES", PermissionError(errno.EACCES, os.strerror(errno.EACCES))),
+            ("EIO", OSError(errno.EIO, os.strerror(errno.EIO))),
         ):
             def fail_probe_open(
                 path: object, flags: int, *args: object, _exc: OSError = exc_to_raise, **kwargs: object
@@ -5085,6 +5085,44 @@ class CrmCliTest(unittest.TestCase):
                 ctx.exception.message,
                 f"{label}: {ctx.exception}",
             )
+            self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"], label)
+
+        out_abs = os.path.abspath(str(out_variant))
+        for label, exc_to_raise, expected_msg in (
+            (
+                "EACCES",
+                PermissionError(errno.EACCES, os.strerror(errno.EACCES)),
+                f"Permission denied creating backup: {out_abs}",
+            ),
+            (
+                "EPERM",
+                PermissionError(errno.EPERM, os.strerror(errno.EPERM)),
+                f"Permission denied creating backup: {out_abs}",
+            ),
+            (
+                "EROFS",
+                OSError(errno.EROFS, os.strerror(errno.EROFS)),
+                f"Cannot create backup {out_abs}: {os.strerror(errno.EROFS)}",
+            ),
+            (
+                "ENOSPC",
+                OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)),
+                f"Cannot create backup {out_abs}: {os.strerror(errno.ENOSPC)}",
+            ),
+        ):
+            def fail_probe_open_io(
+                path: object, flags: int, *args: object, _exc: OSError = exc_to_raise, **kwargs: object
+            ) -> int:
+                path_str = os.fspath(path)
+                if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
+                    raise _exc
+                return orig_open(path_str, flags, *args, **kwargs)
+
+            with mock.patch.object(crm_mod.os, "open", side_effect=fail_probe_open_io):
+                with self.assertRaises(crm_mod.CrmError) as io_ctx:
+                    crm_mod.handle_backup({"out": str(out_variant)}, None, target)
+            self.assertEqual(io_ctx.exception.code, "db_error", f"{label}: {io_ctx.exception}")
+            self.assertEqual(io_ctx.exception.message, expected_msg, f"{label}: {io_ctx.exception}")
             self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"], label)
 
         def fail_probe_stat(path: object, *args: object, **kwargs: object):
@@ -5147,6 +5185,101 @@ class CrmCliTest(unittest.TestCase):
             mode, data = crm_mod.handle_backup({"out": str(other_bak)}, None, target)
         self.assertEqual(mode, "demo")
         self.assertEqual(data["path"], os.path.abspath(str(other_bak)))
+
+    def test_r5_backup_same_dir_long_out_name_ascii_and_non_ascii(self) -> None:
+        base = Path(self.tmpdir.name)
+        long_out_dir = base / "long_out_name"
+        long_out_dir.mkdir()
+        src_db = long_out_dir / "crm.db"
+        self.init_db(db_path=str(src_db))
+
+        ascii_name = ("b" * 236) + ".db"
+        self.assertEqual(len(ascii_name.encode("utf-8")), 239)
+        ascii_out = long_out_dir / ascii_name
+        code, ok_res, _ = self.run_crm("backup", "--out", str(ascii_out), db_path=str(src_db))
+        self.assertEqual(code, 0, ok_res)
+        self.assertTrue(ok_res["ok"])
+        self.assertEqual(ok_res["data"]["path"], os.path.abspath(str(ascii_out)))
+        self.assertEqual(os.stat(ascii_out).st_mode & 0o777, 0o400)
+        self.assertEqual(sorted(p.name for p in long_out_dir.iterdir()), sorted(["crm.db", ascii_name]))
+
+        non_ascii_name = "\u00e9" + ("c" * 235) + ".db"
+        self.assertEqual(len(non_ascii_name), 239)
+        self.assertFalse(non_ascii_name.isascii())
+        non_ascii_out = long_out_dir / non_ascii_name
+        code, err, _ = self.run_crm("backup", "--out", str(non_ascii_out), db_path=str(src_db))
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["command"], "backup")
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertIn("Cannot verify --out is not a sidecar of the source database", err["error"]["message"])
+        self.assertEqual(sorted(p.name for p in long_out_dir.iterdir()), sorted(["crm.db", ascii_name]))
+
+    def test_r5_backup_readonly_source_dir_same_dir_db_error(self) -> None:
+        if os.geteuid() == 0:
+            self.skipTest("running as root bypasses directory mode 0555")
+        base = Path(self.tmpdir.name)
+        ro_src_dir = base / "ro_src_same_dir"
+        ro_src_dir.mkdir()
+        src_db = ro_src_dir / "crm.db"
+        self.init_db(db_path=str(src_db))
+        bak2 = ro_src_dir / "bak2.db"
+
+        os.chmod(ro_src_dir, 0o555)
+        try:
+            code, err, _ = self.run_crm("backup", "--out", str(bak2), db_path=str(src_db))
+        finally:
+            os.chmod(ro_src_dir, 0o755)
+
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["command"], "backup")
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertEqual(
+            err["error"]["message"],
+            f"Permission denied creating backup: {os.path.abspath(str(bak2))}",
+        )
+        self.assertEqual(sorted(p.name for p in ro_src_dir.iterdir()), ["crm.db"])
+
+    def test_r5_backup_sidecar_probe_fstat_failure_unlinks_probe(self) -> None:
+        crm_mod = self._load_crm_module()
+        base = Path(self.tmpdir.name)
+        fstat_dir = base / "probe_fstat_fail"
+        fstat_dir.mkdir()
+        src_db = fstat_dir / "crm.db"
+        self.init_db(db_path=str(src_db))
+        target = crm_mod.Target(path=str(src_db), explicit=True, path_ok_for_real=False)
+        out_bak = fstat_dir / "bak.db"
+
+        orig_open = os.open
+        orig_fstat = os.fstat
+        probe_fds: set[int] = set()
+        probe_paths: list[str] = []
+        failed_fstat_fds: list[int] = []
+
+        def track_probe_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            path_str = os.fspath(path)
+            fd = orig_open(path_str, flags, *args, **kwargs)
+            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
+                probe_fds.add(fd)
+                probe_paths.append(path_str)
+            return fd
+
+        def fail_probe_fstat(fd: int, *args: object, **kwargs: object):
+            if fd in probe_fds:
+                failed_fstat_fds.append(fd)
+                raise OSError(errno.EIO, os.strerror(errno.EIO))
+            return orig_fstat(fd, *args, **kwargs)
+
+        with mock.patch.object(crm_mod.os, "open", side_effect=track_probe_open):
+            with mock.patch.object(crm_mod.os, "fstat", side_effect=fail_probe_fstat):
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    crm_mod.handle_backup({"out": str(out_bak)}, None, target)
+
+        self.assertEqual(ctx.exception.code, "refused")
+        self.assertIn("Cannot verify --out is not a sidecar of the source database", ctx.exception.message)
+        self.assertEqual(len(probe_paths), 1)
+        self.assertEqual(len(failed_fstat_fds), 1)
+        self.assertFalse(os.path.exists(probe_paths[0]))
+        self.assertEqual(sorted(p.name for p in fstat_dir.iterdir()), ["crm.db"])
 
     def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
         self.init_db()

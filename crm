@@ -504,6 +504,7 @@ def _precreate_real_file(db_path: str) -> Tuple[int, int]:
 
 
 def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out_base: str) -> bool:
+    out_path = os.path.join(out_dir, out_base)
     for _ in range(5):
         token = uuid.uuid4().hex[:16]
         probe_path = os.path.join(src_dir, f"{sidecar_name}.{token}")
@@ -512,6 +513,16 @@ def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out
         except FileExistsError:
             continue
         except OSError as exc:
+            if isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM):
+                raise CrmError(
+                    "db_error",
+                    f"Permission denied creating backup: {out_path}",
+                ) from None
+            if exc.errno in (errno.EROFS, errno.ENOSPC):
+                raise CrmError(
+                    "db_error",
+                    f"Cannot create backup {out_path}: {exc.strerror or exc}",
+                ) from None
             raise CrmError(
                 "refused",
                 f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
@@ -521,6 +532,10 @@ def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out
             try:
                 st = os.fstat(fd)
             except OSError as exc:
+                try:
+                    os.unlink(probe_path)
+                except OSError:
+                    pass
                 raise CrmError(
                     "refused",
                     f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
@@ -533,6 +548,13 @@ def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out
             except FileNotFoundError:
                 return False
             except OSError as exc:
+                if (
+                    exc.errno == errno.ENAMETOOLONG
+                    and out_base.isascii()
+                    and sidecar_name.isascii()
+                    and len(out_base) != len(sidecar_name)
+                ):
+                    return False
                 raise CrmError(
                     "refused",
                     f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
