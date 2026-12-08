@@ -185,7 +185,7 @@ SCHEMA_STMTS: Tuple[str, ...] = (
 DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 BASE10_INT_RE = re.compile(r"^[0-9]+$")
-NONNEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
+NONNEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]{0,17})$")
 DB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
@@ -579,7 +579,7 @@ def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) ->
 
 
 @contextmanager
-def open_db(target: Target, write: bool) -> Iterator[Tuple[sqlite3.Connection, DbInfo]]:
+def open_db(target: Target, write: bool, read_tx: bool = False) -> Iterator[Tuple[sqlite3.Connection, DbInfo]]:
     if is_absent_path(target.path):
         raise CrmError("db_error", f"Database does not exist. Run './crm init' first: {target.path}")
     conn = connect_sqlite(target.path)
@@ -587,6 +587,9 @@ def open_db(target: Target, write: bool) -> Iterator[Tuple[sqlite3.Connection, D
     try:
         if write:
             conn.execute("BEGIN IMMEDIATE")
+            in_tx = True
+        elif read_tx:
+            conn.execute("BEGIN")
             in_tx = True
         kind = classify(conn)
         if kind != "current":
@@ -981,24 +984,16 @@ def evaluate_anchors(
         anchors.append(anchor)
 
     if not anchors:
-        if not anchor_new and not chain.ok:
+        if not anchor_new:
             raise CrmError(
-                "audit_broken",
-                f"Audit chain verification failed ({chain.first_reason}) at id {chain.first_bad_id}.",
-                details={
-                    "reason": chain.first_reason,
-                    "first_bad_id": chain.first_bad_id,
-                    "bad_count": chain.bad_count,
-                    "bad_ids": list(chain.bad_ids),
-                    "known_bad": 0,
-                    "new_bad_ids": list(chain.bad_ids),
-                },
+                "invalid_args",
+                "Anchor file is empty (pass --anchor-new to initialize it).",
             )
         new_line = format_anchor_line(info.db_id, chain)
         if new_line is None:
             raise CrmError(
                 "audit_broken",
-                "Audit head hash cannot be anchored.",
+                "Audit head hash cannot be anchored; appending another audit row (any write) unblocks it.",
                 details={
                     "reason": chain.first_reason or "type_error",
                     "first_bad_id": chain.first_bad_id,
@@ -1035,7 +1030,7 @@ def evaluate_anchors(
     if new_line is None:
         raise CrmError(
             "audit_broken",
-            "Audit head hash cannot be anchored.",
+            "Audit head hash cannot be anchored; appending another audit row (any write) unblocks it.",
             details={
                 "reason": chain.first_reason or "type_error",
                 "first_bad_id": chain.first_bad_id,
@@ -1572,13 +1567,18 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
                         "invalid_args",
                         f"Anchor file does not exist (pass --anchor-new to create it): {anchor_path}",
                     ) from None
+            if not anchor_new and not existing_bytes.strip():
+                raise CrmError(
+                    "invalid_args",
+                    f"Anchor file is empty (pass --anchor-new to initialize it): {anchor_path}",
+                )
         elif not anchor_new:
             raise CrmError(
                 "invalid_args",
                 f"Anchor file does not exist (pass --anchor-new to create it): {anchor_path}",
             )
 
-    with open_db(target, write=False) as (conn, info):
+    with open_db(target, write=False, read_tx=True) as (conn, info):
         rows = fetch_audit_chain_rows(conn)
 
     gen = genesis_hash(info.db_id, info.mode)
