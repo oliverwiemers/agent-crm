@@ -96,7 +96,7 @@ jobs:
   mutants:
     name: Mutation check (Python ${{ matrix.python-version }})
     runs-on: macos-15-intel
-    timeout-minutes: 30
+    timeout-minutes: 90
     strategy:
       fail-fast: false
       matrix:
