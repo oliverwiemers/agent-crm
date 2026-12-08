@@ -11,9 +11,10 @@ I take consistent read-only (`0400`) SQLite snapshots into a separate directory,
 | `backup.refuse_existing` | refuse overwriting an existing file or following a dangling symlink | `./crm backup --out <path>` | exit 1; `ok: false`, `command: "backup"`, `error.code: "refused"` | `backup.refuse_existing`, `backup.refuse_dangling_symlink` |
 | `backup.refuse_same_dir` | refuse writing a backup into the source database's directory | `./crm backup --out <path>` | exit 1; `ok: false`, `command: "backup"`, `error.code: "refused"` | `backup.refuse_same_dir` |
 | `backup.refuse_in_repo_real` | refuse backing up a `real` database into any in-repo path | `./crm backup --out <path>` | exit 1; `ok: false`, `command: "backup"`, `error.code: "refused"` | `backup.refuse_in_repo_real` |
-| `backup.restore_and_write` | restore from a backup, verify `head_hash`, re-anchor, and continue writing | `./crm backup --out <path>` | exit 0 across restore `verify-audit`, `status` (same `db_id`), `contact add`, and anchor advance | `backup.restore_write` |
+| `backup.restore_and_write` | restore from a backup, verify `head_hash`, re-anchor, and continue writing | copy the backup to a new path, `chmod 600`, then `./crm verify-audit`, `./crm status`, `./crm contact add` | exit 0; `ok: true` across restore `verify-audit` (matching `head_hash`), `status` (same `db_id`), `contact add`, `contact show`, and anchor advance | `backup.restore_write` |
 
 ## Gotchas
 - There is no `restore` command: copy the `0400` backup to a new path in a different directory than future backups, `chmod 600`, point `AGENT_CRM_DB` at it, and start a new anchor file with `--anchor-new` while keeping the old one.
+- Restore preserves `db_id` because `db_id` names a database lineage rather than a single file.
 - `backup` does not create missing parent directories; a missing, non-directory, or unwritable parent returns `db_error` (not proven by the loop; covered by unit tests).
 - Refusal of pre-existing destination sidecar names (`<out>-journal`, `<out>-wal`, `<out>-shm`) and partial-file cleanup on busy timeout are not proven by the loop (covered by unit tests).

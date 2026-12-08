@@ -11,6 +11,7 @@ I inspect any database path without creating a file to learn its file `kind`, `m
 | `status.real_path_bad` | inspect a `real` database that violates the path guard | `./crm status` | exit 0; `ok: true`, `command: "status"`, `mode: "real"`, `data{db_path,kind:"current",mode:"real",path_ok:false}` | `real.copied_into_data_refused` |
 
 ## Gotchas
+- A directory or unreadable path returns `db_error` (not proven by the loop; covered by unit tests).
 - `status` exits `0` even when `data.expect_mode_ok` or `data.path_ok` is `false`; callers must inspect those fields rather than branching only on exit code.
 - `status` never creates a database file, but opening a WAL database can create `-wal`/`-shm` sidecars and its `mode=rw` retry can roll back a hot journal.
 - `status` on a non-empty zero-table SQLite file (`kind: "foreign"`) and `mode=ro`-first open behavior are not proven by the loop.

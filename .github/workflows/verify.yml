@@ -8,6 +8,10 @@ on:
       - "ci-proof/**"
   workflow_dispatch:
 
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
 permissions:
   contents: read
 
@@ -15,6 +19,7 @@ jobs:
   verify:
     name: Verify (Python ${{ matrix.python-version }})
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -35,6 +40,7 @@ jobs:
         run: python -m unittest discover -s tests
 
       - name: Run verification loop
+        if: always()
         env:
           VERIFY_PYTHON: ${{ steps.setup-python.outputs.python-path }}
           VERIFY_EVIDENCE_DIR: ${{ runner.temp }}/evidence
@@ -89,7 +95,8 @@ jobs:
 
   mutants:
     name: Mutation check (Python ${{ matrix.python-version }})
-    runs-on: ubuntu-24.04
+    runs-on: macos-15-intel
+    timeout-minutes: 30
     strategy:
       fail-fast: false
       matrix:
@@ -116,6 +123,7 @@ jobs:
     needs: verify
     if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
     runs-on: ubuntu-24.04
+    timeout-minutes: 30
     permissions:
       actions: read
       contents: read
@@ -243,7 +251,8 @@ jobs:
               parsed, pos = decoder.raw_decode(raw, pos)
               items = parsed if isinstance(parsed, list) else [parsed]
               for comment in items:
-                  if marker in (comment.get("body") or ""):
+                  author = (comment.get("user") or {}).get("login")
+                  if author == "github-actions[bot]" and marker in (comment.get("body") or ""):
                       existing_id = comment["id"]
                       break
 

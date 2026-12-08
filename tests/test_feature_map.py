@@ -3,7 +3,9 @@ from __future__ import annotations
 import importlib.util
 from pathlib import Path
 import re
+import shutil
 import sys
+import tempfile
 from types import ModuleType
 from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 import unittest
@@ -84,7 +86,7 @@ def _parse_feature_table_strict(md_path: Path) -> Tuple[List[Dict[str, Any]], Li
 
         def strip_bt(s: str) -> str:
             s = s.strip()
-            if len(s) >= 2 and s.startswith("`") and s.endswith("`"):
+            if len(s) >= 2 and s.startswith("`") and s.endswith("`") and s.count("`") == 2:
                 return s[1:-1].strip()
             return s
 
@@ -151,6 +153,7 @@ def check_feature_map(
                 )
 
     loop_step_set = set(loop_steps)
+    cited_steps: Set[str] = set()
     seen_tasks: Dict[str, str] = {}
     all_rows: List[Dict[str, Any]] = []
 
@@ -166,12 +169,20 @@ def check_feature_map(
             else:
                 seen_tasks[tid] = fpath.name
             for step in row["proof_steps"]:
+                cited_steps.add(step)
                 if step not in loop_step_set:
                     problems.append(
                         f"{fpath.name}:{row['lineno']}: task '{tid}' references unknown proof step '{step}' "
                         "(not found in verify-loop.sh record_step calls)."
                     )
         all_rows.extend(rows)
+
+    # Reverse tie: every loop step extracted from verify-loop.sh must be cited by at least one row.
+    for step in loop_steps:
+        if step not in cited_steps:
+            problems.append(
+                f"Loop step '{step}' in verify-loop.sh is not cited by any feature map task."
+            )
 
     # Every command in crm.COMMANDS must appear as `./crm <cmd>` at the start of some task's Command cell.
     for cmd_tokens in sorted(commands.keys()):
@@ -200,12 +211,50 @@ class FeatureMapTest(unittest.TestCase):
         if problems:
             self.fail("Feature map validation failed:\n- " + "\n- ".join(problems))
 
+    def test_reverse_tie_fails_when_a_row_is_deleted(self) -> None:
+        crm = test_docs._load_crm_module()
+        loop_steps = test_docs._extract_verify_loop_step_names(test_docs.VERIFY_LOOP_PATH)
+        tmpdir = Path(tempfile.mkdtemp(prefix="test-feature-map-rev."))
+        try:
+            copy_dir = tmpdir / "features"
+            shutil.copytree(FEATURES_DIR, copy_dir)
+            notes_md = copy_dir / "notes.md"
+            lines = notes_md.read_text(encoding="utf-8").splitlines()
+            filtered = [ln for ln in lines if "`notes.add_invalid_channel`" not in ln]
+            self.assertEqual(len(filtered), len(lines) - 1, "Expected to remove notes.add_invalid_channel row")
+            notes_md.write_text("\n".join(filtered) + "\n", encoding="utf-8")
+
+            problems = check_feature_map(copy_dir, loop_steps, crm.COMMANDS)
+            self.assertTrue(
+                any("guard.invalid_channel" in p and "not cited" in p for p in problems),
+                f"Expected reverse-tie failure for guard.invalid_channel, got: {problems}",
+            )
+        finally:
+            shutil.rmtree(tmpdir, ignore_errors=True)
+
     def test_evidence_report_parser_agrees_with_feature_map(self) -> None:
         mod = _load_evidence_report_module()
         tasks = mod.load_feature_map(FEATURES_DIR)
         self.assertTrue(tasks, "Expected evidence_report.load_feature_map to return tasks")
         ids = [t["task"] for t in tasks]
         self.assertEqual(len(ids), len(set(ids)), "Duplicate task IDs returned by load_feature_map")
+
+        strict_rows: List[Dict[str, Any]] = []
+        for fpath in sorted(p for p in FEATURES_DIR.glob("*.md") if p.name != "README.md"):
+            rows, problems = _parse_feature_table_strict(fpath)
+            self.assertEqual(problems, [])
+            for r in rows:
+                strict_rows.append(
+                    {
+                        "task": r["task"],
+                        "feature_file": r["file"],
+                        "wants_to": r["wants_to"],
+                        "command": r["command"],
+                        "expected_envelope": r["expected_envelope"],
+                        "proof_steps": r["proof_steps"],
+                    }
+                )
+        self.assertEqual(tasks, strict_rows)
 
 
 if __name__ == "__main__":

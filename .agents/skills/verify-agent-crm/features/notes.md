@@ -11,6 +11,7 @@ I attach timestamped notes and interaction logs to an existing contact and read 
 | `notes.add_invalid_channel` | pass an unsupported `--channel` value | `./crm note add --contact <id> --channel <invalid> --body <text> --actor <agent>` | exit 2; `ok: false`, `command: "note.add"`, `error.code: "invalid_args"` | `guard.invalid_channel` |
 
 ## Gotchas
+- Whitespace-only `--body` returns `invalid_args` (not proven by the loop; covered by unit tests).
 - There is no standalone `note list` command; read saved notes back through `./crm contact show <id>`.
 - `--channel call` and `--channel meeting` are accepted by the CLI but not proven by the loop (the loop only proves `email`, default `note`, and invalid channel rejection).
 - Confirming saved `channel`, `body`, and `created_at` fields inside `contact show` is covered by unit tests rather than proven by the loop (the loop checks note IDs and ascending order).

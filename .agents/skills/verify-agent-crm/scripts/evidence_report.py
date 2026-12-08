@@ -4,12 +4,14 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 from pathlib import Path
 import platform
 import re
+import shlex
 import subprocess
 import sys
-from typing import Any, Dict, List, Optional, Sequence, Tuple
+from typing import Any, Dict, List, Optional, Sequence, Set, Tuple
 
 
 DEFAULT_FEATURES_DIR = Path(__file__).resolve().parent.parent / "features"
@@ -20,10 +22,27 @@ TASKS_HEADING_RE = re.compile(r"^## Tasks\s*$")
 NEXT_H2_RE = re.compile(r"^## ")
 RESULT_LINE_RE = re.compile(r"^result=(PASS|FAIL|SKIP):\s*(.*)$")
 
+SINGLE_WORD_COMMANDS = frozenset({"init", "status", "reset", "audit", "verify-audit", "backup"})
+SUBCMD_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
+ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+CRM_CLAIM_START_RE = re.compile(r"(?:^|(?<=[\s,;(`]))\./crm(?=$|[\s,;)`])")
+NEXT_CRM_BOUNDARY_RE = re.compile(r"\s+(?:(?:and|or)\s+)?`?\./crm(?=$|[\s,;)`])")
+EXIT_GROUP_RE = re.compile(
+    r"\bexit(?:\s+code)?\s+`?(\d+)`?((?:\s*(?:or|/|\|)\s*`?\d+`?)*)",
+    re.IGNORECASE,
+)
+COMMAND_FIELD_RE = re.compile(
+    r'\bcommand\s*:\s*((?:"[^"]*"|null)(?:\s*`?\s*\|\s*`?\s*(?:"[^"]*"|null))*)',
+)
+ERROR_CODE_RE = re.compile(
+    r'\berror\.code\s*:\s*("[^"]*"(?:\s*`?\s*\|\s*`?\s*"[^"]*")*)',
+)
+OK_FIELD_RE = re.compile(r"(?<![A-Za-z0-9_.])ok\s*:\s*(true|false)\b")
+
 
 def _strip_backticks(value: str) -> str:
     s = value.strip()
-    if len(s) >= 2 and s.startswith("`") and s.endswith("`"):
+    if len(s) >= 2 and s.startswith("`") and s.endswith("`") and s.count("`") == 2:
         return s[1:-1].strip()
     return s
 
@@ -177,6 +196,435 @@ def parse_transcript(transcript_path: Path) -> Dict[str, List[Dict[str, Any]]]:
     return by_step
 
 
+def _safe_shlex_split(text: str) -> List[str]:
+    try:
+        return shlex.split(text)
+    except ValueError:
+        return text.split()
+
+
+def _is_crm_binary(token: str) -> bool:
+    return token in ("./crm", "crm") or token.endswith("/crm")
+
+
+def _extract_command_tokens(argv: Sequence[str]) -> Tuple[str, ...]:
+    """Extract normalized (group[, subcommand][, --help|-h]) tokens from crm argv."""
+    if not argv:
+        return ()
+    first = argv[0]
+    if first in ("--help", "-h"):
+        return (first,)
+    help_flag = next((tok for tok in argv if tok in ("--help", "-h")), None)
+    if first.startswith("-") or first.startswith("<") or first.startswith("["):
+        return (help_flag,) if help_flag else ()
+    group = first
+    if group in SINGLE_WORD_COMMANDS:
+        return (group, help_flag) if help_flag else (group,)
+    if len(argv) >= 2 and SUBCMD_TOKEN_RE.fullmatch(argv[1]):
+        return (group, argv[1], help_flag) if help_flag else (group, argv[1])
+    return (group, help_flag) if help_flag else (group,)
+
+
+def _format_command_tokens(tokens: Tuple[str, ...]) -> str:
+    if not tokens:
+        return "./crm"
+    return "./crm " + " ".join(tokens)
+
+
+def _slice_command_chunk(text: str, start: int) -> str:
+    in_quote: Optional[str] = None
+    i = start
+    n = len(text)
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            elif ch == "\\" and in_quote == '"' and i + 1 < n:
+                i += 1
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            i += 1
+            continue
+        if ch in ("`", ",", ";", ")"):
+            break
+        if text[i : i + 2] in ("&&", "||"):
+            break
+        if i > start and ch.isspace() and NEXT_CRM_BOUNDARY_RE.match(text, i):
+            break
+        i += 1
+    return text[start:i].strip()
+
+
+def parse_command_claims(command_cell: str) -> List[Tuple[str, ...]]:
+    """Extract all `./crm <group> [<sub>]` command claims from a task's Command cell.
+
+    Policy: if a Command cell lists multiple `./crm ...` invocations (whether in
+    separate backticked spans or separated by commas / `and` / `;` / `&&`),
+    ALL of them are extracted in order (deduplicated) and every claimed command
+    must have a matching invocation in the task's proof steps. If the Command
+    cell contains no `./crm` token, returns [] ("no CLI command claimed").
+    """
+    claims: List[Tuple[str, ...]] = []
+    for match in CRM_CLAIM_START_RE.finditer(command_cell):
+        chunk = _slice_command_chunk(command_cell, match.start())
+        tokens = _safe_shlex_split(chunk)
+        if not tokens or tokens[0] != "./crm":
+            continue
+        cmd_tokens = _extract_command_tokens(tokens[1:])
+        if cmd_tokens not in claims:
+            claims.append(cmd_tokens)
+    return claims
+
+
+def normalize_recorded_command(raw_command: str) -> Optional[Tuple[str, ...]]:
+    """Normalize a transcript command line to `./crm` group/subcommand tokens.
+
+    Strips `(cd ... && ...)` wrappers, leading env assignments (`VAR=...`) or
+    `env [-u VAR]`, absolute paths to a `crm` copy, and trailing `)`.
+    Returns None if the recorded line is not a `crm` invocation.
+    """
+    s = raw_command.strip()
+    if not s:
+        return None
+    while s.startswith("(") and s.endswith(")"):
+        s = s[1:-1].strip()
+    while s.endswith(")") and s.count("(") < s.count(")"):
+        s = s[:-1].strip()
+    tokens = _safe_shlex_split(s)
+    while tokens and tokens[0] == "cd" and "&&" in tokens:
+        tokens = tokens[tokens.index("&&") + 1 :]
+    idx = 0
+    while idx < len(tokens):
+        tok = tokens[idx]
+        if ENV_ASSIGN_RE.match(tok):
+            idx += 1
+            continue
+        if tok == "env":
+            idx += 1
+            while idx < len(tokens):
+                if tokens[idx] == "-u" and idx + 1 < len(tokens):
+                    idx += 2
+                elif ENV_ASSIGN_RE.match(tokens[idx]):
+                    idx += 1
+                else:
+                    break
+            continue
+        break
+    tokens = tokens[idx:]
+    if not tokens:
+        return None
+    if os.path.basename(tokens[0]).startswith("python") and len(tokens) > 1 and _is_crm_binary(tokens[1]):
+        tokens = tokens[1:]
+    if not _is_crm_binary(tokens[0]):
+        return None
+    return _extract_command_tokens(tokens[1:])
+
+
+def parse_envelope_claims(expected_envelope: str) -> Dict[str, Any]:
+    """Parse exit code, ok, command, and error.code claims from Expected envelope."""
+    exits: Set[int] = set()
+    for match in EXIT_GROUP_RE.finditer(expected_envelope):
+        exits.add(int(match.group(1)))
+        for extra in re.findall(r"\d+", match.group(2)):
+            exits.add(int(extra))
+
+    ok_vals: Set[bool] = set()
+    for match in OK_FIELD_RE.finditer(expected_envelope):
+        ok_vals.add(match.group(1) == "true")
+
+    commands: Set[Optional[str]] = set()
+    has_command = False
+    for match in COMMAND_FIELD_RE.finditer(expected_envelope):
+        has_command = True
+        for part in match.group(1).split("|"):
+            item = part.strip().strip("`").strip()
+            if item == "null":
+                commands.add(None)
+            elif len(item) >= 2 and item.startswith('"') and item.endswith('"'):
+                commands.add(item[1:-1])
+
+    error_codes: Set[str] = set()
+    for match in ERROR_CODE_RE.finditer(expected_envelope):
+        for code in re.findall(r'"([^"]*)"', match.group(1)):
+            error_codes.add(code)
+
+    return {
+        "exit_codes": exits if exits else None,
+        "ok": ok_vals if ok_vals else None,
+        "commands": commands if has_command else None,
+        "error_codes": error_codes if error_codes else None,
+    }
+
+
+def _parse_json_object(stdout: str) -> Optional[Dict[str, Any]]:
+    stripped = stdout.strip()
+    if not stripped:
+        return None
+    try:
+        parsed = json.loads(stripped)
+    except ValueError:
+        return None
+    return parsed if isinstance(parsed, dict) else None
+
+
+def _parse_exit_code(raw_exit: str) -> Optional[int]:
+    try:
+        return int(raw_exit.strip())
+    except (ValueError, AttributeError):
+        return None
+
+
+def _invocation_matches_envelope(inv: Dict[str, Any], env_claims: Dict[str, Any]) -> bool:
+    if env_claims["exit_codes"] is not None:
+        exit_int = _parse_exit_code(inv.get("exit_code", ""))
+        if exit_int is None or exit_int not in env_claims["exit_codes"]:
+            return False
+
+    needs_json = (
+        env_claims["ok"] is not None
+        or env_claims["commands"] is not None
+        or env_claims["error_codes"] is not None
+    )
+    if not needs_json:
+        return True
+
+    payload = _parse_json_object(inv.get("stdout", ""))
+    if payload is None:
+        return False
+
+    if env_claims["ok"] is not None:
+        ok_val = payload.get("ok")
+        if not isinstance(ok_val, bool) or ok_val not in env_claims["ok"]:
+            return False
+
+    if env_claims["commands"] is not None:
+        if "command" not in payload or payload["command"] not in env_claims["commands"]:
+            return False
+
+    if env_claims["error_codes"] is not None:
+        err = payload.get("error")
+        if not isinstance(err, dict) or err.get("code") not in env_claims["error_codes"]:
+            return False
+
+    return True
+
+
+def _serialize_expected_claims(env_claims: Dict[str, Any]) -> Dict[str, Any]:
+    cmds = env_claims["commands"]
+    if cmds is None:
+        serialized_cmds: Optional[List[Optional[str]]] = None
+    else:
+        serialized_cmds = sorted(cmds, key=lambda v: (v is not None, "" if v is None else v))
+    return {
+        "exit_codes": sorted(env_claims["exit_codes"]) if env_claims["exit_codes"] is not None else None,
+        "ok": sorted(env_claims["ok"]) if env_claims["ok"] is not None else None,
+        "commands": serialized_cmds,
+        "error_codes": sorted(env_claims["error_codes"]) if env_claims["error_codes"] is not None else None,
+    }
+
+
+def _format_expected_claims(env_claims: Dict[str, Any]) -> str:
+    parts: List[str] = []
+    if env_claims["exit_codes"] is not None:
+        exits = " or ".join(str(x) for x in sorted(env_claims["exit_codes"]))
+        parts.append(f"exit {exits}")
+    if env_claims["ok"] is not None:
+        oks = "|".join("true" if x else "false" for x in sorted(env_claims["ok"]))
+        parts.append(f"ok={oks}")
+    if env_claims["commands"] is not None:
+        ordered = sorted(env_claims["commands"], key=lambda v: (v is not None, "" if v is None else v))
+        cmds = "|".join("null" if x is None else json.dumps(x) for x in ordered)
+        parts.append(f"command={cmds}")
+    if env_claims["error_codes"] is not None:
+        codes = "|".join(json.dumps(x) for x in sorted(env_claims["error_codes"]))
+        parts.append(f"error.code={codes}")
+    return ", ".join(parts) if parts else "no envelope claims"
+
+
+def _summarize_observed_invocations(candidates: Sequence[Dict[str, Any]], limit: int = 3) -> str:
+    if not candidates:
+        return "none"
+    summaries: List[str] = []
+    for item in candidates[:limit]:
+        inv = item["inv"]
+        bits = [f"step={item['step']}", f"exit={inv.get('exit_code', '')}"]
+        payload = _parse_json_object(inv.get("stdout", ""))
+        if payload is None:
+            bits.append("stdout=non-JSON")
+        else:
+            if "ok" in payload:
+                bits.append(f"ok={json.dumps(payload['ok'])}")
+            if "command" in payload:
+                bits.append(f"command={json.dumps(payload['command'])}")
+            err = payload.get("error")
+            if isinstance(err, dict) and "code" in err:
+                bits.append(f"error.code={json.dumps(err['code'])}")
+        summaries.append("(" + ", ".join(bits) + ")")
+    if len(candidates) > limit:
+        summaries.append(f"... +{len(candidates) - limit} more")
+    return "; ".join(summaries)
+
+
+def evaluate_task_claims(
+    task: Dict[str, Any],
+    task_status: str,
+    step_statuses_by_name: Dict[str, str],
+    raw_invocations_by_step: Dict[str, List[Dict[str, Any]]],
+) -> Dict[str, Any]:
+    """Check that a PASS task's proof steps actually ran its claimed command and envelope."""
+    claimed_cmds = parse_command_claims(task["command"])
+    env_claims = parse_envelope_claims(task["expected_envelope"])
+    claimed_cmd_strs = [_format_command_tokens(c) for c in claimed_cmds]
+    expected_serialized = _serialize_expected_claims(env_claims)
+
+    if task_status == "SKIP":
+        return {
+            "status": "SKIP",
+            "passed": None,
+            "claimed_commands": claimed_cmd_strs,
+            "expected": expected_serialized,
+            "matched": [],
+            "detail": "skipped (task status is SKIP)",
+            "problem": None,
+        }
+
+    if task_status != "PASS":
+        return {
+            "status": "SKIP",
+            "passed": None,
+            "claimed_commands": claimed_cmd_strs,
+            "expected": expected_serialized,
+            "matched": [],
+            "detail": f"not evaluated (task status is {task_status})",
+            "problem": None,
+        }
+
+    candidates: List[Dict[str, Any]] = []
+    for step_name in task["proof_steps"]:
+        if step_statuses_by_name.get(step_name) == "SKIP":
+            continue
+        for inv in raw_invocations_by_step.get(step_name, []):
+            candidates.append(
+                {
+                    "step": step_name,
+                    "inv": inv,
+                    "norm_cmd": normalize_recorded_command(inv.get("command", "")),
+                }
+            )
+
+    steps_label = ", ".join(task["proof_steps"])
+    has_env_claims = any(v is not None for v in env_claims.values())
+
+    if not claimed_cmds:
+        if not has_env_claims:
+            return {
+                "status": "PASS",
+                "passed": True,
+                "claimed_commands": [],
+                "expected": expected_serialized,
+                "matched": [],
+                "detail": "no CLI command or envelope claims (stat-only / non-CLI check)",
+                "problem": None,
+            }
+        for item in candidates:
+            if _invocation_matches_envelope(item["inv"], env_claims):
+                inv = item["inv"]
+                matched_entry = {
+                    "claimed_command": None,
+                    "step": item["step"],
+                    "command": inv["command"],
+                    "exit_code": inv["exit_code"],
+                }
+                return {
+                    "status": "PASS",
+                    "passed": True,
+                    "claimed_commands": [],
+                    "expected": expected_serialized,
+                    "matched": [matched_entry],
+                    "detail": (
+                        f"matched invocation in step `{item['step']}`: "
+                        f"`{inv['command']}` (exit {inv['exit_code']})"
+                    ),
+                    "problem": None,
+                }
+        problem = (
+            f"no recorded invocation in proof steps [{steps_label}] matched expected envelope "
+            f"({_format_expected_claims(env_claims)}; observed: {_summarize_observed_invocations(candidates)})"
+        )
+        return {
+            "status": "FAIL",
+            "passed": False,
+            "claimed_commands": [],
+            "expected": expected_serialized,
+            "matched": [],
+            "detail": f"FAIL — {problem}",
+            "problem": problem,
+        }
+
+    matched: List[Dict[str, Any]] = []
+    failures: List[str] = []
+    for cc in claimed_cmds:
+        cc_str = _format_command_tokens(cc)
+        cmd_candidates = [c for c in candidates if c["norm_cmd"] == cc]
+        if not cmd_candidates:
+            failures.append(f"no recorded invocation of `{cc_str}` in proof steps [{steps_label}]")
+            continue
+        hit: Optional[Dict[str, Any]] = None
+        for item in cmd_candidates:
+            if _invocation_matches_envelope(item["inv"], env_claims):
+                hit = item
+                break
+        if hit is None:
+            failures.append(
+                f"no invocation of `{cc_str}` in proof steps [{steps_label}] matched expected envelope "
+                f"({_format_expected_claims(env_claims)}; observed: {_summarize_observed_invocations(cmd_candidates)})"
+            )
+            continue
+        inv = hit["inv"]
+        matched.append(
+            {
+                "claimed_command": cc_str,
+                "step": hit["step"],
+                "command": inv["command"],
+                "exit_code": inv["exit_code"],
+            }
+        )
+
+    if failures:
+        problem = "; ".join(failures)
+        return {
+            "status": "FAIL",
+            "passed": False,
+            "claimed_commands": claimed_cmd_strs,
+            "expected": expected_serialized,
+            "matched": matched,
+            "detail": f"FAIL — {problem}",
+            "problem": problem,
+        }
+
+    if len(matched) == 1:
+        m0 = matched[0]
+        detail = f"matched invocation in step `{m0['step']}`: `{m0['command']}` (exit {m0['exit_code']})"
+    else:
+        parts = [
+            f"`{m['claimed_command']}` in step `{m['step']}` (exit {m['exit_code']})"
+            for m in matched
+        ]
+        detail = "matched invocations: " + ", ".join(parts)
+    return {
+        "status": "PASS",
+        "passed": True,
+        "claimed_commands": claimed_cmd_strs,
+        "expected": expected_serialized,
+        "matched": matched,
+        "detail": detail,
+        "problem": None,
+    }
+
+
 def _detect_git_commit(source_dir: Optional[str]) -> Optional[str]:
     if not source_dir:
         return None
@@ -192,7 +640,20 @@ def _detect_git_commit(source_dir: Optional[str]) -> Optional[str]:
     if proc.returncode != 0:
         return None
     commit = proc.stdout.strip()
-    return commit or None
+    if not commit:
+        return None
+    try:
+        status_proc = subprocess.run(
+            ["git", "-C", source_dir, "status", "--porcelain"],
+            capture_output=True,
+            text=True,
+            timeout=5,
+        )
+        if status_proc.returncode == 0 and status_proc.stdout.strip():
+            commit = f"{commit}-dirty"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    return commit
 
 
 def _step_status(step_record: Optional[Dict[str, Any]]) -> str:
@@ -270,12 +731,14 @@ def build_report(features_dir: Path, evidence_dir: Path) -> Tuple[Dict[str, Any]
     for task in tasks:
         step_entries: List[Dict[str, Any]] = []
         statuses: List[str] = []
+        step_statuses_by_name: Dict[str, str] = {}
         if not task["proof_steps"]:
             problems.append(f"task {task['task']}: has no proof steps listed")
         for step_name in task["proof_steps"]:
             rec = step_records_by_name.get(step_name)
             st = _step_status(rec)
             statuses.append(st)
+            step_statuses_by_name[step_name] = st
             raw_invocations = transcript_by_step.get(step_name, [])
             invocations: List[Dict[str, Any]] = []
             for inv in raw_invocations:
@@ -304,6 +767,16 @@ def build_report(features_dir: Path, evidence_dir: Path) -> Tuple[Dict[str, Any]
                 problems.append(f"task {task['task']}: proof step '{step_name}' did not run")
 
         task_status = _aggregate_task_status(statuses)
+        claim_check = evaluate_task_claims(
+            task,
+            task_status,
+            step_statuses_by_name,
+            transcript_by_step,
+        )
+        if task_status == "PASS" and claim_check["passed"] is False:
+            task_status = "FAIL"
+            problems.append(f"task {task['task']}: {claim_check['problem']}")
+
         if task_status == "PASS":
             counts["pass"] += 1
         elif task_status == "FAIL":
@@ -322,6 +795,7 @@ def build_report(features_dir: Path, evidence_dir: Path) -> Tuple[Dict[str, Any]
                 "expected_envelope": task["expected_envelope"],
                 "proof_steps": list(task["proof_steps"]),
                 "status": task_status,
+                "claim_check": claim_check,
                 "steps": step_entries,
             }
         )
@@ -355,8 +829,12 @@ def build_report(features_dir: Path, evidence_dir: Path) -> Tuple[Dict[str, Any]
         "",
         f"- **Overall status:** {overall_status}",
         f"- **Loop status:** {loop_status}",
-        f"- **Python:** {python_version}",
-        f"- **Source commit:** `{source_commit}`" if source_commit else "- **Source commit:** unavailable",
+        f"- **Python (report interpreter):** {python_version}",
+        (
+            f"- **Source commit (checked-out):** `{source_commit}`"
+            if source_commit
+            else "- **Source commit (checked-out):** unavailable"
+        ),
         f"- **Started (UTC):** {started_at or 'unknown'}",
         f"- **Finished (UTC):** {finished_at or 'unknown'}",
     ]
@@ -388,8 +866,14 @@ def build_report(features_dir: Path, evidence_dir: Path) -> Tuple[Dict[str, Any]
         md_lines.append("")
         md_lines.append(f"- **Feature:** `{tr['feature_file']}`")
         md_lines.append(f"- **An agent wants to:** {tr['wants_to']}")
-        md_lines.append(f"- **Command:** `{tr['command']}`")
+        cmd_display = (
+            tr["command"]
+            if ("`" in tr["command"] or not tr["command"].startswith("./crm"))
+            else f"`{tr['command']}`"
+        )
+        md_lines.append(f"- **Command:** {cmd_display}")
         md_lines.append(f"- **Expected envelope:** {tr['expected_envelope']}")
+        md_lines.append(f"- **Claim check:** {tr['claim_check']['detail']}")
         md_lines.append("")
         for st in tr["steps"]:
             md_lines.append(f"#### Step `{st['step']}` ({st['status']})")
@@ -439,14 +923,24 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     try:
         report_data, report_md, exit_code = build_report(args.features, args.evidence_dir)
+        (args.evidence_dir / "evidence.md").write_text(report_md, encoding="utf-8")
+        (args.evidence_dir / "evidence.json").write_text(
+            json.dumps(report_data, indent=2) + "\n", encoding="utf-8"
+        )
     except Exception as exc:
         print(f"FAIL: evidence_report.py: {exc}", file=sys.stderr)
         return 1
 
-    (args.evidence_dir / "evidence.md").write_text(report_md, encoding="utf-8")
-    (args.evidence_dir / "evidence.json").write_text(
-        json.dumps(report_data, indent=2) + "\n", encoding="utf-8"
-    )
+    if exit_code != 0:
+        report_problems = report_data.get("problems", [])
+        if report_problems:
+            for prob in report_problems:
+                print(f"FAIL: {prob}", file=sys.stderr)
+        else:
+            print(
+                f"FAIL: evidence_report.py: overall_status={report_data.get('overall_status')}",
+                file=sys.stderr,
+            )
     return exit_code
 
 

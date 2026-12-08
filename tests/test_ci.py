@@ -44,7 +44,13 @@ def check_ci_files(workflow_text: str, template_text: str) -> List[str]:
     if not re.search(r"^\s+pull_request\s*:", on_block, re.MULTILINE):
         problems.append("Workflow must trigger on pull_request.")
 
+    if not re.search(r"^concurrency:\s*\n(?:[ \t]+.*\n)*?[ \t]+cancel-in-progress:\s*true\s*$", workflow_text, re.MULTILINE):
+        problems.append("Workflow must declare top-level concurrency with 'cancel-in-progress: true'.")
+
     jobs = _extract_top_level_jobs(workflow_text)
+    for job_name, job_body in jobs.items():
+        if not re.search(r"^\s+timeout-minutes:\s*\d+\s*$", job_body, re.MULTILINE):
+            problems.append(f"Job '{job_name}' must set 'timeout-minutes'.")
     verify_job = jobs.get("verify", "")
     if not verify_job:
         problems.append("Workflow is missing the 'verify' job.")
@@ -76,9 +82,13 @@ def check_ci_files(workflow_text: str, template_text: str) -> List[str]:
             problems.append("evidence-comment job must declare 'pull-requests: write'.")
         if "<!-- agent-crm-evidence -->" not in comment_job:
             problems.append("evidence-comment job must include sticky marker '<!-- agent-crm-evidence -->'.")
+        if "github-actions[bot]" not in comment_job:
+            problems.append("evidence-comment job must restrict sticky comment lookup to 'github-actions[bot]'.")
 
     if not re.search(r"^##\s+Evidence\s*$", template_text, re.MULTILINE):
         problems.append("PR template must contain a '## Evidence' heading.")
+    if "all tasks PASS" in template_text:
+        problems.append("PR template must not require 'all tasks PASS' (platform SKIPs are expected on Linux).")
 
     return problems
 

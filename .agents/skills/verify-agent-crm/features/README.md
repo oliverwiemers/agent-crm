@@ -3,7 +3,8 @@
 Each feature file lists what an agent wants to do with `./crm`, the command to run, the expected exit code and JSON envelope, and the `verify-loop.sh` step that proves it.
 Every task ID `<feature>.<task>` is unique across this directory, and every proof step names a recorded step in [`scripts/verify-loop.sh`](../scripts/verify-loop.sh).
 Running `verify-loop.sh` drives the real CLI in an isolated `/tmp` copy and writes `evidence.md` and `evidence.json` with verbatim commands, exit codes, and JSON envelopes.
-[`tests/test_feature_map.py`](../../../../tests/test_feature_map.py) checks mechanically that every task's proof steps exist in `verify-loop.sh`, every CLI command is mapped, and every feature file is linked below.
+The loop supplies the actor via `--actor` or the `AGENT_CRM_ACTOR` env var, so recorded commands in `evidence.md` may show either.
+[`tests/test_feature_map.py`](../../../../tests/test_feature_map.py) checks mechanically that every task's proof steps exist in `verify-loop.sh`, every loop step is cited, every CLI command is mapped, and every feature file is linked below.
 Behaviors not proven by `verify-loop.sh` are listed under each file's `Gotchas` instead of in the `Tasks` table.
 Default demo seed counts are proven by the `init` step in [`init-reset-safety.md`](./init-reset-safety.md).
 

@@ -14,6 +14,7 @@ I store people and organizations here, search them by name substring, and pull u
 | `contacts.add_invalid` | pass an unsupported `--kind` or blank `--email` | `./crm contact add --kind <invalid> --name <name> --actor <agent>` | exit 2; `ok: false`, `command: "contact.add"`, `error.code: "invalid_args"` | `guard.invalid_kind`, `guard.blank_email` |
 
 ## Gotchas
+- Lists default to 20 results and cap `--limit` at 500, no pagination.
 - Duplicate contact names are allowed because `id` is the only identity; keep `data.contact.id` from `contact add` instead of assuming names are unique.
 - `--name` treats `%` and `_` as literal characters rather than SQL wildcards.
 - Whitespace-only `--name` or `--email` trims to empty and fails with `invalid_args`.

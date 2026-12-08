@@ -4,7 +4,7 @@
 
 ## Evidence
 
-CI runs `verify-loop.sh` on Python 3.9 and 3.15 and posts the evidence report as a comment on this PR. Do not request review before that comment shows all tasks PASS. Paste local evidence here only for runs outside CI.
+CI runs `verify-loop.sh` on Python 3.9 and 3.15 and posts the evidence report as a comment on this PR. Do not request review before that comment shows no task is FAIL, NOT RUN or MISSING (SKIP is allowed: two platform-specific steps are skipped on Linux). Paste local evidence here only for runs outside CI.
 
 ## Follow-ups
 

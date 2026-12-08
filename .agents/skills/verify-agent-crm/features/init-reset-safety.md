@@ -16,9 +16,11 @@ I initialize a disposable demo database idempotently, rebuild or reset demo data
 | `init_reset.reset_real_refused` | refuse `reset --yes` on a `real` database leaving bytes unchanged | `./crm reset --yes --actor <agent>` | exit 1; `ok: false`, `command: "reset"`, `error.code: "refused"` | `reset.refuses_real`, `real.reset_refused` |
 | `init_reset.expect_mode` | fail closed when `AGENT_CRM_EXPECT_MODE` mismatches or is invalid | `./crm init` | exit 1; `ok: false`, `error.code: "refused"` | `expect_mode.mismatch`, `expect_mode.on_create` |
 | `init_reset.meta_triggers` | rely on `crm_meta` triggers blocking overwrite or deletion | `./crm init` | SQLite triggers reject `INSERT OR REPLACE`, `UPDATE` on protected columns, and `DELETE` | `meta.insert_or_replace_blocked` |
-| `init_reset.working_tree_isolated` | keep the source checkout's `data/crm.db` untouched during verification | `./crm init` | source working tree `data/crm.db` stat unchanged before and after run | `isolation.working_tree` |
+| `init_reset.working_tree_isolated` | keep the source checkout's `data/crm.db` untouched during verification | stat-only check on source working tree (no CLI command) | source working tree `data/crm.db` stat unchanged before and after run | `isolation.working_tree` |
 
 ## Gotchas
+- Never run `./crm reset --yes` with `AGENT_CRM_DB` unset inside the real working tree; run inside a temp copy or with a temp `AGENT_CRM_DB`.
+- Working-tree isolation is checked by the loop's `isolation.working_tree` stat step (no CLI output).
 - Relative `AGENT_CRM_DB` resolves from the current working directory, while default `data/crm.db` resolves relative to the `crm` script.
 - A non-empty SQLite file with zero tables is treated as non-`agent-crm` and returns `db_error` untouched.
 - Missing or invalid `demo.json` handling and `reset` on non-SQLite/zero-table files are not proven by the loop (covered by unit tests).
