@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -87,6 +87,7 @@ ERROR_EXIT_CODES: Dict[str, int] = {
     "already_closed": 1,
     "db_error": 1,
     "refused": 1,
+    "audit_broken": 1,
 }
 
 SCHEMA_STMTS: Tuple[str, ...] = (
@@ -184,14 +185,16 @@ SCHEMA_STMTS: Tuple[str, ...] = (
 DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 BASE10_INT_RE = re.compile(r"^[0-9]+$")
+NONNEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]*)$")
 DB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
 
 
 class CrmError(Exception):
-    def __init__(self, code: str, message: str) -> None:
+    def __init__(self, code: str, message: str, details: Optional[Dict[str, Any]] = None) -> None:
         super().__init__(message)
         self.code = code
         self.message = message
+        self.details = details
         self.exit_code = ERROR_EXIT_CODES[code]
 
 
@@ -252,6 +255,19 @@ class ChainResult:
     first_bad_id: Optional[int]
     first_reason: Optional[str]
     breaks: Tuple[ChainBreak, ...]
+    hashes_by_id: Dict[int, str] = field(default_factory=dict)
+    redacted_ids: Tuple[int, ...] = ()
+    break_positions: Tuple[int, ...] = ()
+
+
+@dataclass(frozen=True)
+class AnchorLine:
+    db_id: str
+    n: int
+    hash: str
+    b: int
+    r: int
+    raw: str
 
 
 @dataclass(frozen=True)
@@ -754,6 +770,9 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
     bad_count = 0
     bad_ids: List[Optional[int]] = []
     breaks: List[ChainBreak] = []
+    hashes_by_id: Dict[int, str] = {}
+    redacted_ids: List[int] = []
+    break_positions: List[int] = []
 
     def record_break(row_id: Optional[int], reason: str) -> None:
         nonlocal bad_count
@@ -761,6 +780,7 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
         if len(bad_ids) < BAD_IDS_CAP:
             bad_ids.append(row_id)
         breaks.append(ChainBreak(id=row_id, reason=reason))
+        break_positions.append(entries)
 
     if not isinstance(genesis, str):
         record_break(None, "type_error")
@@ -811,14 +831,18 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
             prev_hash = _decode_strict_text(vals[8], t[8])
         except Exception:
             record_break(row_id, "type_error")
+            if row_id is not None and stored_hash is not None:
+                hashes_by_id[row_id] = stored_hash
             expected_id = (row_id + 1) if row_id is not None else (expected_id + 1)
             expected_prev_bytes = stored_hash_bytes
             head_hash = stored_hash if stored_hash is not None else ""
             continue
 
+        hashes_by_id[row_id] = stored_hash
         is_tombstone = changes == TOMBSTONE_CHANGES
         if is_tombstone:
             redacted += 1
+            redacted_ids.append(row_id)
 
         reason: Optional[str] = None
         if row_id != expected_id:
@@ -863,7 +887,172 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
         first_bad_id=first_bad_id,
         first_reason=first_reason,
         breaks=tuple(breaks),
+        hashes_by_id=hashes_by_id,
+        redacted_ids=tuple(redacted_ids),
+        break_positions=tuple(break_positions),
     )
+
+
+def _anchor_malformed(line_no: int, detail: str) -> CrmError:
+    return CrmError(
+        "audit_broken",
+        f"Malformed anchor line {line_no}: {detail}.",
+        details={"reason": "anchor_malformed", "anchor_entries": None, "line": line_no},
+    )
+
+
+def parse_anchor_line(raw_line: bytes, line_no: int) -> AnchorLine:
+    try:
+        line = raw_line.decode("utf-8", errors="strict")
+    except UnicodeDecodeError:
+        raise _anchor_malformed(line_no, "invalid UTF-8") from None
+    if not line or line != line.strip():
+        raise _anchor_malformed(line_no, "empty or padded line")
+    parts = line.split(":")
+    if len(parts) != 5:
+        raise _anchor_malformed(line_no, "expected db_id:N:H:B:R")
+    line_db_id, raw_n, line_hash, raw_b, raw_r = parts
+    if not DB_ID_RE.fullmatch(line_db_id):
+        raise _anchor_malformed(line_no, "invalid db_id")
+    if not (
+        NONNEG_INT_RE.fullmatch(raw_n)
+        and NONNEG_INT_RE.fullmatch(raw_b)
+        and NONNEG_INT_RE.fullmatch(raw_r)
+    ):
+        raise _anchor_malformed(line_no, "invalid integer field")
+    if not line_hash:
+        raise _anchor_malformed(line_no, "empty hash")
+    n = int(raw_n)
+    b = int(raw_b)
+    r = int(raw_r)
+    if b > n or r > n:
+        raise _anchor_malformed(line_no, "bad or redacted count exceeds entries")
+    return AnchorLine(db_id=line_db_id, n=n, hash=line_hash, b=b, r=r, raw=line)
+
+
+def format_anchor_line(db_id: str, chain: ChainResult) -> Optional[str]:
+    if not chain.head_hash or any(ch in chain.head_hash for ch in (":", "\n", "\r")):
+        return None
+    return f"{db_id}:{chain.entries}:{chain.head_hash}:{chain.bad_count}:{chain.redacted}"
+
+
+def evaluate_anchors(
+    raw_lines: Sequence[bytes],
+    info: DbInfo,
+    genesis: str,
+    chain: ChainResult,
+    anchor_new: bool,
+) -> Tuple[int, List[Optional[int]], Optional[str]]:
+    anchors: List[AnchorLine] = []
+    for line_no, raw_line in enumerate(raw_lines, start=1):
+        anchor = parse_anchor_line(raw_line, line_no)
+        if anchor.db_id != info.db_id:
+            raise CrmError(
+                "refused",
+                f"Anchor file line {line_no} belongs to another database ({anchor.db_id}).",
+            )
+        if anchor.n > chain.entries:
+            raise CrmError(
+                "audit_broken",
+                f"Anchor line {line_no} expects {anchor.n} entries, but chain has only {chain.entries}.",
+                details={"reason": "anchor_beyond_tail", "anchor_entries": anchor.n, "line": line_no},
+            )
+        actual_hash: Optional[str] = genesis if anchor.n == 0 else chain.hashes_by_id.get(anchor.n)
+        bad_le_n = sum(
+            1
+            for brk, pos in zip(chain.breaks, chain.break_positions)
+            if (brk.id if brk.id is not None else pos) <= anchor.n
+        )
+        redacted_le_n = sum(1 for rid in chain.redacted_ids if rid <= anchor.n)
+
+        if actual_hash != anchor.hash:
+            raise CrmError(
+                "audit_broken",
+                f"Anchor line {line_no} hash mismatch at entry {anchor.n}.",
+                details={"reason": "anchor_mismatch", "anchor_entries": anchor.n, "line": line_no},
+            )
+        if bad_le_n > anchor.b:
+            raise CrmError(
+                "audit_broken",
+                f"Anchor line {line_no} bad-entry count exceeded at entry {anchor.n} ({bad_le_n} > {anchor.b}).",
+                details={"reason": "anchor_mismatch", "anchor_entries": anchor.n, "line": line_no},
+            )
+        if redacted_le_n > anchor.r:
+            raise CrmError(
+                "audit_broken",
+                f"Anchor line {line_no} redacted count exceeded at entry {anchor.n} ({redacted_le_n} > {anchor.r}).",
+                details={"reason": "anchor_mismatch", "anchor_entries": anchor.n, "line": line_no},
+            )
+        anchors.append(anchor)
+
+    if not anchors:
+        if not anchor_new and not chain.ok:
+            raise CrmError(
+                "audit_broken",
+                f"Audit chain verification failed ({chain.first_reason}) at id {chain.first_bad_id}.",
+                details={
+                    "reason": chain.first_reason,
+                    "first_bad_id": chain.first_bad_id,
+                    "bad_count": chain.bad_count,
+                    "bad_ids": list(chain.bad_ids),
+                    "known_bad": 0,
+                    "new_bad_ids": list(chain.bad_ids),
+                },
+            )
+        new_line = format_anchor_line(info.db_id, chain)
+        if new_line is None:
+            raise CrmError(
+                "audit_broken",
+                "Audit head hash cannot be anchored.",
+                details={
+                    "reason": chain.first_reason or "type_error",
+                    "first_bad_id": chain.first_bad_id,
+                    "bad_count": chain.bad_count,
+                    "bad_ids": list(chain.bad_ids),
+                    "known_bad": 0,
+                    "new_bad_ids": list(chain.bad_ids),
+                },
+            )
+        return chain.bad_count, [], new_line
+
+    last = anchors[-1]
+    new_bad_ids: List[Optional[int]] = []
+    for brk, pos in zip(chain.breaks, chain.break_positions):
+        eff_id = brk.id if brk.id is not None else pos
+        if eff_id > last.n:
+            if len(new_bad_ids) < BAD_IDS_CAP:
+                new_bad_ids.append(brk.id)
+
+    if new_bad_ids:
+        raise CrmError(
+            "audit_broken",
+            f"New audit break detected after anchored entry {last.n}.",
+            details={
+                "reason": "new_break",
+                "first_bad_id": chain.first_bad_id,
+                "bad_count": chain.bad_count,
+                "bad_ids": list(chain.bad_ids),
+                "known_bad": last.b,
+                "new_bad_ids": new_bad_ids,
+            },
+        )
+
+    new_line = format_anchor_line(info.db_id, chain)
+    if new_line is None:
+        raise CrmError(
+            "audit_broken",
+            "Audit head hash cannot be anchored.",
+            details={
+                "reason": chain.first_reason or "type_error",
+                "first_bad_id": chain.first_bad_id,
+                "bad_count": chain.bad_count,
+                "bad_ids": list(chain.bad_ids),
+                "known_bad": last.b,
+                "new_bad_ids": new_bad_ids,
+            },
+        )
+    line_to_append = None if new_line == last.raw else new_line
+    return last.b, new_bad_ids, line_to_append
 
 
 def _read_head_hash(conn: sqlite3.Connection, info: DbInfo) -> Optional[str]:
@@ -919,7 +1108,7 @@ def append_audit(
         except Exception:
             raise CrmError(
                 "db_error",
-                "Audit head hash is undecodable; run './crm status' or './crm audit' to inspect the chain.",
+                "Audit head hash is undecodable; run './crm verify-audit', './crm status', or './crm audit' to inspect the chain.",
             ) from None
         next_id = head_id + 1
 
@@ -1364,6 +1553,82 @@ def handle_audit(args: Dict[str, Any], _actor: Optional[str], target: Target) ->
     return info.mode, {"entries": entries}
 
 
+def _append_anchor_line(anchor_path: str, existing_bytes: bytes, line: str) -> None:
+    prefix = "\n" if existing_bytes and not existing_bytes.endswith(b"\n") else ""
+    with open(anchor_path, "ab") as fh:
+        fh.write((prefix + line + "\n").encode("utf-8"))
+
+
+def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    anchor_file: Optional[str] = args["anchor_file"]
+    anchor_new: bool = bool(args["anchor_new"])
+    if anchor_new and anchor_file is None:
+        raise CrmError("invalid_args", "--anchor-new requires --anchor-file.")
+
+    anchor_path: Optional[str] = os.path.abspath(anchor_file) if anchor_file is not None else None
+    existing_bytes = b""
+    if anchor_path is not None:
+        if os.path.exists(anchor_path):
+            try:
+                with open(anchor_path, "rb") as fh:
+                    existing_bytes = fh.read()
+            except FileNotFoundError:
+                if not anchor_new:
+                    raise CrmError(
+                        "invalid_args",
+                        f"Anchor file does not exist (pass --anchor-new to create it): {anchor_path}",
+                    ) from None
+        elif not anchor_new:
+            raise CrmError(
+                "invalid_args",
+                f"Anchor file does not exist (pass --anchor-new to create it): {anchor_path}",
+            )
+
+    with open_db(target, write=False) as (conn, info):
+        rows = fetch_audit_chain_rows(conn)
+
+    gen = genesis_hash(info.db_id, info.mode)
+    chain = verify_chain(rows, gen)
+
+    if anchor_path is None:
+        if not chain.ok:
+            raise CrmError(
+                "audit_broken",
+                f"Audit chain verification failed ({chain.first_reason}) at id {chain.first_bad_id}.",
+                details={
+                    "reason": chain.first_reason,
+                    "first_bad_id": chain.first_bad_id,
+                    "bad_count": chain.bad_count,
+                    "bad_ids": list(chain.bad_ids),
+                },
+            )
+        return info.mode, {
+            "entries": chain.entries,
+            "head_hash": chain.head_hash,
+            "redacted": chain.redacted,
+            "bad_count": chain.bad_count,
+            "bad_ids": list(chain.bad_ids),
+            "first_bad_id": chain.first_bad_id,
+        }
+
+    known_bad, new_bad_ids, line_to_append = evaluate_anchors(
+        existing_bytes.splitlines(), info, gen, chain, anchor_new,
+    )
+    if line_to_append is not None:
+        _append_anchor_line(anchor_path, existing_bytes, line_to_append)
+
+    return info.mode, {
+        "entries": chain.entries,
+        "head_hash": chain.head_hash,
+        "redacted": chain.redacted,
+        "bad_count": chain.bad_count,
+        "bad_ids": list(chain.bad_ids),
+        "first_bad_id": chain.first_bad_id,
+        "known_bad": known_bad,
+        "new_bad_ids": new_bad_ids,
+    }
+
+
 ACTOR_FLAG = FlagSpec("actor")
 
 COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
@@ -1435,6 +1700,14 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
         "audit", None,
         {"--by": FlagSpec("by", parse_text), "--limit": FlagSpec("limit", parse_limit, default=20)},
         False, "crm audit [--by <actor>] [--limit <1..500>]", handle_audit,
+    ),
+    ("verify-audit",): CommandSpec(
+        "verify-audit", None,
+        {
+            "--anchor-file": FlagSpec("anchor_file", parse_text),
+            "--anchor-new": FlagSpec("anchor_new", default=False, takes_value=False),
+        },
+        False, "crm verify-audit [--anchor-file <path> [--anchor-new]]", handle_verify_audit,
     ),
 }
 
@@ -1537,9 +1810,17 @@ def resolve_actor(raw_flags: Dict[str, Any]) -> str:
     return env_actor
 
 
-def emit_error(command: Optional[str], code: str, message: str) -> int:
+def emit_error(
+    command: Optional[str],
+    code: str,
+    message: str,
+    details: Optional[Dict[str, Any]] = None,
+) -> int:
     safe_msg = message.encode("utf-8", errors="replace").decode("utf-8")
-    print(json.dumps({"ok": False, "command": command, "error": {"code": code, "message": safe_msg}}))
+    err: Dict[str, Any] = {"code": code, "message": safe_msg}
+    if details is not None:
+        err["details"] = details
+    print(json.dumps({"ok": False, "command": command, "error": err}))
     return ERROR_EXIT_CODES[code]
 
 
@@ -1577,7 +1858,7 @@ def main(argv: Sequence[str]) -> int:
         mode, data = spec.handler(validated_args, actor, resolve_target())
         output = json.dumps({"ok": True, "command": spec.name, "mode": mode, "data": data})
     except CrmError as exc:
-        return emit_error(spec.name, exc.code, exc.message)
+        return emit_error(spec.name, exc.code, exc.message, exc.details)
     except (sqlite3.Error, OSError) as exc:
         return emit_error(spec.name, "db_error", f"Database error: {exc}")
     except Exception as exc:

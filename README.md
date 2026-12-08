@@ -18,7 +18,7 @@ cd agent-crm
 
 ## Run the CRM loop
 
-Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `audit`, and `status`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
+Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `audit`, `verify-audit`, and `status`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
 
 Run these commands top to bottom after `./crm init`:
 
@@ -62,10 +62,11 @@ Pass `--actor` after the subcommand on write commands, not before the subcommand
 | `followup due` | `--as-of <ts>` (optional, default current UTC time) | Returns open follow-ups with `due_at <= as_of`, ordered by `due_at` then `id` ascending. |
 | `followup close <id>` | Positional `<id>` (required), `--actor` | Fails with `not_found` if absent or `already_closed` if closed. |
 | `audit` | `--by <actor>` (optional exact match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns entries newest first (`id` descending). No pagination in v1. |
+| `verify-audit` | `--anchor-file <path>` (optional), `--anchor-new` (optional, requires `--anchor-file`) | Verifies the full audit hash chain from genesis and continues past breaks. Reads the DB and writes only the anchor file. Fails with `audit_broken` (with `error.details`) on chain or anchor errors, or `refused` on a foreign anchor `db_id`. |
 
 Shared validation rules apply across all commands:
 
-- Passed text arguments (`--name`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, and `--by`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
+- Passed text arguments (`--name`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, `--by`, and `--anchor-file`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
 - All IDs (`<id>` and `--contact`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`.
 - `--limit` accepts a base-10 integer from `1` to `500`, with a default of `20`. Non-integer or out-of-range values return `invalid_args`. Both `contact list` and `audit` cap at 500 with no pagination in v1.
 - Timestamps (`--due` and `--as-of`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
@@ -115,8 +116,9 @@ Each command returns fixed keys inside `data`:
 - `followup.due` returns `as_of` and `followups`.
 - `followup.close` returns `followup` and `audit_id`.
 - `audit` returns `entries`.
+- `verify-audit` returns `entries`, `head_hash` (genesis hash when the chain is empty), `redacted`, `bad_count` (total, uncapped), `bad_ids` (at most 100), and `first_bad_id` (integer or `null`). With `--anchor-file`, it also returns `known_bad` (`B` of the last anchor line, or the recorded baseline `B` on a fresh `--anchor-new` file) and `new_bad_ids` (bad IDs greater than `N` of the last anchor line, capped at 100).
 
-On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message`:
+On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message` (plus optional `details`, which appears only on `audit_broken`):
 
 ```json
 {"ok": false, "command": "contact.add", "error": {"code": "missing_actor", "message": "Provide --actor or set AGENT_CRM_ACTOR."}}
@@ -126,16 +128,16 @@ If the subcommand is missing, unknown, or unparseable, `command` is `null`.
 
 Error codes map to two non-zero exit codes:
 
-- Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
-- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, `refused` when a mode rule or `AGENT_CRM_EXPECT_MODE` check fails (such as `reset` on a `real` database or an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value), or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
+- Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, `--anchor-new` without `--anchor-file`, a missing `--anchor-file` without `--anchor-new`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
+- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, `refused` when a mode rule, `AGENT_CRM_EXPECT_MODE` check, or anchor `db_id` check fails (such as `reset` on a `real` database, an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value, or an anchor line belonging to another database), `audit_broken` (from `verify-audit` only, with `error.details`) when chain or anchor verification fails, or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
 
 When multiple errors apply, checks run in this order:
 
 1. Argument parsing and validation return `invalid_args`.
 2. Actor resolution returns `missing_actor`.
-3. Database and `demo.json` checks return `db_error`.
-4. Mode and `AGENT_CRM_EXPECT_MODE` rules return `refused`.
-5. Record lookup and state checks return `not_found` or `already_closed`.
+3. Database, anchor-file I/O, and `demo.json` checks return `db_error`.
+4. Mode, `AGENT_CRM_EXPECT_MODE`, and anchor `db_id` rules return `refused`.
+5. Record lookup, state, and chain/anchor verification checks return `not_found`, `already_closed`, or `audit_broken`.
 
 ## Audit trail
 
@@ -146,7 +148,28 @@ Schema v3 protects `audit_entries` with SQLite triggers and a SHA-256 hash chain
 - SQLite triggers block `UPDATE` and `DELETE` on `audit_entries` (`audit_entries is append-only`) and block `INSERT` (including `INSERT OR REPLACE` and omitted IDs) unless `id = max(id) + 1` and `prev_hash` matches `crm_meta.genesis_hash` on an empty chain or the current tail row's `hash` otherwise.
 - Each row stores `changes_hash` (`sha256` of the exact stored `changes` text), `prev_hash` (the genesis hash `sha256("agent-crm-audit/1|" + db_id + "|" + mode)` for row `1`, or the previous row's `hash`), and `hash` (`sha256` of `json.dumps(["agent-crm-audit/1", id, actor, action, entity_type, entity_id, changes_hash, created_at, prev_hash])` with default ASCII escaping). All three hash columns are `NOT NULL` with no default and `CHECK (typeof(col) = 'text')`. If the current head hash is undecodable (for example invalid UTF-8 inserted by a plain SQLite client), write commands fail with `db_error` instead of appending.
 - `./crm status` reports `head_hash` for `current` databases (the genesis hash when `audit_entries` is empty, or `null` if the head hash is undecodable) and `null` otherwise, without verifying the chain.
-- The actor stays self-declared, and anyone who can write the SQLite file can drop triggers (which marks the file `damaged` for `crm`); full CLI chain verification (`verify-audit`) is planned for the next phase.
+- The actor stays self-declared, and anyone who can write the SQLite file can drop triggers. If a trigger is dropped and not recreated, `crm` classifies the database as `damaged` and every command except `status` (including `verify-audit`) returns `db_error`.
+
+Verify the full chain from genesis with `./crm verify-audit`, optionally checking and advancing an external anchor file:
+
+```sh
+./crm verify-audit
+./crm verify-audit --anchor-file /tmp/crm.anchor --anchor-new
+./crm verify-audit --anchor-file /tmp/crm.anchor
+```
+
+`verify-audit` recomputes the entire chain from the genesis hash, continues past breaks using each row's stored `hash` as the next `prev_hash`, and treats a row whose `changes` equals the tombstone literal `{"redacted":true}` as redacted without requiring `sha256(changes) == changes_hash`. Without an anchor file, any broken row fails with `audit_broken` (exit `1`) and `error.details`:
+
+- Chain or new-break failure: `{"reason": "hash_mismatch"|"link_mismatch"|"id_gap"|"type_error"|"new_break", "first_bad_id": <int|null>, "bad_count": <int>, "bad_ids": [<int|null>, ...]}` (plus `"known_bad"` and `"new_bad_ids"` when `--anchor-file` is passed).
+- Anchor failure: `{"reason": "anchor_mismatch"|"anchor_beyond_tail"|"anchor_malformed", "anchor_entries": <int|null>, "line": <int>}`.
+
+Anchor files store one `db_id:N:H:B:R` line per checkpoint (`db_id:0:<genesis>:0:0` for an empty chain), where `N` is the entry count, `H` is the hash at entry `N`, `B` is the bad-entry count at or before `N`, and `R` is the redacted count at or before `N`:
+
+- A missing anchor file returns `invalid_args` (exit `2`) unless `--anchor-new` is passed.
+- Per-line checks run first on every existing line in order: a malformed line returns `audit_broken` (`anchor_malformed`, with its 1-based `line` number); a line with another `db_id` returns `refused` (exit `1`); `N > entries` returns `audit_broken` (`anchor_beyond_tail`); and a mismatched hash at entry `N`, more than `B` bad IDs at or before `N`, or more than `R` redacted rows at or before `N` returns `audit_broken` (`anchor_mismatch`).
+- Only when every existing anchor line holds is `new_bad_ids` (bad IDs greater than `N` of the last anchor line, capped at 100) checked. Any non-empty `new_bad_ids` returns `audit_broken` with `reason: "new_break"` and appends nothing, so a new break is never absorbed into `B`.
+- The current anchor line is appended only when every existing line holds and there is no new break (and skipped if identical to the last line). On a fresh file with `--anchor-new`, the initial baseline line records the current `B` (which is how a known bad row, such as a garbage-hash row inserted by another client, gets `B > 0`).
+- After a legitimate redaction (tombstone) or after investigating a `new_break`, start a new anchor file with `--anchor-new` and keep the old one: earlier anchor lines fail their `R` check on redaction by design, and a `new_break` freezes the existing anchor file until a new one is started.
 
 `audit` decodes each row strictly as UTF-8 and JSON and reports any undecodable field (such as invalid UTF-8 bytes, a BLOB column, or corrupted/non-finite/oversized-integer JSON in `changes`) as `null` with `"undecodable": true` instead of failing the listing. `audit` has no pagination, so entries older than the latest 500 are not reachable from the CLI. Read the 20 most recent entries, or filter with `--by` and `--limit` up to 500:
 

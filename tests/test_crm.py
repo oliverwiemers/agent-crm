@@ -2260,8 +2260,8 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(st2["data"]["head_hash"])
         self.assertEqual(st2["data"]["audit_entries"], 2)
 
-        # CLI write fails cleanly with db_error mentioning undecodable head + ./crm status / ./crm audit
-        # (no verify-audit hint in R2, no raw sqlite text) and rolls back the contact insert.
+        # CLI write fails cleanly with db_error mentioning undecodable head + verify-audit / status / audit
+        # (no raw sqlite text) and rolls back the contact insert.
         code, err, _ = self.run_crm(
             "contact", "add", "--kind", "person", "--name", "Blocked Write", "--actor", "agent-2",
         )
@@ -2269,10 +2269,21 @@ class CrmCliTest(unittest.TestCase):
         self.assertFalse(err["ok"])
         self.assertEqual(err["error"]["code"], "db_error")
         self.assertIn("undecodable", err["error"]["message"].lower())
-        self.assertNotIn("verify-audit", err["error"]["message"])
+        self.assertIn("./crm verify-audit", err["error"]["message"])
         self.assertIn("./crm status", err["error"]["message"])
         self.assertIn("./crm audit", err["error"]["message"])
         self.assertNotIn("Could not decode", err["error"]["message"])
+
+        # verify-audit reports audit_broken with type_error at row 2.
+        code, va_err, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 1)
+        self.assertFalse(va_err["ok"])
+        self.assertEqual(va_err["command"], "verify-audit")
+        self.assertEqual(va_err["error"]["code"], "audit_broken")
+        self.assertEqual(
+            va_err["error"]["details"],
+            {"reason": "type_error", "first_bad_id": 2, "bad_count": 1, "bad_ids": [2]},
+        )
 
         code, st3, _ = self.run_crm("status")
         self.assertEqual(code, 0)
@@ -2439,6 +2450,730 @@ class CrmCliTest(unittest.TestCase):
         self.assertTrue(res.ok, f"chain failed verification after 500 appends: {res}")
         self.assertEqual(res.entries, 500)
         self.assertLess(median_s, 0.001, f"median append_audit latency {median_s * 1000:.3f} ms >= 1.0 ms")
+
+    def _tamper_audit(self, db_path: str, triggers_to_drop: Sequence[str], fn) -> None:
+        conn = sqlite3.connect(db_path)
+        try:
+            saved: list[str] = []
+            for trig in triggers_to_drop:
+                row = conn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                    (trig,),
+                ).fetchone()
+                self.assertIsNotNone(row, f"trigger missing before tamper: {trig}")
+                saved.append(row[0])
+                conn.execute(f"DROP TRIGGER {trig}")
+            fn(conn)
+            for sql in saved:
+                conn.execute(sql)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def test_r3_verify_audit_clean_empty_chain_and_cli_guards(self) -> None:
+        missing_anchor = str(Path(self.tmpdir.name) / "no-such.anchor")
+        # Precedence: missing anchor file without --anchor-new -> invalid_args even before init (db_error).
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", missing_anchor)
+        self.assertEqual(code, 2)
+        self.assertEqual(res["command"], "verify-audit")
+        self.assertEqual(res["error"]["code"], "invalid_args")
+        self.assertNotIn("details", res["error"])
+        self.assertFalse(os.path.exists(missing_anchor))
+
+        # --anchor-new without --anchor-file -> invalid_args.
+        code, res, _ = self.run_crm("verify-audit", "--anchor-new")
+        self.assertEqual(code, 2)
+        self.assertEqual(res["error"]["code"], "invalid_args")
+
+        # Absent DB -> db_error.
+        code, res, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "db_error")
+
+        self.init_db()
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st["data"]["db_id"]
+        gen = st["data"]["head_hash"]
+
+        # Clean empty chain without anchor.
+        code, res, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 0)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["command"], "verify-audit")
+        self.assertEqual(res["mode"], "demo")
+        self.assertEqual(
+            res["data"],
+            {
+                "entries": 0,
+                "head_hash": gen,
+                "redacted": 0,
+                "bad_count": 0,
+                "bad_ids": [],
+                "first_bad_id": None,
+            },
+        )
+
+        # --actor rejected; AGENT_CRM_ACTOR ignored; blank --anchor-file rejected; EXPECT_MODE enforced.
+        code, res, _ = self.run_crm("verify-audit", "--actor", "agent")
+        self.assertEqual(code, 2)
+        self.assertEqual(res["error"]["code"], "invalid_args")
+
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_ACTOR": "ignored"})
+        self.assertEqual(code, 0)
+
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", "   ")
+        self.assertEqual(code, 2)
+        self.assertEqual(res["error"]["code"], "invalid_args")
+
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_EXPECT_MODE": "real"})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "refused")
+        self.assertNotIn("details", res["error"])
+
+        # Empty chain anchored with --anchor-new writes db_id:0:<genesis>:0:0.
+        anchor = Path(self.tmpdir.name) / "empty.anchor"
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(anchor), "--anchor-new")
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            res["data"],
+            {
+                "entries": 0,
+                "head_hash": gen,
+                "redacted": 0,
+                "bad_count": 0,
+                "bad_ids": [],
+                "first_bad_id": None,
+                "known_bad": 0,
+                "new_bad_ids": [],
+            },
+        )
+        self.assertEqual(anchor.read_text(encoding="utf-8"), f"{db_id}:0:{gen}:0:0\n")
+
+        # Subsequent writes pass prefix check against empty-chain anchor and append line 2.
+        self.create_contact(name="Alice", actor="agent-1")
+        self.create_contact(name="Bob", actor="agent-2")
+        code, st2, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        h2 = st2["data"]["head_hash"]
+
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(anchor))
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 2)
+        self.assertEqual(res["data"]["head_hash"], h2)
+        self.assertEqual(res["data"]["known_bad"], 0)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(
+            anchor.read_text(encoding="utf-8").splitlines(),
+            [f"{db_id}:0:{gen}:0:0", f"{db_id}:2:{h2}:0:0"],
+        )
+
+        # Re-running without new writes is idempotent (no duplicate line appended).
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(anchor))
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            anchor.read_text(encoding="utf-8").splitlines(),
+            [f"{db_id}:0:{gen}:0:0", f"{db_id}:2:{h2}:0:0"],
+        )
+
+    def test_r3_p3_tamper_matrix(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        for i in range(1, 5):
+            self.create_contact(name=f"Contact {i}", actor=f"actor-{i}")
+
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st["data"]["db_id"]
+        gen = crm_mod.genesis_hash(db_id, "demo")
+        anchor_base = Path(self.tmpdir.name) / "p3.anchor"
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(anchor_base), "--anchor-new")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 4)
+        base_anchor_text = anchor_base.read_text(encoding="utf-8")
+
+        def copy_db(label: str) -> str:
+            dst = str(Path(self.tmpdir.name) / f"p3_{label}.db")
+            shutil.copy2(self.db_path, dst)
+            return dst
+
+        # 1. Edit row 2 (caught without anchor); then also edit row 4 (continues past first break).
+        db_edit = copy_db("edit")
+        self._tamper_audit(
+            db_edit,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered' WHERE id = 2"),
+        )
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_edit})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "hash_mismatch", "first_bad_id": 2, "bad_count": 1, "bad_ids": [2]},
+        )
+        self._tamper_audit(
+            db_edit,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-4' WHERE id = 4"),
+        )
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_edit})
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "hash_mismatch", "first_bad_id": 2, "bad_count": 2, "bad_ids": [2, 4]},
+        )
+
+        # 2. Duplicate-key JSON rewrite on row 1 (caught without anchor).
+        db_dup = copy_db("dupkey")
+        def _dupkey(c: sqlite3.Connection) -> None:
+            orig = c.execute("SELECT changes FROM audit_entries WHERE id = 1").fetchone()[0]
+            rewritten = orig.replace('"name":', '"name": "Impostor", "name":', 1)
+            self.assertEqual(json.dumps(json.loads(rewritten)), orig)
+            self.assertNotEqual(rewritten, orig)
+            c.execute("UPDATE audit_entries SET changes = ? WHERE id = 1", (rewritten,))
+        self._tamper_audit(db_dup, ("audit_entries_no_update",), _dupkey)
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_dup})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "hash_mismatch", "first_bad_id": 1, "bad_count": 1, "bad_ids": [1]},
+        )
+
+        # 3. Delete middle row 2 (caught without anchor as id_gap at id 3).
+        db_del = copy_db("delete_middle")
+        self._tamper_audit(
+            db_del,
+            ("audit_entries_no_delete",),
+            lambda c: c.execute("DELETE FROM audit_entries WHERE id = 2"),
+        )
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_del})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "id_gap", "first_bad_id": 3, "bad_count": 1, "bad_ids": [3]},
+        )
+
+        # 4. Forged row k=2 with self-consistent hash (caught without anchor at k+1=3 as link_mismatch).
+        db_forge = copy_db("forged_row")
+        def _forge_row2(c: sqlite3.Connection) -> None:
+            r2 = c.execute(
+                "SELECT id, action, entity_type, entity_id, changes, created_at, prev_hash "
+                "FROM audit_entries WHERE id = 2"
+            ).fetchone()
+            new_changes = json.dumps({"forged": True})
+            new_ch = crm_mod.changes_digest(new_changes)
+            new_h = crm_mod.audit_hash(
+                r2[6],
+                crm_mod.AuditRow(2, "forger", r2[1], r2[2], r2[3], new_ch, r2[5]),
+            )
+            c.execute(
+                "UPDATE audit_entries SET actor = ?, changes = ?, changes_hash = ?, hash = ? WHERE id = 2",
+                ("forger", new_changes, new_ch, new_h),
+            )
+        self._tamper_audit(db_forge, ("audit_entries_no_update",), _forge_row2)
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_forge})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "link_mismatch", "first_bad_id": 3, "bad_count": 1, "bad_ids": [3]},
+        )
+
+        # 5. ID swap between rows 2 and 3 (caught without anchor).
+        db_swap = copy_db("id_swap")
+        def _swap_2_3(c: sqlite3.Connection) -> None:
+            r2 = c.execute("SELECT * FROM audit_entries WHERE id = 2").fetchone()
+            r3 = c.execute("SELECT * FROM audit_entries WHERE id = 3").fetchone()
+            c.execute("DELETE FROM audit_entries WHERE id IN (2, 3)")
+            cols = "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash)"
+            c.execute(f"INSERT INTO audit_entries {cols} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (2, *r3[1:]))
+            c.execute(f"INSERT INTO audit_entries {cols} VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", (3, *r2[1:]))
+        self._tamper_audit(
+            db_swap, ("audit_entries_no_delete", "audit_entries_append_only"), _swap_2_3,
+        )
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_swap})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(res["error"]["details"]["reason"], "link_mismatch")
+        self.assertEqual(res["error"]["details"]["first_bad_id"], 2)
+        self.assertIn(2, res["error"]["details"]["bad_ids"])
+        self.assertIn(3, res["error"]["details"]["bad_ids"])
+
+        # 6. Truncated tail: passes without anchor, caught WITH anchor (anchor_beyond_tail).
+        db_trunc = copy_db("truncated")
+        self._tamper_audit(
+            db_trunc,
+            ("audit_entries_no_delete",),
+            lambda c: c.execute("DELETE FROM audit_entries WHERE id > 2"),
+        )
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_trunc})
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 2)
+
+        anchor_trunc = Path(self.tmpdir.name) / "trunc.anchor"
+        anchor_trunc.write_text(base_anchor_text, encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(anchor_trunc), env_extra={"AGENT_CRM_DB": db_trunc},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "anchor_beyond_tail", "anchor_entries": 4, "line": 1},
+        )
+        self.assertEqual(anchor_trunc.read_text(encoding="utf-8"), base_anchor_text)
+
+        # 7. Full rewrite: passes without anchor, caught WITH anchor (anchor_mismatch).
+        db_rewrite = copy_db("full_rewrite")
+        def _full_rewrite(c: sqlite3.Connection) -> None:
+            c.execute("DELETE FROM audit_entries")
+            prev = gen
+            for i in range(1, 5):
+                ch_txt = json.dumps({"rewritten": i})
+                ch = crm_mod.changes_digest(ch_txt)
+                ts = f"2026-12-07T01:00:0{i}Z"
+                h = crm_mod.audit_hash(prev, crm_mod.AuditRow(i, "rewriter", "contact.add", "contact", i, ch, ts))
+                c.execute(
+                    "INSERT INTO audit_entries "
+                    "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                    "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                    (i, "rewriter", "contact.add", "contact", i, ch_txt, ts, ch, prev, h),
+                )
+                prev = h
+        self._tamper_audit(
+            db_rewrite, ("audit_entries_no_delete", "audit_entries_append_only"), _full_rewrite,
+        )
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_rewrite})
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 4)
+
+        anchor_rw = Path(self.tmpdir.name) / "rw.anchor"
+        anchor_rw.write_text(base_anchor_text, encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(anchor_rw), env_extra={"AGENT_CRM_DB": db_rewrite},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "anchor_mismatch", "anchor_entries": 4, "line": 1},
+        )
+        self.assertEqual(anchor_rw.read_text(encoding="utf-8"), base_anchor_text)
+
+        # 8. Trigger dropped and not recreated -> damaged -> db_error (D3).
+        db_dmg = copy_db("dropped_trigger")
+        conn = sqlite3.connect(db_dmg)
+        conn.execute("DROP TRIGGER audit_entries_no_update")
+        conn.commit()
+        conn.close()
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_dmg})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "db_error")
+        self.assertNotIn("details", res["error"])
+
+    def test_r3_anchor_malformed_foreign_known_bad_new_break_and_redaction(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        self.create_contact(name="Row One", actor="agent-1")
+
+        code, st1, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st1["data"]["db_id"]
+        h1 = st1["data"]["head_hash"]
+        gen = crm_mod.genesis_hash(db_id, "demo")
+
+        # Plain client inserts linked row 2 with garbage hash (allowed by trigger).
+        c2 = json.dumps({"note": "buggy-client"})
+        c2_h = crm_mod.changes_digest(c2)
+        conn = sqlite3.connect(self.db_path)
+        conn.execute(
+            "INSERT INTO audit_entries "
+            "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+            "VALUES (2, 'buggy', 'contact.add', 'contact', 99, ?, '2026-12-07T00:02:00Z', ?, ?, 'garbage-hash-row-2')",
+            (c2, c2_h, h1),
+        )
+        conn.commit()
+        conn.close()
+
+        # Normal CLI write appends row 3 linked to row 2's stored hash.
+        self.create_contact(name="Row Three", actor="agent-3")
+        code, st3, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        h3 = st3["data"]["head_hash"]
+
+        # Without anchor: audit_broken at id 2.
+        code, res, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "hash_mismatch", "first_bad_id": 2, "bad_count": 1, "bad_ids": [2]},
+        )
+
+        # Existing empty (0-byte) anchor file WITHOUT --anchor-new must NOT absorb B=1.
+        zero_anchor = Path(self.tmpdir.name) / "zero.anchor"
+        zero_anchor.write_bytes(b"")
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(zero_anchor))
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(res["error"]["details"]["known_bad"], 0)
+        self.assertEqual(res["error"]["details"]["new_bad_ids"], [2])
+        self.assertEqual(zero_anchor.read_bytes(), b"")
+
+        # Anchor baseline with --anchor-new records B=1 and succeeds.
+        known_anchor = Path(self.tmpdir.name) / "known.anchor"
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(known_anchor), "--anchor-new")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 3)
+        self.assertEqual(res["data"]["bad_count"], 1)
+        self.assertEqual(res["data"]["bad_ids"], [2])
+        self.assertEqual(res["data"]["known_bad"], 1)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(known_anchor.read_text(encoding="utf-8"), f"{db_id}:3:{h3}:1:0\n")
+
+        # Subsequent valid write advances the anchor (keeping B=1).
+        db_adv = str(Path(self.tmpdir.name) / "adv.db")
+        shutil.copy2(self.db_path, db_adv)
+        adv_anchor = Path(self.tmpdir.name) / "adv.anchor"
+        # Also test missing trailing newline on existing anchor file.
+        adv_anchor.write_text(f"{db_id}:3:{h3}:1:0", encoding="utf-8")
+        code, _, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Row Four", "--actor", "agent-4",
+            env_extra={"AGENT_CRM_DB": db_adv},
+        )
+        self.assertEqual(code, 0)
+        code, st4, _ = self.run_crm("status", env_extra={"AGENT_CRM_DB": db_adv})
+        h4 = st4["data"]["head_hash"]
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(adv_anchor), env_extra={"AGENT_CRM_DB": db_adv},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["known_bad"], 1)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(
+            adv_anchor.read_text(encoding="utf-8").splitlines(),
+            [f"{db_id}:3:{h3}:1:0", f"{db_id}:4:{h4}:1:0"],
+        )
+
+        # New break after N=3: returns new_break, new_bad_ids=[4], anchor file stays frozen (no line appended).
+        db_nb = str(Path(self.tmpdir.name) / "new_break.db")
+        shutil.copy2(db_adv, db_nb)
+        self._tamper_audit(
+            db_nb,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-4' WHERE id = 4"),
+        )
+        nb_anchor = Path(self.tmpdir.name) / "nb.anchor"
+        nb_anchor.write_text(f"{db_id}:3:{h3}:1:0\n", encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(nb_anchor), env_extra={"AGENT_CRM_DB": db_nb},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {
+                "reason": "new_break",
+                "first_bad_id": 2,
+                "bad_count": 2,
+                "bad_ids": [2, 4],
+                "known_bad": 1,
+                "new_bad_ids": [4],
+            },
+        )
+        self.assertEqual(nb_anchor.read_text(encoding="utf-8"), f"{db_id}:3:{h3}:1:0\n")
+
+        # Starting a new anchor file after investigating new_break records B=2 and succeeds.
+        nb_anchor2 = Path(self.tmpdir.name) / "nb2.anchor"
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(nb_anchor2), "--anchor-new", env_extra={"AGENT_CRM_DB": db_nb},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["known_bad"], 2)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(nb_anchor2.read_text(encoding="utf-8"), f"{db_id}:4:{h4}:2:0\n")
+
+        # Prefix B check: edit row 1 (<= N=3) without changing h3 -> fails B check with anchor_mismatch, no line appended.
+        db_pref = str(Path(self.tmpdir.name) / "prefix_b.db")
+        shutil.copy2(self.db_path, db_pref)
+        self._tamper_audit(
+            db_pref,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-1' WHERE id = 1"),
+        )
+        pref_anchor = Path(self.tmpdir.name) / "pref.anchor"
+        pref_anchor.write_text(f"{db_id}:3:{h3}:1:0\n", encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(pref_anchor), env_extra={"AGENT_CRM_DB": db_pref},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "anchor_mismatch", "anchor_entries": 3, "line": 1},
+        )
+        self.assertEqual(pref_anchor.read_text(encoding="utf-8"), f"{db_id}:3:{h3}:1:0\n")
+
+        # Round 6 invariant: repairing an old bad row at <= N cannot absorb a new break after N.
+        db_r6 = str(Path(self.tmpdir.name) / "round6.db")
+        code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_r6})
+        self.assertEqual(code, 0)
+        for i in range(1, 5):
+            self.run_crm(
+                "contact", "add", "--kind", "person", "--name", f"R6 {i}", "--actor", f"r6-{i}",
+                env_extra={"AGENT_CRM_DB": db_r6},
+            )
+        code, r6_st, _ = self.run_crm("status", env_extra={"AGENT_CRM_DB": db_r6})
+        r6_id = r6_st["data"]["db_id"]
+        conn = sqlite3.connect(db_r6)
+        r6_h3 = conn.execute("SELECT hash FROM audit_entries WHERE id = 3").fetchone()[0]
+        conn.close()
+        # Pretend row 2 was bad when anchored at N=3 (B=1), then repaired (0 bad <= 3), while row 4 is now broken.
+        self._tamper_audit(
+            db_r6,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET actor = 'broken-4' WHERE id = 4"),
+        )
+        r6_anchor = Path(self.tmpdir.name) / "r6.anchor"
+        r6_anchor.write_text(f"{r6_id}:3:{r6_h3}:1:0\n", encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(r6_anchor), env_extra={"AGENT_CRM_DB": db_r6},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {
+                "reason": "new_break",
+                "first_bad_id": 4,
+                "bad_count": 1,
+                "bad_ids": [4],
+                "known_bad": 1,
+                "new_bad_ids": [4],
+            },
+        )
+        self.assertEqual(r6_anchor.read_text(encoding="utf-8"), f"{r6_id}:3:{r6_h3}:1:0\n")
+
+        # Redaction (R check): tombstone at <= N fails old anchor's R check; fresh --anchor-new succeeds.
+        db_red = str(Path(self.tmpdir.name) / "redact.db")
+        code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_red})
+        self.assertEqual(code, 0)
+        for i in range(1, 4):
+            self.run_crm(
+                "contact", "add", "--kind", "person", "--name", f"Red {i}", "--actor", f"red-{i}",
+                env_extra={"AGENT_CRM_DB": db_red},
+            )
+        red_anchor = Path(self.tmpdir.name) / "red.anchor"
+        code, _, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(red_anchor), "--anchor-new", env_extra={"AGENT_CRM_DB": db_red},
+        )
+        self.assertEqual(code, 0)
+        red_anchor_before = red_anchor.read_text(encoding="utf-8")
+        self._tamper_audit(
+            db_red,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET changes = ? WHERE id = 2", (crm_mod.TOMBSTONE_CHANGES,)),
+        )
+        # Unanchored verify-audit passes with redacted=1.
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_red})
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["redacted"], 1)
+        # Old anchor fails R check with anchor_mismatch and no line appended.
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(red_anchor), env_extra={"AGENT_CRM_DB": db_red},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "anchor_mismatch", "anchor_entries": 3, "line": 1},
+        )
+        self.assertEqual(red_anchor.read_text(encoding="utf-8"), red_anchor_before)
+        # New anchor file records R=1 and succeeds.
+        red_anchor2 = Path(self.tmpdir.name) / "red2.anchor"
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(red_anchor2), "--anchor-new", env_extra={"AGENT_CRM_DB": db_red},
+        )
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["redacted"], 1)
+        self.assertTrue(red_anchor2.read_text(encoding="utf-8").strip().endswith(":0:1"))
+
+        # Malformed anchor lines (with exact 1-based line numbers) & foreign db_id (refused, no details).
+        # Per-line checks run BEFORE new_break (db_nb has a new_break at id 4).
+        bad_lines: list[bytes] = [
+            b"not-an-anchor",
+            f"ZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZZ:1:{h1}:0:0".encode(),
+            f"{db_id}:01:{h1}:0:0".encode(),
+            f"{db_id}:-1:{h1}:0:0".encode(),
+            f"{db_id}:1::0:0".encode(),
+            f"{db_id}:0:{gen}:1:0".encode(),
+            f"{db_id}:1:{h1}:0:2".encode(),
+            f" {db_id}:1:{h1}:0:0".encode(),
+            b"",
+            b"\xff\xfe",
+        ]
+        for idx, bad_line in enumerate(bad_lines):
+            mal_path = Path(self.tmpdir.name) / f"mal_{idx}.anchor"
+            # Put a valid line 1 first, malformed on line 2.
+            mal_bytes = f"{db_id}:1:{h1}:0:0\n".encode("utf-8") + bad_line + b"\n"
+            mal_path.write_bytes(mal_bytes)
+            code, res, _ = self.run_crm(
+                "verify-audit", "--anchor-file", str(mal_path), env_extra={"AGENT_CRM_DB": db_nb},
+            )
+            self.assertEqual(code, 1, f"bad_line {idx}: {bad_line!r}")
+            self.assertEqual(res["error"]["code"], "audit_broken", f"bad_line {idx}: {res}")
+            self.assertEqual(
+                res["error"]["details"],
+                {"reason": "anchor_malformed", "anchor_entries": None, "line": 2},
+                f"bad_line {idx}: {res}",
+            )
+            self.assertEqual(mal_path.read_bytes(), mal_bytes)
+
+        # Foreign db_id on line 2 -> refused (exit 1, no error.details), running before new_break.
+        foreign_id = "f" * 32 if db_id != "f" * 32 else "0" * 32
+        for_path = Path(self.tmpdir.name) / "foreign.anchor"
+        for_text = f"{db_id}:1:{h1}:0:0\n{foreign_id}:3:{h3}:1:0\n"
+        for_path.write_text(for_text, encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(for_path), env_extra={"AGENT_CRM_DB": db_nb},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "refused")
+        self.assertNotIn("details", res["error"])
+        self.assertEqual(for_path.read_text(encoding="utf-8"), for_text)
+
+        # bad_count uncapped vs bad_ids and new_bad_ids capped at 100.
+        db_cap = str(Path(self.tmpdir.name) / "cap105.db")
+        code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_cap})
+        self.assertEqual(code, 0)
+        self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Seed 1", "--actor", "a",
+            env_extra={"AGENT_CRM_DB": db_cap},
+        )
+        cap_anchor = Path(self.tmpdir.name) / "cap.anchor"
+        code, _, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(cap_anchor), "--anchor-new", env_extra={"AGENT_CRM_DB": db_cap},
+        )
+        self.assertEqual(code, 0)
+        code, st_cap, _ = self.run_crm("status", env_extra={"AGENT_CRM_DB": db_cap})
+        prev = st_cap["data"]["head_hash"]
+        conn = sqlite3.connect(db_cap)
+        for row_id in range(2, 107):
+            c_txt = json.dumps({"n": row_id})
+            c_h = crm_mod.changes_digest(c_txt)
+            bad_h = f"bad-hash-{row_id}"
+            conn.execute(
+                "INSERT INTO audit_entries "
+                "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                "VALUES (?, 'buggy', 'contact.add', 'contact', ?, ?, '2026-12-07T00:00:00Z', ?, ?, ?)",
+                (row_id, row_id, c_txt, c_h, prev, bad_h),
+            )
+            prev = bad_h
+        conn.commit()
+        conn.close()
+        code, res, _ = self.run_crm("verify-audit", env_extra={"AGENT_CRM_DB": db_cap})
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["details"]["bad_count"], 105)
+        self.assertEqual(len(res["error"]["details"]["bad_ids"]), 100)
+        self.assertEqual(res["error"]["details"]["first_bad_id"], 2)
+
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(cap_anchor), env_extra={"AGENT_CRM_DB": db_cap},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["details"]["reason"], "new_break")
+        self.assertEqual(res["error"]["details"]["bad_count"], 105)
+        self.assertEqual(len(res["error"]["details"]["bad_ids"]), 100)
+        self.assertEqual(res["error"]["details"]["known_bad"], 0)
+        self.assertEqual(len(res["error"]["details"]["new_bad_ids"]), 100)
+        self.assertEqual(res["error"]["details"]["new_bad_ids"][0], 2)
+        self.assertEqual(res["error"]["details"]["new_bad_ids"][-1], 101)
+
+        # Forged id <= 0 row against N=0 empty-chain anchor is caught as anchor_mismatch (not skipped).
+        db_neg = str(Path(self.tmpdir.name) / "neg_id.db")
+        code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_neg})
+        self.assertEqual(code, 0)
+        neg_anchor = Path(self.tmpdir.name) / "neg.anchor"
+        code, _, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(neg_anchor), "--anchor-new", env_extra={"AGENT_CRM_DB": db_neg},
+        )
+        self.assertEqual(code, 0)
+        self._tamper_audit(
+            db_neg,
+            ("audit_entries_append_only",),
+            lambda c: c.execute(
+                "INSERT INTO audit_entries "
+                "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                "VALUES (-1, 'forger', 'contact.add', 'contact', 1, '{}', '2026-12-07T00:00:00Z', 'c', 'p', 'h')"
+            ),
+        )
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(neg_anchor), env_extra={"AGENT_CRM_DB": db_neg},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "anchor_mismatch", "anchor_entries": 0, "line": 1},
+        )
+
+    def test_r3_verify_10k_entries_perf_under_2s(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        code, st, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st["data"]["db_id"]
+        gen = crm_mod.genesis_hash(db_id, "demo")
+
+        conn = crm_mod.connect_sqlite(self.db_path)
+        prev = gen
+        batch = []
+        ts = "2026-12-07T12:00:00Z"
+        for i in range(1, 10001):
+            changes_txt = json.dumps({"id": i, "kind": "person", "name": f"Perf {i}", "email": None, "created_at": ts})
+            c_hash = crm_mod.changes_digest(changes_txt)
+            row_hash = crm_mod.audit_hash(
+                prev, crm_mod.AuditRow(i, "perf-agent", "contact.add", "contact", i, c_hash, ts),
+            )
+            batch.append((i, "perf-agent", "contact.add", "contact", i, changes_txt, ts, c_hash, prev, row_hash))
+            prev = row_hash
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            conn.executemany(
+                "INSERT INTO audit_entries "
+                "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                batch,
+            )
+            conn.execute("COMMIT")
+
+            t0 = time.perf_counter()
+            rows = crm_mod.fetch_audit_chain_rows(conn)
+            chain_res = crm_mod.verify_chain(rows, gen)
+            inproc_s = time.perf_counter() - t0
+        finally:
+            conn.close()
+
+        self.assertTrue(chain_res.ok)
+        self.assertEqual(chain_res.entries, 10000)
+        self.assertEqual(chain_res.head_hash, prev)
+
+        t1 = time.perf_counter()
+        code, cli_res, _ = self.run_crm("verify-audit")
+        cli_s = time.perf_counter() - t1
+
+        print(
+            f"test_r3_verify_10k_entries_perf_under_2s: inproc={inproc_s:.4f}s cli={cli_s:.4f}s (limit < 2.0s)"
+        )
+        self.assertEqual(code, 0)
+        self.assertTrue(cli_res["ok"])
+        self.assertEqual(cli_res["data"]["entries"], 10000)
+        self.assertEqual(cli_res["data"]["head_hash"], prev)
+        self.assertEqual(cli_res["data"]["bad_count"], 0)
+        self.assertLess(inproc_s, 2.0, f"in-process 10k verify took {inproc_s:.4f}s >= 2.0s")
+        self.assertLess(cli_s, 2.0, f"CLI verify-audit 10k took {cli_s:.4f}s >= 2.0s")
 
 
 if __name__ == "__main__":
