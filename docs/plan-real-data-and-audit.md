@@ -86,7 +86,7 @@ The bar for every PR:
 ## R4 `feat(crm): real mode behind explicit outside-repo path`
 
 - [ ] Depends on: R3 (which depends on R2; R4 adds the `outside_repo` rule for `verify-audit --anchor-file`).
-- [ ] Files: `crm`, `README.md` (Storage and reset), `tests/test_crm.py`, new `features/modes-and-paths.md`, `features/init-reset-safety.md`, `verify-loop.sh`, `mutation-check.sh`.
+- [ ] Files: `crm`, `README.md` (Storage and reset), `tests/test_crm.py`, `SKILL.md`, `features/README.md`, `features/audit-trail.md`, `features/status.md`, new `features/modes-and-paths.md`, `features/init-reset-safety.md`, `verify-loop.sh`, `mutation-check.sh`.
 - [ ] Change: add `init --mode real`, `outside_repo(path)` and the `path_ok_for_real` rule (explicit absolute `AGENT_CRM_DB`, `outside_repo`, `st_nlink <= 1`). Real files are pre-created with `os.open(O_CREAT|O_EXCL, 0o600)`, and new parent directories get `0700`; an existing zero-byte file at the path is `refused` with a hint to remove it (demo `init` on a zero-byte file stays unchanged). For a real DB, the anchor path in `verify-audit --anchor-file` must also satisfy `outside_repo`. `status` answers with `path_ok: false` instead of refusing.
 - [ ] Result: `AGENT_CRM_DB=/tmp/x/crm.db ./crm init --mode real` gives mode `real` with zero rows, and the README loop works against it. Each of the following returns `refused` with the file bytes unchanged:
   - reset;

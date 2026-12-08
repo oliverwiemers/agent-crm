@@ -159,6 +159,7 @@ import signal
 import sqlite3
 import subprocess
 import sys
+import tempfile
 from typing import Any, Dict, List, Optional, Tuple
 
 source_dir, work_dir, evidence_dir, transcript_path, summary_path = sys.argv[1:6]
@@ -366,17 +367,22 @@ def check_error(
     check(isinstance(err.get("message"), str) and bool(err["message"]), f"{label}: missing error.message: {res}")
 
 
-def record_step(step_name: str, feature_id: str, entry_point: str, passed: bool, detail: str) -> None:
-    status = "PASS" if passed else "FAIL"
+def record_step(
+    step_name: str, feature_id: str, entry_point: str, passed: bool, detail: str, skipped: bool = False,
+) -> None:
+    status = "SKIP" if skipped else ("PASS" if passed else "FAIL")
     transcript_lines.append(f"result={status}: {detail}")
     transcript_lines.append("")
-    step_records.append({
+    rec: Dict[str, Any] = {
         "step": step_name,
         "feature_id": feature_id,
         "entry_point": entry_point,
         "passed": passed,
         "detail": detail,
-    })
+    }
+    if skipped:
+        rec["skipped"] = True
+    step_records.append(rec)
     flush_evidence("INCOMPLETE", False, "run did not complete")
     print(f"[{status}] {step_name} ({feature_id}): {detail}")
 
@@ -386,9 +392,11 @@ failure_message: Optional[str] = None
 current_step = "setup"
 current_feature = "init-create-and-idempotent"
 current_entry = "setup"
+real_ext_dir: Optional[str] = None
 
 try:
     check(sys.version_info >= (3, 9), f"Python 3.9+ required, found {sys.version}")
+    real_ext_dir = os.path.realpath(tempfile.mkdtemp(prefix="verify-agent-crm-real."))
     seed = json.loads(Path(work_dir, "demo.json").read_text(encoding="utf-8"))
     check(
         isinstance(seed, dict) and all(isinstance(seed.get(k), list) for k in ("contacts", "notes", "followups")),
@@ -1302,6 +1310,7 @@ try:
         check(st_data[key] == count, f"status {key}={st_data[key]}, expected {count}")
     check(st_data["audit_entries"] == 1, f"expected audit_entries=1 after reset, got {st_data}")
     check(st_data["expect_mode_ok"] is True, f"expected expect_mode_ok=true: {st_data}")
+    check(st_data["path_ok"] is True, f"expected path_ok=true on demo status: {st_data}")
     absent_status_db = Path(work_dir) / "status_absent.db"
     rc_abs, res_abs = run_crm(current_step, "status-absent-and-foreign", ["status"], db_env=str(absent_status_db))
     check(rc_abs == 0 and res_abs.get("ok") is True and res_abs.get("mode") is None, f"absent status failed: {res_abs}")
@@ -1316,7 +1325,8 @@ try:
         and abs_data["notes"] is None
         and abs_data["followups"] is None
         and abs_data["audit_entries"] is None
-        and abs_data["expect_mode_ok"] is None,
+        and abs_data["expect_mode_ok"] is None
+        and abs_data["path_ok"] is None,
         f"unexpected absent status payload: {abs_data}",
     )
     rc_abs_em, res_abs_em = run_crm(
@@ -1460,7 +1470,7 @@ try:
     record_step(current_step, current_feature, current_entry, True, "crm_meta triggers blocked INSERT OR REPLACE, mode/genesis_hash UPDATE, and DELETE with row unchanged")
 
     current_step, current_feature, current_entry = "reset.refuses_real", "legacy-v1-and-real-guard", "./crm reset"
-    real_db = Path(work_dir) / "hand_real.db"
+    real_db = Path(real_ext_dir) / "hand_real.db"
     real_genesis = hashlib.sha256(b"agent-crm-audit/1|11111111111111111111111111111111|real").hexdigest()
     real_conn = sqlite3.connect(str(real_db))
     real_conn.executescript(
@@ -2246,6 +2256,398 @@ try:
     )
     record_step(current_step, current_feature, current_entry, True, "baseline over chain with deleted id 2 used positional N=4 (hash of id 5), passed re-verify, and advanced to N=5 after CLI append")
 
+    # Phase 7e: R4 real-mode and outside-repo path-guard checks (real DBs live outside work_dir).
+    real_root = Path(real_ext_dir)
+
+    current_step, current_feature, current_entry = "real.loop", "real-mode-init-and-loop", "./crm init"
+    real_loop_db = real_root / "loop.db"
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(real_loop_db))
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res.get("command") == "init"
+        and res.get("mode") == "real"
+        and res["data"] == {
+            "db_path": os.path.abspath(str(real_loop_db)),
+            "created": True,
+            "contacts": 0,
+            "notes": 0,
+            "followups": 0,
+            "audit_entries": 0,
+        },
+        f"real init failed: {res}",
+    )
+    rc, st_r = run_crm(current_step, current_feature, ["status"], db_env=str(real_loop_db))
+    check(
+        rc == 0
+        and st_r.get("ok") is True
+        and st_r.get("mode") == "real"
+        and st_r["data"]["kind"] == "current"
+        and st_r["data"]["mode"] == "real"
+        and st_r["data"]["path_ok"] is True
+        and st_r["data"]["expect_mode_ok"] is True
+        and st_r["data"]["contacts"] == 0,
+        f"real status failed: {st_r}",
+    )
+    for idemp_argv in (["init"], ["init", "--mode", "real"]):
+        rc_i, res_i = run_crm(current_step, current_feature, idemp_argv, db_env=str(real_loop_db))
+        check(
+            rc_i == 0 and res_i.get("ok") is True and res_i.get("mode") == "real" and res_i["data"]["created"] is False,
+            f"idempotent real init {idemp_argv} failed: {res_i}",
+        )
+    before_mode_switch = real_loop_db.read_bytes()
+    rc_sw, res_sw = run_crm(current_step, current_feature, ["init", "--mode", "demo"], db_env=str(real_loop_db))
+    check_error(rc_sw, res_sw, 1, "refused", "init", "init --mode demo on real DB")
+    check(real_loop_db.read_bytes() == before_mode_switch, "real DB bytes changed on refused init --mode demo")
+
+    # Run README CRM loop against the real DB.
+    rc, rc_add = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "Ada Lovelace", "--email", "ada@example.com"],
+        actor_env="outreach-agent", db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(rc == 0 and rc_add.get("ok") is True and rc_add.get("mode") == "real", f"real contact add failed: {rc_add}")
+    real_cid = rc_add["data"]["contact"]["id"]
+    check(real_cid == 1, f"expected first real contact id=1, got {real_cid}")
+
+    rc, rn_add = run_crm(
+        current_step, current_feature,
+        ["note", "add", "--contact", str(real_cid), "--channel", "email", "--body", "Sent real-mode scope."],
+        actor_env="outreach-agent", db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(rc == 0 and rn_add.get("ok") is True and rn_add.get("mode") == "real", f"real note add failed: {rn_add}")
+
+    real_today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    rc, rf_add = run_crm(
+        current_step, current_feature,
+        ["followup", "add", "--contact", str(real_cid), "--summary", "Review reply", "--due", real_today],
+        actor_env="outreach-agent", db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(rc == 0 and rf_add.get("ok") is True and rf_add.get("mode") == "real", f"real followup add failed: {rf_add}")
+    real_fid = rf_add["data"]["followup"]["id"]
+
+    rc, rf_due = run_crm(
+        current_step, current_feature, ["followup", "due"],
+        db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(
+        rc == 0 and rf_due.get("ok") is True and rf_due.get("mode") == "real"
+        and [f["id"] for f in rf_due["data"]["followups"]] == [real_fid],
+        f"real followup due failed: {rf_due}",
+    )
+
+    rc, rc_show = run_crm(
+        current_step, current_feature, ["contact", "show", str(real_cid)],
+        db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(
+        rc == 0 and rc_show.get("ok") is True and rc_show.get("mode") == "real"
+        and len(rc_show["data"]["notes"]) == 1 and len(rc_show["data"]["followups"]) == 1,
+        f"real contact show failed: {rc_show}",
+    )
+
+    rc, rf_close = run_crm(
+        current_step, current_feature, ["followup", "close", str(real_fid), "--actor", "triage-agent"],
+        actor_env="outreach-agent", db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(rc == 0 and rf_close.get("ok") is True and rf_close.get("mode") == "real", f"real followup close failed: {rf_close}")
+
+    rc, r_audit = run_crm(
+        current_step, current_feature, ["audit"],
+        db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(
+        rc == 0 and r_audit.get("ok") is True and r_audit.get("mode") == "real"
+        and len(r_audit["data"]["entries"]) == 4,
+        f"real audit failed: {r_audit}",
+    )
+
+    real_anchor_out = real_root / "loop.anchor"
+    rc, r_va = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(real_anchor_out), "--anchor-new"],
+        db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(
+        rc == 0 and r_va.get("ok") is True and r_va.get("mode") == "real"
+        and r_va["data"]["entries"] == 4 and real_anchor_out.exists(),
+        f"real verify-audit outside anchor failed: {r_va}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "init --mode real created empty schema (0 rows) and full README loop + outside verify-audit succeeded in real mode")
+
+    current_step, current_feature, current_entry = "real.file_mode", "real-mode-file-permissions", "./crm init"
+    real_perm_root = real_root / "perm_base"
+    real_perm_root.mkdir(mode=0o755)
+    perm_base_mode_before = os.stat(real_perm_root).st_mode & 0o777
+    real_perm_parent = real_perm_root / "new_parent"
+    real_perm_nested = real_perm_parent / "nested"
+    real_perm_db = real_perm_nested / "perm.db"
+    prev_umask = os.umask(0o022)
+    try:
+        rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(real_perm_db))
+    finally:
+        os.umask(prev_umask)
+    check(rc == 0 and res.get("ok") is True and res.get("mode") == "real" and res["data"]["created"] is True, f"real.file_mode init failed: {res}")
+    db_mode = os.stat(real_perm_db).st_mode & 0o777
+    parent_mode = os.stat(real_perm_parent).st_mode & 0o777
+    nested_mode = os.stat(real_perm_nested).st_mode & 0o777
+    base_mode_after = os.stat(real_perm_root).st_mode & 0o777
+    check(db_mode == 0o600, f"expected real DB mode 0o600, got {oct(db_mode)}")
+    check(parent_mode == 0o700, f"expected new parent dir mode 0o700, got {oct(parent_mode)}")
+    check(nested_mode == 0o700, f"expected new nested dir mode 0o700, got {oct(nested_mode)}")
+    check(base_mode_after == perm_base_mode_before, f"pre-existing dir mode changed: {oct(perm_base_mode_before)} -> {oct(base_mode_after)}")
+    record_step(current_step, current_feature, current_entry, True, "init --mode real created DB with mode 0600 and new parent dirs with mode 0700 without altering pre-existing dir")
+
+    current_step, current_feature, current_entry = "real.reset_refused", "real-mode-path-guard", "./crm reset"
+    real_loop_bytes = real_loop_db.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"], db_env=str(real_loop_db))
+    check_error(rc, res, 1, "refused", "reset", current_step)
+    check(real_loop_db.read_bytes() == real_loop_bytes, "real DB bytes changed after refused reset")
+    record_step(current_step, current_feature, current_entry, True, "reset refused init --mode real database with bytes unchanged")
+
+    current_step, current_feature, current_entry = "real.missing_or_relative_env_refused", "real-mode-path-guard", "./crm init"
+    work_db_bytes_before = work_db.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"])
+    check_error(rc, res, 1, "refused", "init", "init --mode real without AGENT_CRM_DB")
+    check(work_db.read_bytes() == work_db_bytes_before, "data/crm.db changed on refused init --mode real without AGENT_CRM_DB")
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env="rel_new_real.db", cwd=str(real_root))
+    check_error(rc, res, 1, "refused", "init", "init --mode real with relative AGENT_CRM_DB")
+    check(not (real_root / "rel_new_real.db").exists(), "relative AGENT_CRM_DB created file on refused init --mode real")
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env="loop.db", cwd=str(real_root))
+    check_error(rc, res, 1, "refused", "contact.list", "contact list on real DB with relative AGENT_CRM_DB")
+    check(real_loop_db.read_bytes() == real_loop_bytes, "real DB bytes changed on relative AGENT_CRM_DB read")
+    rc, st_rel = run_crm(current_step, current_feature, ["status"], db_env="loop.db", cwd=str(real_root))
+    check(
+        rc == 0 and st_rel.get("ok") is True and st_rel.get("mode") == "real" and st_rel["data"]["path_ok"] is False,
+        f"status should report path_ok=false on relative AGENT_CRM_DB: {st_rel}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "unset and relative AGENT_CRM_DB refused for real DB (bytes unchanged, no file created) while status reported path_ok=false")
+
+    current_step, current_feature, current_entry = "real.zero_byte_refused", "real-mode-init-and-loop", "./crm init"
+    real_zero_db = real_root / "zero_real.db"
+    real_zero_db.write_bytes(b"")
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(real_zero_db))
+    check_error(rc, res, 1, "refused", "init", current_step)
+    check("remove" in res["error"]["message"].lower(), f"expected hint to remove zero-byte file: {res}")
+    check(real_zero_db.exists() and real_zero_db.read_bytes() == b"", "zero-byte file modified or removed on refused real init")
+    record_step(current_step, current_feature, current_entry, True, "init --mode real refused existing zero-byte file with remove hint and left 0 bytes untouched")
+
+    current_step, current_feature, current_entry = "real.in_repo_path_refused", "real-mode-path-guard", "./crm init"
+    in_repo_db = Path(work_dir) / "inside_real.db"
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(in_repo_db))
+    check_error(rc, res, 1, "refused", "init", "init --mode real inside repo")
+    check(not in_repo_db.exists(), f"in-repo real DB was created: {in_repo_db}")
+    in_repo_nested = Path(work_dir) / "in_repo_sub" / "real.db"
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(in_repo_nested))
+    check_error(rc, res, 1, "refused", "init", "init --mode real nested inside repo")
+    check(not (Path(work_dir) / "in_repo_sub").exists(), "in-repo nested dir was created on refused real init")
+    record_step(current_step, current_feature, current_entry, True, "init --mode real refused paths inside the checkout running crm without creating files or dirs")
+
+    current_step, current_feature, current_entry = "real.case_variant_refused", "real-mode-path-guard", "./crm init"
+    work_p = Path(work_dir)
+    swapped_work_name = work_p.name.swapcase()
+    case_work_dir = work_p.parent / swapped_work_name
+    is_case_insensitive = (
+        swapped_work_name != work_p.name
+        and case_work_dir.exists()
+        and os.path.samefile(str(case_work_dir), work_dir)
+    )
+    if not is_case_insensitive:
+        record_step(
+            current_step, current_feature, current_entry, True,
+            "skipped: volume holding work_dir is case-sensitive", skipped=True,
+        )
+    else:
+        case_new_db = case_work_dir / "case_variant_real.db"
+        rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(case_new_db))
+        check_error(rc, res, 1, "refused", "init", "init --mode real case-variant in-repo path")
+        check(not (work_p / "case_variant_real.db").exists(), "case-variant in-repo real DB was created")
+        case_existing_real = work_p / "case_existing_real.db"
+        shutil.copy2(real_loop_db, case_existing_real)
+        case_existing_bytes = case_existing_real.read_bytes()
+        case_existing_alias = case_work_dir / "case_existing_real.db"
+        rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(case_existing_alias))
+        check_error(rc, res, 1, "refused", "contact.list", "contact list on case-variant in-repo real DB")
+        check(case_existing_real.read_bytes() == case_existing_bytes, "case-variant real DB bytes changed")
+        rc, st_case = run_crm(current_step, current_feature, ["status"], db_env=str(case_existing_alias))
+        check(
+            rc == 0 and st_case.get("ok") is True and st_case.get("mode") == "real" and st_case["data"]["path_ok"] is False,
+            f"status should report path_ok=false on case-variant in-repo real DB: {st_case}",
+        )
+        record_step(current_step, current_feature, current_entry, True, "case-variant in-repo path refused on init --mode real and reads (bytes unchanged) while status reported path_ok=false")
+
+    current_step, current_feature, current_entry = "real.in_repo_symlink_refused", "real-mode-path-guard", "./crm contact list"
+    in_repo_link = Path(work_dir) / "real_symlink.db"
+    os.symlink(str(real_loop_db), str(in_repo_link))
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(in_repo_link))
+    check_error(rc, res, 1, "refused", "contact.list", "contact list via in-repo symlink")
+    check(real_loop_db.read_bytes() == real_loop_bytes, "symlink target bytes changed after refused read")
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(in_repo_link))
+    check_error(rc, res, 1, "refused", "init", "init --mode real via in-repo symlink")
+    check(real_loop_db.read_bytes() == real_loop_bytes, "symlink target bytes changed after refused init")
+    rc, st_sym = run_crm(current_step, current_feature, ["status"], db_env=str(in_repo_link))
+    check(
+        rc == 0 and st_sym.get("ok") is True and st_sym.get("mode") == "real" and st_sym["data"]["path_ok"] is False,
+        f"status should report path_ok=false on in-repo symlink: {st_sym}",
+    )
+    in_repo_dir_link = Path(work_dir) / "real_dir_symlink"
+    os.symlink(str(real_root), str(in_repo_dir_link))
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(in_repo_dir_link / "via_link.db"))
+    check_error(rc, res, 1, "refused", "init", "init --mode real via in-repo dir symlink")
+    check(not (real_root / "via_link.db").exists(), "in-repo dir symlink created real DB outside")
+    in_repo_sym_target = Path(work_dir) / "in_repo_sym_target.db"
+    shutil.copy2(real_loop_db, in_repo_sym_target)
+    in_repo_sym_bytes = in_repo_sym_target.read_bytes()
+    out_to_in_repo_link = real_root / "outside_to_in_repo.db"
+    os.symlink(str(in_repo_sym_target), str(out_to_in_repo_link))
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(out_to_in_repo_link))
+    check_error(rc, res, 1, "refused", "contact.list", "contact list via outside symlink to in-repo real DB")
+    check(in_repo_sym_target.read_bytes() == in_repo_sym_bytes, "in-repo real DB bytes changed via outside symlink")
+    rc, st_out_sym = run_crm(current_step, current_feature, ["status"], db_env=str(out_to_in_repo_link))
+    check(
+        rc == 0 and st_out_sym.get("ok") is True and st_out_sym.get("mode") == "real" and st_out_sym["data"]["path_ok"] is False,
+        f"status should report path_ok=false on outside symlink to in-repo real DB: {st_out_sym}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "in-repo file/dir symlinks and outside symlink pointing to in-repo real DB refused (bytes unchanged, no file created) while status reported path_ok=false")
+
+    current_step, current_feature, current_entry = "real.hardlink_refused", "real-mode-path-guard", "./crm contact list"
+    hl_a = real_root / "hl_a.db"
+    hl_b = real_root / "hl_b.db"
+    shutil.copy2(real_loop_db, hl_a)
+    os.link(str(hl_a), str(hl_b))
+    hl_bytes = hl_a.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(hl_a))
+    check_error(rc, res, 1, "refused", "contact.list", "contact list on hardlinked real DB")
+    check(hl_a.read_bytes() == hl_bytes, "hardlinked real DB bytes changed")
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(hl_a))
+    check_error(rc, res, 1, "refused", "init", "init on hardlinked real DB")
+    rc, st_hl = run_crm(current_step, current_feature, ["status"], db_env=str(hl_a))
+    check(
+        rc == 0 and st_hl.get("ok") is True and st_hl.get("mode") == "real" and st_hl["data"]["path_ok"] is False,
+        f"status should report path_ok=false on hardlinked real DB: {st_hl}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "hardlinked real DB (st_nlink=2) refused on reads/init with bytes unchanged while status reported path_ok=false")
+
+    current_step, current_feature, current_entry = "real.copied_into_data_refused", "real-mode-path-guard", "./crm status"
+    work_db_backup = Path(work_dir) / "data" / "crm.db.backup"
+    shutil.copy2(work_db, work_db_backup)
+    try:
+        shutil.copy2(real_loop_db, work_db)
+        copied_bytes = work_db.read_bytes()
+        copied_cmds = [
+            (["init"], "init"),
+            (["init", "--mode", "real"], "init"),
+            (["init", "--mode", "demo"], "init"),
+            (["reset", "--yes", "--actor", "ops"], "reset"),
+            (["contact", "add", "--kind", "person", "--name", "X", "--actor", "ops"], "contact.add"),
+            (["contact", "list"], "contact.list"),
+            (["contact", "show", str(real_cid)], "contact.show"),
+            (["note", "add", "--contact", str(real_cid), "--body", "X", "--actor", "ops"], "note.add"),
+            (["followup", "add", "--contact", str(real_cid), "--summary", "X", "--due", "2026-12-01", "--actor", "ops"], "followup.add"),
+            (["followup", "due"], "followup.due"),
+            (["followup", "close", str(real_fid), "--actor", "ops"], "followup.close"),
+            (["audit"], "audit"),
+            (["verify-audit"], "verify-audit"),
+        ]
+        for argv_c, expected_cmd in copied_cmds:
+            rc, res = run_crm(current_step, current_feature, argv_c)
+            check_error(rc, res, 1, "refused", expected_cmd, f"copied real DB in data/ {argv_c}")
+            check(work_db.read_bytes() == copied_bytes, f"copied real DB bytes changed on {argv_c}")
+        rc, st_cp = run_crm(current_step, current_feature, ["status"])
+        check(
+            rc == 0 and st_cp.get("ok") is True and st_cp.get("mode") == "real"
+            and st_cp["data"]["kind"] == "current" and st_cp["data"]["path_ok"] is False,
+            f"status failed on real DB copied into data/: {st_cp}",
+        )
+        check(work_db.read_bytes() == copied_bytes, "copied real DB bytes changed on status")
+    finally:
+        shutil.move(str(work_db_backup), str(work_db))
+    record_step(current_step, current_feature, current_entry, True, "real DB copied into data/crm.db refused every command except status (which answered path_ok=false) with bytes unchanged")
+
+    current_step, current_feature, current_entry = "real.init_over_demo_refused", "real-mode-init-and-loop", "./crm init"
+    ext_demo_db = real_root / "existing_demo.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(ext_demo_db))
+    check(rc == 0 and res.get("ok") is True and res.get("mode") == "demo", f"ext demo init failed: {res}")
+    ext_demo_bytes = ext_demo_db.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(ext_demo_db))
+    check_error(rc, res, 1, "refused", "init", current_step)
+    check(ext_demo_db.read_bytes() == ext_demo_bytes, "existing demo DB bytes changed on refused init --mode real")
+    record_step(current_step, current_feature, current_entry, True, "init --mode real refused existing demo DB with bytes unchanged")
+
+    current_step, current_feature, current_entry = "real.anchor_in_repo_refused", "real-mode-path-guard", "./crm verify-audit"
+    in_repo_new_anchor = Path(work_dir) / "real_bad_new.anchor"
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(in_repo_new_anchor), "--anchor-new"],
+        db_env=str(real_loop_db),
+    )
+    check_error(rc, res, 1, "refused", "verify-audit", "new anchor inside repo for real DB")
+    check("details" not in res["error"], f"unexpected error.details on refused anchor: {res}")
+    check(not in_repo_new_anchor.exists(), "in-repo anchor file was created for real DB")
+    in_repo_existing_anchor = Path(work_dir) / "real_existing.anchor"
+    real_anchor_bytes = real_anchor_out.read_bytes()
+    in_repo_existing_anchor.write_bytes(real_anchor_bytes)
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(in_repo_existing_anchor)],
+        db_env=str(real_loop_db),
+    )
+    check_error(rc, res, 1, "refused", "verify-audit", "existing anchor inside repo for real DB")
+    check("details" not in res["error"], f"unexpected error.details on refused existing anchor: {res}")
+    check(in_repo_existing_anchor.read_bytes() == real_anchor_bytes, "existing in-repo anchor bytes changed")
+    in_repo_anchor_link = Path(work_dir) / "real_anchor_link.anchor"
+    os.symlink(str(real_anchor_out), str(in_repo_anchor_link))
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(in_repo_anchor_link)],
+        db_env=str(real_loop_db),
+    )
+    check_error(rc, res, 1, "refused", "verify-audit", "in-repo anchor symlink for real DB")
+    check(real_anchor_out.read_bytes() == real_anchor_bytes, "outside anchor bytes changed via refused in-repo symlink")
+    record_step(current_step, current_feature, current_entry, True, "verify-audit --anchor-file inside repo (new, existing, and symlink) refused for real DB with no error.details and files unchanged")
+
+    current_step, current_feature, current_entry = "real.volfs_path_refused", "real-mode-path-guard", "./crm init"
+    work_data_dir = Path(work_dir) / "data"
+    work_data_st = os.stat(work_data_dir)
+    volfs_data_dir = f"/.vol/{work_data_st.st_dev}/{work_data_st.st_ino}"
+    volfs_available = (
+        sys.platform == "darwin"
+        and os.path.isdir("/.vol")
+        and os.path.isdir(volfs_data_dir)
+        and os.path.samefile(volfs_data_dir, str(work_data_dir))
+    )
+    if not volfs_available:
+        record_step(
+            current_step, current_feature, current_entry, True,
+            "skipped: macOS /.vol volfs paths are unavailable on this host",
+            skipped=True,
+        )
+    else:
+        volfs_new_db = f"{volfs_data_dir}/volfs_real.db"
+        rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=volfs_new_db)
+        check_error(rc, res, 1, "refused", "init", "init --mode real via /.vol path into repo/data")
+        check(not (work_data_dir / "volfs_real.db").exists(), "volfs path created real DB inside repo/data")
+        volfs_existing = work_data_dir / "volfs_existing_real.db"
+        shutil.copy2(real_loop_db, volfs_existing)
+        volfs_existing_bytes = volfs_existing.read_bytes()
+        volfs_existing_alias = f"{volfs_data_dir}/volfs_existing_real.db"
+        rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=volfs_existing_alias)
+        check_error(rc, res, 1, "refused", "contact.list", "contact list via /.vol path into repo/data")
+        check(volfs_existing.read_bytes() == volfs_existing_bytes, "volfs real DB bytes changed")
+        rc, st_vol = run_crm(current_step, current_feature, ["status"], db_env=volfs_existing_alias)
+        check(
+            rc == 0 and st_vol.get("ok") is True and st_vol.get("mode") == "real" and st_vol["data"]["path_ok"] is False,
+            f"status should report path_ok=false on /.vol in-repo path: {st_vol}",
+        )
+        volfs_anchor = f"{volfs_data_dir}/volfs.anchor"
+        rc, res = run_crm(
+            current_step, current_feature, ["verify-audit", "--anchor-file", volfs_anchor, "--anchor-new"],
+            db_env=str(real_loop_db),
+        )
+        check_error(rc, res, 1, "refused", "verify-audit", "verify-audit --anchor-file via /.vol path into repo/data")
+        check("details" not in res["error"], f"unexpected error.details on refused volfs anchor: {res}")
+        check(not (work_data_dir / "volfs.anchor").exists(), "volfs anchor file was created inside repo/data")
+        record_step(
+            current_step, current_feature, current_entry, True,
+            "/.vol/<dev>/<ino> in-repo DB and anchor paths refused (bytes unchanged, no files created) while status reported path_ok=false",
+        )
+
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"
     source_db_after = stat_file(source_db)
@@ -2263,6 +2665,8 @@ except Exception as exc:
     failure_message = str(exc)
     record_step(current_step, current_feature, current_entry, False, failure_message)
 finally:
+    if real_ext_dir is not None:
+        shutil.rmtree(real_ext_dir, ignore_errors=True)
     finished_at = datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
     flush_evidence("PASS" if overall_passed else "FAIL", overall_passed, failure_message, finished_at)
 

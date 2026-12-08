@@ -4,6 +4,11 @@ from __future__ import annotations
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+import errno
+try:
+    import fcntl
+except ImportError:
+    fcntl = None  # type: ignore[assignment]
 import hashlib
 import json
 import math
@@ -29,6 +34,7 @@ AUDIT_VERSION_TAG = "agent-crm-audit/1"
 TOMBSTONE_CHANGES = '{"redacted":true}'
 BAD_IDS_CAP = 100
 MAX_JSON_INT_DIGITS = 4300
+MAX_PHYSICAL_WALK_STEPS = 4096
 
 VALID_KINDS = ("person", "organization")
 VALID_CHANNELS = ("note", "call", "email", "meeting")
@@ -293,6 +299,105 @@ def now_utc() -> str:
     return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
 
 
+def _path_matches_dir(path: str, repo_dir: str) -> bool:
+    try:
+        return os.path.samefile(path, repo_dir)
+    except OSError:
+        return False
+
+
+def _ancestor_matches_dir(path: str, repo_dir: str) -> bool:
+    cur = os.path.normpath(path)
+    while True:
+        if _path_matches_dir(cur, repo_dir):
+            return True
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            return False
+        cur = parent
+
+
+def _physical_ancestor_matches_dir(path: str, repo_dir: str) -> bool:
+    cur = os.path.normpath(path)
+    st: Optional[os.stat_result] = None
+    while True:
+        try:
+            st = os.stat(cur)
+            break
+        except OSError:
+            parent = os.path.dirname(cur)
+            if parent == cur:
+                return False
+            cur = parent
+
+    if not stat.S_ISDIR(st.st_mode):
+        parent = os.path.dirname(cur)
+        try:
+            pst = os.stat(parent)
+        except OSError:
+            pst = None
+        if pst is not None and stat.S_ISDIR(pst.st_mode):
+            cur = parent
+        else:
+            f_getpath = getattr(fcntl, "F_GETPATH", None) if fcntl is not None else None
+            if f_getpath is not None:
+                try:
+                    fd = os.open(cur, os.O_RDONLY)
+                except OSError:
+                    return False
+                try:
+                    raw_path = fcntl.fcntl(fd, f_getpath, bytes(1024))
+                except (OSError, ValueError):
+                    return False
+                finally:
+                    os.close(fd)
+                resolved_file = raw_path.split(b"\x00", 1)[0].decode("utf-8", errors="surrogateescape")
+                if resolved_file and os.path.isabs(resolved_file):
+                    return _ancestor_matches_dir(resolved_file, repo_dir)
+            return False
+
+    seen_key: Optional[Tuple[int, int]] = None
+    for _ in range(MAX_PHYSICAL_WALK_STEPS):
+        if _path_matches_dir(cur, repo_dir):
+            return True
+        try:
+            cur_st = os.stat(cur)
+        except OSError as exc:
+            return exc.errno == errno.ENAMETOOLONG
+        key = (cur_st.st_dev, cur_st.st_ino)
+        if key == seen_key:
+            return False
+        seen_key = key
+        cur = cur + "/.."
+    return True
+
+
+def outside_repo(path: str) -> bool:
+    if not path or "\x00" in path or not os.path.isabs(path):
+        return False
+    repo_dir = str(SCRIPT_DIR)
+    if not os.path.isdir(repo_dir):
+        return False
+    if _ancestor_matches_dir(path, repo_dir):
+        return False
+    if _physical_ancestor_matches_dir(path, repo_dir):
+        return False
+    resolved = os.path.realpath(path)
+    if _ancestor_matches_dir(resolved, repo_dir) or _physical_ancestor_matches_dir(resolved, repo_dir):
+        return False
+    return True
+
+
+def _path_nlink_ok(path: str) -> bool:
+    try:
+        st = os.stat(path)
+    except FileNotFoundError:
+        return True
+    except OSError:
+        return False
+    return st.st_nlink <= 1
+
+
 def resolve_db_path() -> str:
     env_db = os.environ.get("AGENT_CRM_DB")
     return os.path.abspath(env_db) if env_db else os.path.abspath(str(DEFAULT_DB_PATH))
@@ -300,7 +405,106 @@ def resolve_db_path() -> str:
 
 def resolve_target() -> Target:
     env_db = os.environ.get("AGENT_CRM_DB")
-    return Target(path=resolve_db_path(), explicit=bool(env_db), path_ok_for_real=False)
+    explicit = bool(env_db)
+    db_path = resolve_db_path()
+    path_ok = (
+        env_db is not None
+        and os.path.isabs(env_db)
+        and outside_repo(db_path)
+        and _path_nlink_ok(db_path)
+    )
+    return Target(path=db_path, explicit=explicit, path_ok_for_real=path_ok)
+
+
+def _require_path_ok_for_real(target: Target) -> None:
+    if not target.path_ok_for_real:
+        raise CrmError(
+            "refused",
+            "Real-mode databases require an explicit absolute AGENT_CRM_DB path outside the repository "
+            f"with no hardlinks (st_nlink <= 1): {target.path}",
+        )
+
+
+def _makedirs_0700(directory: str) -> None:
+    if not directory or os.path.isdir(directory):
+        return
+    to_create: List[str] = []
+    cur = directory
+    while cur and not os.path.exists(cur):
+        to_create.append(cur)
+        parent = os.path.dirname(cur)
+        if parent == cur:
+            break
+        cur = parent
+    for d in reversed(to_create):
+        try:
+            os.mkdir(d, 0o700)
+        except FileExistsError:
+            if not os.path.isdir(d):
+                raise
+        else:
+            os.chmod(d, 0o700)
+
+
+def _open_ro(path: str) -> Optional[int]:
+    try:
+        return os.open(path, os.O_RDONLY)
+    except OSError:
+        return None
+
+
+def _recheck_real_db_after_open(path: str, held_fd: Optional[int]) -> Tuple[int, int]:
+    if held_fd is None:
+        raise CrmError(
+            "refused",
+            f"Real-mode database path could not be opened for post-open verification: {path}",
+        )
+    try:
+        fd_st = os.fstat(held_fd)
+        path_st = os.stat(path)
+    except OSError:
+        raise CrmError(
+            "refused",
+            f"Real-mode database path changed or became inaccessible after open: {path}",
+        ) from None
+    fd_key = (fd_st.st_dev, fd_st.st_ino)
+    path_key = (path_st.st_dev, path_st.st_ino)
+    if (
+        path_key != fd_key
+        or fd_st.st_nlink > 1
+        or path_st.st_nlink > 1
+        or not outside_repo(path)
+    ):
+        raise CrmError(
+            "refused",
+            "Real-mode database path failed post-open verification (path changed, hardlinked, or inside repository): "
+            f"{path}",
+        )
+    return fd_key
+
+
+def _precreate_real_file(db_path: str) -> Tuple[int, int]:
+    try:
+        fd = os.open(db_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except FileExistsError:
+        raise CrmError(
+            "refused",
+            f"Refusing to initialize a real database over an existing file; remove it first and retry: {db_path}",
+        ) from None
+    try:
+        os.fchmod(fd, 0o600)
+        st = os.fstat(fd)
+        return (st.st_dev, st.st_ino)
+    finally:
+        os.close(fd)
+
+
+def status_path_ok(mode: Optional[str], target: Target) -> Optional[bool]:
+    if mode == "demo":
+        return True
+    if mode == "real":
+        return target.path_ok_for_real
+    return None
 
 
 def get_expect_mode() -> Optional[str]:
@@ -582,7 +786,13 @@ def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) ->
 def open_db(target: Target, write: bool, read_tx: bool = False) -> Iterator[Tuple[sqlite3.Connection, DbInfo]]:
     if is_absent_path(target.path):
         raise CrmError("db_error", f"Database does not exist. Run './crm init' first: {target.path}")
-    conn = connect_sqlite(target.path)
+    held_fd = _open_ro(target.path)
+    try:
+        conn = connect_sqlite(target.path)
+    except BaseException:
+        if held_fd is not None:
+            os.close(held_fd)
+        raise
     in_tx = False
     try:
         if write:
@@ -595,6 +805,9 @@ def open_db(target: Target, write: bool, read_tx: bool = False) -> Iterator[Tupl
         if kind != "current":
             raise db_error_for_kind(kind, conn, target.path)
         info = read_db_info(conn)
+        if info.mode == "real":
+            _require_path_ok_for_real(target)
+            _recheck_real_db_after_open(target.path, held_fd)
         check_expect_mode(info.mode)
         yield conn, info
         if in_tx:
@@ -609,6 +822,8 @@ def open_db(target: Target, write: bool, read_tx: bool = False) -> Iterator[Tupl
         raise
     finally:
         conn.close()
+        if held_fd is not None:
+            os.close(held_fd)
 
 
 def create_schema(conn: sqlite3.Connection, mode: Mode, db_id: str) -> None:
@@ -1124,26 +1339,113 @@ def append_audit(
     return next_id
 
 
-def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+def handle_init(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    requested_mode: Optional[Mode] = args.get("mode")
     db_path = target.path
     if not is_absent_path(db_path):
-        conn = connect_sqlite(db_path)
+        held_fd = _open_ro(db_path)
+        try:
+            conn = connect_sqlite(db_path)
+        except BaseException:
+            if held_fd is not None:
+                os.close(held_fd)
+            raise
         try:
             kind = classify(conn)
             if kind != "current":
                 raise db_error_for_kind(kind, conn, db_path)
             info = read_db_info(conn)
+            if info.mode == "real":
+                _require_path_ok_for_real(target)
+                _recheck_real_db_after_open(db_path, held_fd)
+            if requested_mode is not None and requested_mode != info.mode:
+                raise CrmError(
+                    "refused",
+                    f"Database already exists in '{info.mode}' mode; cannot initialize as '{requested_mode}': {db_path}",
+                )
             check_expect_mode(info.mode)
             return info.mode, {"db_path": db_path, "created": False, **query_counts(conn)}
         finally:
             conn.close()
+            if held_fd is not None:
+                os.close(held_fd)
+
+    if requested_mode == "real":
+        _require_path_ok_for_real(target)
+        check_expect_mode("real")
+        if os.path.lexists(db_path):
+            raise CrmError(
+                "refused",
+                f"Refusing to initialize a real database over an existing zero-byte file or path; remove it first and retry: {db_path}",
+            )
+        _makedirs_0700(os.path.dirname(db_path) or ".")
+        created_key = _precreate_real_file(db_path)
+        held_fd = _open_ro(db_path)
+        conn: Optional[sqlite3.Connection] = None
+        in_tx = False
+        try:
+            conn = connect_sqlite(db_path)
+            conn.execute("BEGIN IMMEDIATE")
+            in_tx = True
+            opened_key = _recheck_real_db_after_open(db_path, held_fd)
+            if opened_key != created_key:
+                raise CrmError(
+                    "refused",
+                    f"Target file changed during real database initialization; refusing to overwrite: {db_path}",
+                )
+            assert held_fd is not None
+            if (
+                os.fstat(held_fd).st_size != 0
+                or os.stat(db_path).st_size != 0
+                or conn.execute("SELECT COUNT(*) FROM sqlite_master").fetchone()[0] != 0
+            ):
+                raise CrmError(
+                    "refused",
+                    f"Target file is no longer empty during real database initialization; refusing to overwrite: {db_path}",
+                )
+            create_schema(conn, "real", uuid.uuid4().hex)
+            counts = query_counts(conn)
+            conn.execute("COMMIT")
+            in_tx = False
+        except BaseException:
+            if in_tx and conn is not None:
+                try:
+                    conn.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+            if conn is not None:
+                conn.close()
+            if held_fd is not None:
+                os.close(held_fd)
+            try:
+                cur_st = os.lstat(db_path)
+                if (
+                    stat.S_ISREG(cur_st.st_mode)
+                    and cur_st.st_size == 0
+                    and (cur_st.st_dev, cur_st.st_ino) == created_key
+                ):
+                    os.unlink(db_path)
+            except OSError:
+                pass
+            raise
+        else:
+            conn.close()
+            if held_fd is not None:
+                os.close(held_fd)
+        return "real", {"db_path": db_path, "created": True, **counts}
 
     seed = load_demo_seed()
     check_expect_mode("demo")
     existed = os.path.exists(db_path)
     os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)
 
-    conn = connect_sqlite(db_path)
+    held_fd = _open_ro(db_path)
+    try:
+        conn = connect_sqlite(db_path)
+    except BaseException:
+        if held_fd is not None:
+            os.close(held_fd)
+        raise
     in_tx = False
     try:
         conn.execute("BEGIN IMMEDIATE")
@@ -1153,10 +1455,23 @@ def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) ->
             if kind != "current":
                 raise db_error_for_kind(kind, conn, db_path)
             info = read_db_info(conn)
+            if info.mode == "real":
+                _require_path_ok_for_real(target)
+                if held_fd is None:
+                    held_fd = _open_ro(db_path)
+                _recheck_real_db_after_open(db_path, held_fd)
+            if requested_mode is not None and requested_mode != info.mode:
+                raise CrmError(
+                    "refused",
+                    f"Database already exists in '{info.mode}' mode; cannot initialize as '{requested_mode}': {db_path}",
+                )
             check_expect_mode(info.mode)
             counts = query_counts(conn)
             conn.execute("ROLLBACK")
             in_tx = False
+            conn.close()
+            if held_fd is not None:
+                os.close(held_fd)
             return info.mode, {"db_path": db_path, "created": False, **counts}
         create_schema(conn, "demo", uuid.uuid4().hex)
         insert_seed_rows(conn, seed)
@@ -1170,6 +1485,8 @@ def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) ->
             except sqlite3.Error:
                 pass
         conn.close()
+        if held_fd is not None:
+            os.close(held_fd)
         if not existed:
             try:
                 if os.path.exists(db_path) and os.path.getsize(db_path) == 0:
@@ -1179,6 +1496,8 @@ def handle_init(_args: Dict[str, Any], _actor: Optional[str], target: Target) ->
         raise
     else:
         conn.close()
+        if held_fd is not None:
+            os.close(held_fd)
 
     return "demo", {"db_path": db_path, "created": True, **counts}
 
@@ -1242,7 +1561,8 @@ def handle_reset(_args: Dict[str, Any], actor: Optional[str], target: Target) ->
     return "demo", {"db_path": db_path, **counts, "audit_id": audit_id}
 
 
-def _inspect_status(db_path: str, uri_mode: str) -> Tuple[Optional[str], Dict[str, Any]]:
+def _inspect_status(target: Target, uri_mode: str) -> Tuple[Optional[str], Dict[str, Any]]:
+    db_path = target.path
     conn = connect_sqlite_uri(db_path, uri_mode)
     try:
         kind = classify(conn)
@@ -1283,6 +1603,7 @@ def _inspect_status(db_path: str, uri_mode: str) -> Tuple[Optional[str], Dict[st
         "head_hash": head_hash,
         **counts,
         "expect_mode_ok": expect_mode_ok(mode),
+        "path_ok": status_path_ok(mode, target),
     }
 
 
@@ -1300,13 +1621,14 @@ def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) 
             "followups": None,
             "audit_entries": None,
             "expect_mode_ok": expect_mode_ok(None),
+            "path_ok": status_path_ok(None, target),
         }
 
     try:
-        return _inspect_status(target.path, "ro")
+        return _inspect_status(target, "ro")
     except sqlite3.Error:
         if _is_regular_file(target.path):
-            return _inspect_status(target.path, "rw")
+            return _inspect_status(target, "rw")
         raise
 
 
@@ -1585,6 +1907,12 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
     with open_db(target, write=False, read_tx=True) as (conn, info):
         rows = fetch_audit_chain_rows(conn)
 
+    if anchor_path is not None and info.mode == "real" and not outside_repo(anchor_path):
+        raise CrmError(
+            "refused",
+            f"Anchor file for a real database must be outside the repository: {anchor_path}",
+        )
+
     gen = genesis_hash(info.db_id, info.mode)
     chain = verify_chain(rows, gen)
 
@@ -1633,7 +1961,9 @@ ACTOR_FLAG = FlagSpec("actor")
 
 COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
     ("init",): CommandSpec(
-        "init", None, {}, False, "crm init", handle_init,
+        "init", None,
+        {"--mode": FlagSpec("mode", parse_choice(VALID_MODES))},
+        False, "crm init [--mode <demo|real>]", handle_init,
     ),
     ("status",): CommandSpec(
         "status", None, {}, False, "crm status", handle_status,
