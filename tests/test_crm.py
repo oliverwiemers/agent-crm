@@ -2813,7 +2813,7 @@ class CrmCliTest(unittest.TestCase):
         )
 
         # Existing empty (0-byte or whitespace-only) anchor file WITHOUT --anchor-new -> invalid_args.
-        for label, payload in (("zero", b""), ("ws", b"   \n\t\r\n")):
+        for label, payload in (("zero", b""), ("nl", b"\n"), ("ws", b"  \n\t\n")):
             empty_anchor = Path(self.tmpdir.name) / f"{label}.anchor"
             empty_anchor.write_bytes(payload)
             code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(empty_anchor))
@@ -2822,11 +2822,17 @@ class CrmCliTest(unittest.TestCase):
             self.assertNotIn("details", res["error"])
             self.assertEqual(empty_anchor.read_bytes(), payload)
 
-        # Same for a clean chain: truncating an anchor file to 0 bytes or whitespace must NOT re-baseline.
+        # Same for a clean chain: truncating an anchor file to 0 bytes or whitespace must NOT re-baseline
+        # on plain verify, while --anchor-new treats both as fresh and overwrites with the baseline line.
         db_clean_empty = str(Path(self.tmpdir.name) / "clean_empty.db")
         code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_clean_empty})
         self.assertEqual(code, 0)
-        for label, payload in (("clean_zero", b""), ("clean_ws", b"\n  \r\n")):
+        code, clean_st, _ = self.run_crm("status", env_extra={"AGENT_CRM_DB": db_clean_empty})
+        self.assertEqual(code, 0)
+        clean_db_id = clean_st["data"]["db_id"]
+        clean_gen = clean_st["data"]["head_hash"]
+        expected_clean_line = f"{clean_db_id}:0:{clean_gen}:0:0\n"
+        for label, payload in (("clean_zero", b""), ("clean_nl", b"\n"), ("clean_ws", b"  \n\t\n")):
             empty_anchor = Path(self.tmpdir.name) / f"{label}.anchor"
             empty_anchor.write_bytes(payload)
             code, res, _ = self.run_crm(
@@ -2836,15 +2842,20 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(res["error"]["code"], "invalid_args")
             self.assertNotIn("details", res["error"])
             self.assertEqual(empty_anchor.read_bytes(), payload)
-        # A 0-byte anchor file WITH --anchor-new succeeds and writes the baseline line.
-        zero_new_anchor = Path(self.tmpdir.name) / "clean_zero_new.anchor"
-        zero_new_anchor.write_bytes(b"")
-        code, res, _ = self.run_crm(
-            "verify-audit", "--anchor-file", str(zero_new_anchor), "--anchor-new",
-            env_extra={"AGENT_CRM_DB": db_clean_empty},
-        )
-        self.assertEqual(code, 0)
-        self.assertEqual(len(zero_new_anchor.read_text(encoding="utf-8").splitlines()), 1)
+
+            code, res, _ = self.run_crm(
+                "verify-audit", "--anchor-file", str(empty_anchor), "--anchor-new",
+                env_extra={"AGENT_CRM_DB": db_clean_empty},
+            )
+            self.assertEqual(code, 0, f"{label} clean-chain --anchor-new: {res}")
+            self.assertEqual(empty_anchor.read_text(encoding="utf-8"), expected_clean_line)
+
+            # Subsequent plain verify succeeds against the overwritten baseline line.
+            code, res, _ = self.run_crm(
+                "verify-audit", "--anchor-file", str(empty_anchor), env_extra={"AGENT_CRM_DB": db_clean_empty},
+            )
+            self.assertEqual(code, 0, f"{label} follow-up verify: {res}")
+            self.assertEqual(empty_anchor.read_text(encoding="utf-8"), expected_clean_line)
 
         # Anchor baseline with --anchor-new records B=1 and succeeds.
         known_anchor = Path(self.tmpdir.name) / "known.anchor"

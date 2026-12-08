@@ -1542,7 +1542,11 @@ def handle_audit(args: Dict[str, Any], _actor: Optional[str], target: Target) ->
     return info.mode, {"entries": entries}
 
 
-def _append_anchor_line(anchor_path: str, existing_bytes: bytes, line: str) -> None:
+def _append_anchor_line(anchor_path: str, existing_bytes: bytes, line: str, *, overwrite: bool = False) -> None:
+    if overwrite:
+        with open(anchor_path, "wb") as fh:
+            fh.write((line + "\n").encode("utf-8"))
+        return
     prefix = "\n" if existing_bytes and not existing_bytes.endswith(b"\n") else ""
     with open(anchor_path, "ab") as fh:
         fh.write((prefix + line + "\n").encode("utf-8"))
@@ -1605,11 +1609,13 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
             "first_bad_id": chain.first_bad_id,
         }
 
+    is_fresh_anchor = anchor_new and not existing_bytes.strip()
+    raw_lines = [] if is_fresh_anchor else existing_bytes.splitlines()
     known_bad, new_bad_ids, line_to_append = evaluate_anchors(
-        existing_bytes.splitlines(), info, gen, chain, anchor_new,
+        raw_lines, info, gen, chain, anchor_new,
     )
     if line_to_append is not None:
-        _append_anchor_line(anchor_path, existing_bytes, line_to_append)
+        _append_anchor_line(anchor_path, existing_bytes, line_to_append, overwrite=is_fresh_anchor)
 
     return info.mode, {
         "entries": chain.entries,

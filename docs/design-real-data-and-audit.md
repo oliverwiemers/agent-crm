@@ -224,6 +224,6 @@ Round 6 (R1 review 3, 3 minors/nits). Fixed: `new_break` fires on any bad id gre
 - Detecting a tombstone added after the last anchor. Anyone who drops the update trigger can tombstone a payload. Before the next anchor it shows only as a higher `redacted` count. After an anchor it breaks the `R` check.
 - Distinguishing a legitimate redaction from a tamper tombstone: anchors cannot tell them apart, so a legitimate redaction requires starting a new anchor file and keeping the old one.
 - Advancing an existing anchor file after a `new_break`: a `new_break` freezes that anchor file by design so the break is never absorbed into `B`; after investigating a `new_break`, start a new anchor file (`--anchor-new`) and keep the old one (this is also how a known bad row gets `B > 0`).
-- B is a count of bad ids at or before N, not the set; tampering a known-bad row, or moving a break while keeping the count, is not detected by the prefix check.
+- B is a count of bad entries within the first N entries, not the set; tampering a known-bad row, or moving a break while keeping the count, is not detected by the prefix check.
 - Case-variant path checks on case-sensitive volumes, where that step is recorded as skipped.
 - Encryption at rest.
