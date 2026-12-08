@@ -246,7 +246,7 @@ The restored copy keeps the source `db_id`, because `db_id` names a lineage rath
 Follow this checklist in order to store real contacts. Replace `/path/outside/repo` with an absolute directory outside this repository.
 
 1. Wait until after the Grok for Builders application. Do not load real contacts before then.
-2. Export `AGENT_CRM_DB` to an absolute path outside the repository and set `AGENT_CRM_EXPECT_MODE=real`. Set both variables in every shell or agent environment before running any `./crm` command. Without them, `crm` uses the in-repo demo database. With `AGENT_CRM_EXPECT_MODE=real`, every command except `status` refuses a `demo` database (`status` reports `expect_mode_ok` instead). Check `"mode": "real"` in each response:
+2. Export `AGENT_CRM_DB` to an absolute path outside the repository and set `AGENT_CRM_EXPECT_MODE=real`. Set both variables in every shell or agent environment before running any `./crm` command. Without them, `crm` uses the in-repo demo database. With `AGENT_CRM_EXPECT_MODE=real`, every command except `status` refuses a `demo` database (`status` reports `expect_mode_ok` instead). Check `"mode": "real"` in each success response:
 
    ```sh
    export AGENT_CRM_DB="/path/outside/repo/crm.db"
@@ -277,13 +277,13 @@ Follow this checklist in order to store real contacts. Replace `/path/outside/re
    ./crm verify-audit --anchor-file /path/outside/repo/anchors/crm.anchor
    ```
 
-6. Enter contacts through the existing write commands (`contact add`, `note add`, `followup add`, and `followup close`). There is no import command and no delete command, and the audit trail is append-only, so do not paste example rows into the real database. Replace `<name>` with a real contact name and `<id>` with the ID from each preceding command's JSON output. Pass `--actor <name>` after the subcommand or export `AGENT_CRM_ACTOR`:
+6. Enter contacts through the existing write commands (`contact add`, `note add`, `followup add`, and `followup close`). There is no import command and no delete command, and the audit trail is append-only, so do not paste example rows into the real database. Replace `<contact-name>` with a real contact name in quotes. Replace `<actor>` with an actor name, or omit `--actor` and export `AGENT_CRM_ACTOR`. Replace `<contact-id>` with `data.contact.id` from `contact add`, and replace `<followup-id>` with `data.followup.id` from `followup add`:
 
    ```sh
-   ./crm contact add --kind person --name "<name>" --actor "operator"
-   ./crm note add --contact <id> --channel email --body "Sent intro note." --actor "operator"
-   ./crm followup add --contact <id> --summary "Check reply" --due "$(date -u +%Y-%m-%d)" --actor "operator"
-   ./crm followup close <id> --actor "operator"
+   ./crm contact add --kind person --name <contact-name> --actor <actor>
+   ./crm note add --contact <contact-id> --channel email --body "Sent intro note." --actor <actor>
+   ./crm followup add --contact <contact-id> --summary "Check reply" --due "$(date -u +%Y-%m-%d)" --actor <actor>
+   ./crm followup close <followup-id> --actor <actor>
    ```
 
 To restore from a backup, follow the restore recipe in [Backup and restore](#backup-and-restore). For path-guard and anchor-file rules, see [Storage and reset](#storage-and-reset) and [Audit trail](#audit-trail).
