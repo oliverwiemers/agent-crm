@@ -513,12 +513,18 @@ def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out
         except FileExistsError:
             continue
         except OSError as exc:
-            if isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM):
-                raise CrmError(
-                    "db_error",
-                    f"Permission denied creating backup: {out_path}",
-                ) from None
-            if exc.errno in (errno.EROFS, errno.ENOSPC):
+            is_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM)
+            if is_perm or exc.errno in (errno.EROFS, errno.ENOSPC):
+                if os.path.lexists(out_path):
+                    raise CrmError(
+                        "refused",
+                        f"Refusing to overwrite existing path or symlink: {out_path}",
+                    ) from None
+                if is_perm:
+                    raise CrmError(
+                        "db_error",
+                        f"Permission denied creating backup: {out_path}",
+                    ) from None
                 raise CrmError(
                     "db_error",
                     f"Cannot create backup {out_path}: {exc.strerror or exc}",

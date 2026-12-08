@@ -5214,6 +5214,21 @@ class CrmCliTest(unittest.TestCase):
         self.assertIn("Cannot verify --out is not a sidecar of the source database", err["error"]["message"])
         self.assertEqual(sorted(p.name for p in long_out_dir.iterdir()), sorted(["crm.db", ascii_name]))
 
+        non_ascii_src_dir = base / "non_ascii_src_long_out"
+        non_ascii_src_dir.mkdir()
+        non_ascii_src_db = non_ascii_src_dir / "\u00e9.db"
+        self.init_db(db_path=str(non_ascii_src_db))
+        ascii_out_non_ascii_src = non_ascii_src_dir / ascii_name
+        code, src_err, _ = self.run_crm(
+            "backup", "--out", str(ascii_out_non_ascii_src), db_path=str(non_ascii_src_db),
+        )
+        self.assertEqual(code, 1, src_err)
+        self.assertEqual(src_err["command"], "backup")
+        self.assertEqual(src_err["error"]["code"], "refused")
+        self.assertIn("Cannot verify --out is not a sidecar of the source database", src_err["error"]["message"])
+        self.assertFalse(ascii_out_non_ascii_src.exists())
+        self.assertEqual(len(list(non_ascii_src_dir.iterdir())), 1)
+
     def test_r5_backup_readonly_source_dir_same_dir_db_error(self) -> None:
         if os.geteuid() == 0:
             self.skipTest("running as root bypasses directory mode 0555")
@@ -5223,10 +5238,13 @@ class CrmCliTest(unittest.TestCase):
         src_db = ro_src_dir / "crm.db"
         self.init_db(db_path=str(src_db))
         bak2 = ro_src_dir / "bak2.db"
+        existing = ro_src_dir / "exists.db"
+        existing.write_bytes(b"keep-existing")
 
         os.chmod(ro_src_dir, 0o555)
         try:
             code, err, _ = self.run_crm("backup", "--out", str(bak2), db_path=str(src_db))
+            ex_code, ex_err, _ = self.run_crm("backup", "--out", str(existing), db_path=str(src_db))
         finally:
             os.chmod(ro_src_dir, 0o755)
 
@@ -5237,7 +5255,15 @@ class CrmCliTest(unittest.TestCase):
             err["error"]["message"],
             f"Permission denied creating backup: {os.path.abspath(str(bak2))}",
         )
-        self.assertEqual(sorted(p.name for p in ro_src_dir.iterdir()), ["crm.db"])
+        self.assertEqual(ex_code, 1, ex_err)
+        self.assertEqual(ex_err["command"], "backup")
+        self.assertEqual(ex_err["error"]["code"], "refused")
+        self.assertEqual(
+            ex_err["error"]["message"],
+            f"Refusing to overwrite existing path or symlink: {os.path.abspath(str(existing))}",
+        )
+        self.assertEqual(existing.read_bytes(), b"keep-existing")
+        self.assertEqual(sorted(p.name for p in ro_src_dir.iterdir()), ["crm.db", "exists.db"])
 
     def test_r5_backup_sidecar_probe_fstat_failure_unlinks_probe(self) -> None:
         crm_mod = self._load_crm_module()
