@@ -18,6 +18,7 @@ import re
 import sqlite3
 import stat
 import sys
+import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
 from urllib.parse import quote
 import uuid
@@ -28,6 +29,9 @@ DEFAULT_DB_PATH = SCRIPT_DIR / "data" / "crm.db"
 DEMO_SEED_PATH = SCRIPT_DIR / "demo.json"
 
 BUSY_TIMEOUT_MS = 5000
+BACKUP_BUSY_SLEEP_S = 0.05
+SQLITE_DONE = getattr(sqlite3, "SQLITE_DONE", 101)
+SOURCE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 SQLITE_MAX_INT = (1 << 63) - 1
 SCHEMA_VERSION = 3
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
@@ -499,7 +503,44 @@ def _precreate_real_file(db_path: str) -> Tuple[int, int]:
         os.close(fd)
 
 
-def _claim_backup_file(out_path: str) -> Tuple[int, int]:
+def _is_source_sidecar_path(out_path: str, source_path: str) -> bool:
+    src_candidates = {os.path.abspath(source_path), os.path.realpath(source_path)}
+    out_candidates = {os.path.abspath(out_path), os.path.realpath(out_path)}
+    for src in src_candidates:
+        src_dir = os.path.dirname(src)
+        src_base = os.path.basename(src)
+        sidecars = tuple(f"{src_base}{suffix}" for suffix in SOURCE_SIDECAR_SUFFIXES)
+        case_insensitive = False
+        swapped = src_base.swapcase()
+        if swapped != src_base:
+            try:
+                case_insensitive = os.path.samefile(os.path.join(src_dir, swapped), src)
+            except OSError:
+                case_insensitive = False
+        sidecars_folded = tuple(name.lower() for name in sidecars) if case_insensitive else ()
+        for out in out_candidates:
+            out_dir = os.path.dirname(out)
+            out_base = os.path.basename(out)
+            try:
+                same_dir = os.path.samefile(out_dir, src_dir)
+            except OSError:
+                same_dir = False
+            if not same_dir:
+                continue
+            if out_base in sidecars or (case_insensitive and out_base.lower() in sidecars_folded):
+                return True
+    return False
+
+
+def _is_same_regular_file(path: str, expected_key: Tuple[int, int]) -> bool:
+    try:
+        cur_st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(cur_st.st_mode) and (cur_st.st_dev, cur_st.st_ino) == expected_key
+
+
+def _claim_backup_file(out_path: str) -> Tuple[int, Tuple[int, int]]:
     try:
         fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
     except (FileExistsError, IsADirectoryError):
@@ -507,21 +548,27 @@ def _claim_backup_file(out_path: str) -> Tuple[int, int]:
             "refused",
             f"Refusing to overwrite existing path or symlink: {out_path}",
         ) from None
+    except FileNotFoundError:
+        out_dir = os.path.dirname(out_path) or "."
+        raise CrmError(
+            "db_error",
+            f"Backup directory does not exist: {out_dir}",
+        ) from None
     try:
         os.fchmod(fd, 0o600)
         st = os.fstat(fd)
-        return (st.st_dev, st.st_ino)
-    finally:
+        return fd, (st.st_dev, st.st_ino)
+    except BaseException:
         os.close(fd)
+        raise
 
 
 def _unlink_if_same_file(path: str, expected_key: Tuple[int, int]) -> None:
-    try:
-        cur_st = os.lstat(path)
-        if stat.S_ISREG(cur_st.st_mode) and (cur_st.st_dev, cur_st.st_ino) == expected_key:
+    if _is_same_regular_file(path, expected_key):
+        try:
             os.unlink(path)
-    except OSError:
-        pass
+        except OSError:
+            pass
 
 
 def status_path_ok(mode: Optional[str], target: Target) -> Optional[bool]:
@@ -1995,16 +2042,42 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
                 "refused",
                 f"Backup path for a real database must be outside the repository: {out_path}",
             )
-        created_key = _claim_backup_file(out_path)
+        if _is_source_sidecar_path(out_path, target.path):
+            raise CrmError(
+                "refused",
+                f"Refusing to write backup to source database sidecar path: {out_path}",
+            )
+        claim_fd, created_key = _claim_backup_file(out_path)
         dst_conn: Optional[sqlite3.Connection] = None
         verify_conn: Optional[sqlite3.Connection] = None
         try:
+            if not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed before write: {out_path}")
             dst_conn = connect_sqlite(out_path)
-            conn.backup(dst_conn)
+            if not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed during open: {out_path}")
+
+            deadline = time.monotonic() + (BUSY_TIMEOUT_MS / 1000.0)
+
+            def _on_backup_progress(status: int, _remaining: int, _total: int) -> None:
+                if status != SQLITE_DONE and time.monotonic() >= deadline:
+                    raise CrmError(
+                        "db_error",
+                        f"Database backup timed out after {BUSY_TIMEOUT_MS / 1000.0:g} seconds (database is locked).",
+                    )
+
+            conn.backup(
+                dst_conn,
+                pages=-1,
+                progress=_on_backup_progress,
+                sleep=BACKUP_BUSY_SLEEP_S,
+            )
             dst_conn.close()
             dst_conn = None
 
-            os.chmod(out_path, 0o400)
+            os.fchmod(claim_fd, 0o400)
+            if not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed during backup: {out_path}")
 
             verify_conn = connect_sqlite_uri(out_path, "ro", immutable=True)
             dst_kind = classify(verify_conn)
@@ -2017,6 +2090,9 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
             dst_chain = verify_chain(dst_rows, dst_gen)
             verify_conn.close()
             verify_conn = None
+
+            if os.fstat(claim_fd).st_size == 0 or not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed before completion: {out_path}")
         except BaseException:
             if verify_conn is not None:
                 try:
@@ -2030,6 +2106,8 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
                     pass
             _unlink_if_same_file(out_path, created_key)
             raise
+        finally:
+            os.close(claim_fd)
 
     dst_head_hash: Optional[str] = (
         None if (dst_chain.entries > 0 and dst_chain.hashes_by_pos[-1] is None) else dst_chain.head_hash
