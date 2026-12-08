@@ -1,26 +1,28 @@
 # agent-crm verification map
 
-This directory is the maintained source for verifying the user-facing behavior of `./crm`. Read this index before running commands, then follow the matching feature file.
+This directory is the maintained source for verifying the user-facing behavior of `./crm`. Read this index, then the matching feature file.
+
+Run the recipes through `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` (or `python3 -m unittest discover -s tests` for unit-test-only cases); `verify-loop.sh` creates the isolated temp workspace and writes the evidence transcript. Do not hand-run these recipes against a database: the loop drives most of these steps (`SKILL.md` Limits lists the known gaps), and a caller-exported `AGENT_CRM_DB` can point at a real database. The recipes describe the behavior to verify; `$WORK_DIR`, `$EVIDENCE_DIR`, `$REAL_DIR` and `$BAD_DB` in them are the loop's internal temp paths, not variables to set by hand. Some steps are marked as not driven by `verify-loop.sh`; that marking is not exhaustive.
 
 ## Baseline preconditions
 
-- Create a disposable temp workspace containing copies of `crm` and `demo.json`, or set `AGENT_CRM_DB` to a disposable file under `/tmp`.
+- Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh`, which creates an isolated temp workspace (`$WORK_DIR`) containing copies of `crm` and `demo.json` under `/tmp`.
 - Never run verification against `data/crm.db` in the working tree.
-- Initialize the disposable database with `./crm init` so it starts with the 4 demo contacts, 3 demo notes, 4 demo follow-ups, and 0 audit entries.
-- Confirm Python 3.9 or newer with `sqlite3` is available and the `Doctor` check in [`../SKILL.md`](../SKILL.md) passes.
-- Export `AGENT_CRM_ACTOR` or pass `--actor <name>` after the subcommand for write commands.
+- `verify-loop.sh` initializes the disposable database with `./crm init`, so it starts with the 4 demo contacts, 3 demo notes, 4 demo follow-ups, and 0 audit entries.
+- Confirm Python 3.9 or newer with `sqlite3` is available (see [`../SKILL.md`](../SKILL.md) for running `verify-loop.sh` and `mutation-check.sh`).
+- `verify-loop.sh` scrubs any caller-exported `AGENT_CRM_DB`, `AGENT_CRM_ACTOR` and `AGENT_CRM_EXPECT_MODE` and supplies the actor itself (`--actor` or a per-call `AGENT_CRM_ACTOR`).
 
 ## Driving conventions
 
-- Start every recipe from a freshly initialized disposable database unless its preconditions state otherwise.
+- `verify-loop.sh` runs the recipes as one sequence on a shared temp database.
 - Treat every command and flag as literal. Keep full flag names and space-separated values unchanged.
 - Parse `stdout` with `python3`. Do not depend on `jq`.
 - Verify that every non-help command prints one JSON object to `stdout` and nothing else to `stdout`.
-- Delete temporary workspaces and temporary databases during cleanup, and keep evidence files under `/tmp`.
+- `verify-loop.sh` deletes its temporary workspaces and temporary databases during cleanup while keeping evidence files (`transcript.log` and `summary.json`) under `/tmp` (or `VERIFY_EVIDENCE_DIR`).
 
 ## Proof and skip reporting
 
-- Capture the command, exit code, `stdout`, and `stderr` for both the action and its read-back verification.
+- The `verify-loop.sh` transcript records the command, exit code, `stdout` and `stderr` for each action and its read-back verification.
 - Confirm every write command with a second user-facing read command (`contact show`, `contact list`, `followup due`, or `audit`).
 - Confirm every error case with both the exit code (`1` or `2`) and `error.code`.
 - Record the feature ID and entry point used alongside each transcript entry.

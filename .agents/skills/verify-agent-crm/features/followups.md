@@ -19,7 +19,7 @@ Follow-ups lets a user schedule due work on a contact, query open items due by a
 
 Preconditions:
 
-- `$WORK_DIR` holds a fresh copy of `crm` and `demo.json` initialized with `./crm init`.
+- `$WORK_DIR` is the isolated temp workspace created by `verify-loop.sh`, holding a fresh copy of `crm` and `demo.json` initialized with `./crm init`.
 - `AGENT_CRM_ACTOR` is set to `outreach-agent`.
 - `CONTACT_ID` is set to a valid contact ID (for example `CONTACT_ID=1` from `demo.json`, or captured via `CONTACT_ID=$(./crm contact add --kind person --name "Ada Lovelace" | python3 -c "import json, sys; print(json.load(sys.stdin)['data']['contact']['id'])")`).
 
@@ -29,7 +29,7 @@ Preconditions:
 - **Close the follow-up with actor override.** Override `AGENT_CRM_ACTOR` for one command. Run `./crm followup close "$FOLLOWUP_ID" --actor "triage-agent"`. Exit code is `0`, `command` is `"followup.close"`, `data.followup.status` is `"closed"`, and `data.followup.closed_at` is a non-null UTC timestamp.
 - **Confirm removal from due list and persistence.** Run `./crm followup due` and `./crm contact show "$CONTACT_ID"`. `$FOLLOWUP_ID` is absent from `followup due` and appears with `"status": "closed"` and the matching `closed_at` in `contact show`.
 - **Reject closing twice.** Run `./crm followup close "$FOLLOWUP_ID" --actor "triage-agent"` again. Exit code is `1`, `ok` is `false`, and `error.code` is `"already_closed"`.
-- **Proof.** Record every command and read-back in `$EVIDENCE_DIR/transcript.log`. A `followup close` response without a subsequent `followup due` and `contact show` check does not prove persistence.
+- **Proof.** `verify-loop.sh` checks the behavior, and its `transcript.log` records every command and read-back. A `followup close` response without a subsequent `followup due` and `contact show` check does not prove persistence.
 
 ## Gotchas
 

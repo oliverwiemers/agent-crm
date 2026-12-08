@@ -515,27 +515,40 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(err["command"], "contact.add")
         self.assertEqual(err["error"]["code"], "invalid_args")
 
-        # Precedence 2 vs 3: missing_actor beats db_error (DB does not exist yet).
-        code, err, _ = self.run_crm("contact", "add", "--kind", "person", "--name", "Ada")
-        self.assertEqual(code, 2)
-        self.assertEqual(err["command"], "contact.add")
-        self.assertEqual(err["error"]["code"], "missing_actor")
+        # Precedence 2 vs 3: missing_actor beats db_error (DB does not exist yet) across write commands.
+        for argv, expected_cmd in (
+            (("contact", "add", "--kind", "person", "--name", "Ada"), "contact.add"),
+            (("note", "add", "--contact", "1", "--body", "hi"), "note.add"),
+            (("followup", "add", "--contact", "1", "--summary", "hi", "--due", "2026-12-07"), "followup.add"),
+            (("followup", "close", "1"), "followup.close"),
+        ):
+            code, err, _ = self.run_crm(*argv)
+            self.assertEqual(code, 2, f"argv={argv}")
+            self.assertEqual(err["command"], expected_cmd)
+            self.assertEqual(err["error"]["code"], "missing_actor")
 
-        # Explicitly empty --actor returns missing_actor without falling back to AGENT_CRM_ACTOR.
-        code, err, _ = self.run_crm(
-            "contact", "add", "--kind", "person", "--name", "Ada", "--actor", "   ",
-            env_extra={"AGENT_CRM_ACTOR": "fallback-agent"},
-        )
-        self.assertEqual(code, 2)
-        self.assertEqual(err["error"]["code"], "missing_actor")
+            # Explicitly empty --actor returns missing_actor without falling back to AGENT_CRM_ACTOR.
+            code, err, _ = self.run_crm(
+                *argv, "--actor", "   ",
+                env_extra={"AGENT_CRM_ACTOR": "fallback-agent"},
+            )
+            self.assertEqual(code, 2, f"empty --actor argv={argv}")
+            self.assertEqual(err["command"], expected_cmd)
+            self.assertEqual(err["error"]["code"], "missing_actor")
 
-        # Precedence 3 vs 4: db_error (absent DB) beats not_found (including oversized IDs).
+        # Precedence 3 vs 5: db_error (absent DB) beats not_found / already_closed (including oversized IDs).
         for missing_id in ("999", "99999999999999999999999", "9" * 5000):
             code, err, _ = self.run_crm("contact", "show", missing_id)
             self.assertEqual(code, 1)
             self.assertEqual(err["command"], "contact.show")
             self.assertEqual(err["error"]["code"], "db_error")
             self.assertFalse(os.path.exists(self.db_path))
+
+        code, err, _ = self.run_crm("followup", "close", "1", "--actor", "a")
+        self.assertEqual(code, 1)
+        self.assertEqual(err["command"], "followup.close")
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertFalse(os.path.exists(self.db_path))
 
         # Initialize DB for remaining error checks.
         self.init_db()
@@ -624,10 +637,12 @@ class CrmCliTest(unittest.TestCase):
                 self.assertEqual(code, 2, f"argv={argv}")
                 self.assertEqual(err["error"]["code"], "invalid_args")
 
-        # Empty optional text flags return invalid_args.
+        # Empty text flags return invalid_args.
         for argv in (
             ("contact", "add", "--kind", "person", "--name", "Ada", "--email", "  ", "--actor", "a"),
             ("contact", "list", "--name", ""),
+            ("note", "add", "--contact", "1", "--body", "   ", "--actor", "a"),
+            ("followup", "add", "--contact", "1", "--summary", "", "--due", "2026-12-07", "--actor", "a"),
             ("audit", "--by", "   "),
         ):
             code, err, _ = self.run_crm(*argv)
@@ -662,6 +677,23 @@ class CrmCliTest(unittest.TestCase):
         code, err, _ = self.run_crm("followup", "close", str(fixture_followup["id"]), "--actor", "a")
         self.assertEqual(code, 1)
         self.assertEqual(err["error"]["code"], "already_closed")
+
+        # Precedence 3 vs 5: db_error beats already_closed even when the closed row exists in a damaged DB.
+        damaged_closed_db = os.path.join(self.tmpdir.name, "damaged_closed.db")
+        shutil.copy2(self.db_path, damaged_closed_db)
+        dconn = sqlite3.connect(damaged_closed_db)
+        try:
+            dconn.execute("DROP TRIGGER audit_entries_no_delete")
+            dconn.commit()
+        finally:
+            dconn.close()
+        code, err, _ = self.run_crm(
+            "followup", "close", str(fixture_followup["id"]), "--actor", "a",
+            db_path=damaged_closed_db,
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(err["command"], "followup.close")
+        self.assertEqual(err["error"]["code"], "db_error")
 
         # Confirm failed writes created zero additional audit entries.
         code, audit_after, _ = self.run_crm("audit", "--limit", "500")
@@ -2767,7 +2799,7 @@ class CrmCliTest(unittest.TestCase):
         )
         self.assertEqual(anchor_rw.read_text(encoding="utf-8"), base_anchor_text)
 
-        # 8. Trigger dropped and not recreated -> damaged -> db_error (D3).
+        # 8. Trigger dropped and not recreated -> damaged -> db_error.
         db_dmg = copy_db("dropped_trigger")
         conn = sqlite3.connect(db_dmg)
         conn.execute("DROP TRIGGER audit_entries_no_update")
@@ -2956,7 +2988,7 @@ class CrmCliTest(unittest.TestCase):
         )
         self.assertEqual(pref_anchor.read_text(encoding="utf-8"), f"{db_id}:3:{h3}:1:0\n")
 
-        # Round 6 invariant: repairing an old bad row at <= N cannot absorb a new break after N.
+        # Invariant: repairing an old bad row at <= N cannot absorb a new break after N.
         db_r6 = str(Path(self.tmpdir.name) / "round6.db")
         code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_r6})
         self.assertEqual(code, 0)
