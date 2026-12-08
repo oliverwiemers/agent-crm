@@ -4283,18 +4283,31 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(ctx.exception.code, "refused")
             self.assertEqual(real_db.read_bytes(), before_bytes)
 
-            # 4. Leaf symlink at path (O_NOFOLLOW fails) -> refused even if Target.path_ok_for_real was True.
+            # 4. Outside leaf symlink repointed after connect -> refused, nothing written.
             leaf_sym = outside / "leaf_sym.db"
+            other_real = outside / "other_real.db"
+            shutil.copy2(real_db, other_real)
+            other_bytes = other_real.read_bytes()
             os.symlink(str(real_db), str(leaf_sym))
             sym_target = crm_mod.Target(path=str(leaf_sym), explicit=True, path_ok_for_real=True)
-            with self.assertRaises(crm_mod.CrmError) as ctx:
-                with crm_mod.open_db(sym_target, write=True) as (conn, _info):
-                    conn.execute(
-                        "INSERT INTO contacts (kind, name, email, created_at) "
-                        "VALUES ('person', 'Should Not Commit', NULL, '2026-01-01T00:00:00Z')"
-                    )
+
+            def connect_then_repoint_sym(path: str) -> sqlite3.Connection:
+                conn = real_connect(path)
+                tmp_sym = outside / "leaf_sym.tmp"
+                os.symlink(str(other_real), str(tmp_sym))
+                os.replace(str(tmp_sym), path)
+                return conn
+
+            with mock.patch.object(crm_mod, "connect_sqlite", side_effect=connect_then_repoint_sym):
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    with crm_mod.open_db(sym_target, write=True) as (conn, _info):
+                        conn.execute(
+                            "INSERT INTO contacts (kind, name, email, created_at) "
+                            "VALUES ('person', 'Should Not Commit', NULL, '2026-01-01T00:00:00Z')"
+                        )
             self.assertEqual(ctx.exception.code, "refused")
             self.assertEqual(real_db.read_bytes(), before_bytes)
+            self.assertEqual(other_real.read_bytes(), other_bytes)
 
             # 5. handle_init on existing real DB also runs post-open re-check.
             flipped["val"] = True
@@ -4378,6 +4391,124 @@ class CrmCliTest(unittest.TestCase):
                 with self.assertRaises(RuntimeError):
                     crm_mod.handle_init({"mode": "real"}, None, failed_target)
             self.assertFalse(failed_db.exists(), "real init cleanup left behind its own 0-byte file")
+
+    def test_r4_outside_symlink_to_outside_real_db_works(self) -> None:
+        checkout = self._make_checkout_copy("r4_out_sym_checkout")
+        outside = Path(self.tmpdir.name) / "r4_out_sym_outside"
+        other_dir = outside / "other"
+        other_dir.mkdir(parents=True)
+        real_db = outside / "real.db"
+        good_sym = other_dir / "good.db"
+
+        code, res, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, res)
+        os.symlink(str(real_db), str(good_sym))
+
+        # status reports path_ok: true
+        code, st, _ = self.run_crm(
+            "status",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(good_sym),
+        )
+        self.assertEqual(code, 0, st)
+        self.assertEqual(st["mode"], "real")
+        self.assertTrue(st["data"]["path_ok"])
+
+        # read command works through the outside symlink
+        code, listed, _ = self.run_crm(
+            "contact", "list",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(good_sym),
+        )
+        self.assertEqual(code, 0, listed)
+        self.assertEqual(listed["mode"], "real")
+        self.assertEqual(listed["data"]["contacts"], [])
+
+        # write command works through the outside symlink and persists to the target DB
+        code, added, _ = self.run_crm(
+            "contact", "add", "--name", "Symlink Person", "--kind", "person", "--actor", "alice",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(good_sym),
+        )
+        self.assertEqual(code, 0, added)
+        self.assertEqual(added["mode"], "real")
+
+        code, listed_direct, _ = self.run_crm(
+            "contact", "list",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, listed_direct)
+        self.assertEqual(len(listed_direct["data"]["contacts"]), 1)
+        self.assertEqual(listed_direct["data"]["contacts"][0]["name"], "Symlink Person")
+
+        # plain init on the outside symlink returns created: false in real mode
+        code, init_again, _ = self.run_crm(
+            "init",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(good_sym),
+        )
+        self.assertEqual(code, 0, init_again)
+        self.assertEqual(init_again["mode"], "real")
+        self.assertFalse(init_again["data"]["created"])
+
+        # init --mode demo on the outside symlink still returns normal mode-mismatch refusal
+        code, err_demo, _ = self.run_crm(
+            "init", "--mode", "demo",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(good_sym),
+        )
+        self.assertEqual(code, 1, err_demo)
+        self.assertEqual(err_demo["error"]["code"], "refused")
+        self.assertIn("already exists in 'real' mode", err_demo["error"]["message"])
+
+    def test_r4_demo_init_racing_real_init_on_absent_path(self) -> None:
+        crm_mod = self._load_crm_module()
+        checkout = self._make_checkout_copy("r4_demo_race_checkout")
+        outside = Path(self.tmpdir.name) / "r4_demo_race_outside"
+        outside.mkdir()
+        real_connect = crm_mod.connect_sqlite
+
+        def make_raced_connect(real_bytes_out: dict[str, bytes]):
+            def real_init_wins_then_connect(path: str) -> sqlite3.Connection:
+                other = real_connect(path)
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                    crm_mod.create_schema(other, "real", "2" * 32)
+                    other.execute("COMMIT")
+                finally:
+                    other.close()
+                real_bytes_out["data"] = Path(path).read_bytes()
+                return real_connect(path)
+            return real_init_wins_then_connect
+
+        with mock.patch.object(crm_mod, "SCRIPT_DIR", checkout.resolve()):
+            # 1. Plain `init` on absent path racing a winning `init --mode real`:
+            #    held_fd starts None, opens real DB before re-check, and returns created=False in real mode.
+            raced_plain = outside / "raced_plain.db"
+            plain_target = crm_mod.Target(path=str(raced_plain), explicit=True, path_ok_for_real=True)
+            plain_bytes: dict[str, bytes] = {}
+            with mock.patch.object(
+                crm_mod, "connect_sqlite", side_effect=make_raced_connect(plain_bytes),
+            ):
+                mode, data = crm_mod.handle_init({}, None, plain_target)
+            self.assertEqual(mode, "real")
+            self.assertFalse(data["created"])
+            self.assertEqual(data["contacts"], 0)
+            self.assertEqual(data["notes"], 0)
+            self.assertEqual(data["followups"], 0)
+            self.assertEqual(raced_plain.read_bytes(), plain_bytes["data"])
+
+            # 2. `init --mode demo` on absent path racing a winning `init --mode real`:
+            #    returns the normal mode-mismatch refusal, not a post-open/symlink refusal.
+            raced_demo = outside / "raced_demo_mode.db"
+            demo_target = crm_mod.Target(path=str(raced_demo), explicit=True, path_ok_for_real=True)
+            demo_bytes: dict[str, bytes] = {}
+            with mock.patch.object(
+                crm_mod, "connect_sqlite", side_effect=make_raced_connect(demo_bytes),
+            ):
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    crm_mod.handle_init({"mode": "demo"}, None, demo_target)
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertIn("Database already exists in 'real' mode; cannot initialize as 'demo'", ctx.exception.message)
+            self.assertEqual(raced_demo.read_bytes(), demo_bytes["data"])
 
 
 if __name__ == "__main__":
