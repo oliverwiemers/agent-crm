@@ -4842,6 +4842,178 @@ class CrmCliTest(unittest.TestCase):
             )
             self.assertEqual(code, 0, c_add)
 
+    def test_r5_backup_sidecar_refusal_never_creates_sidecar_or_unlinks_journal(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        base = Path(self.tmpdir.name)
+        orig_open = os.open
+
+        def assert_no_sidecar_open(
+            db_file: Path,
+            out_path: Path,
+            *,
+            expect_zero_creates: bool,
+            label: str,
+        ) -> None:
+            target = crm_mod.Target(path=str(db_file), explicit=True, path_ok_for_real=False)
+            journal_path = Path(f"{db_file}-journal")
+            sidecar_names = {f"{db_file.name}{s}" for s in ("-journal", "-wal", "-shm")}
+            opened: list[tuple[str, int]] = []
+            writer_conn: sqlite3.Connection | None = None
+            writer_adopted = [False]
+
+            def spy_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
+                path_str = os.fspath(path)
+                fd = orig_open(path_str, flags, *args, **kwargs)
+                opened.append((path_str, flags))
+                if (
+                    not writer_adopted[0]
+                    and (flags & os.O_CREAT)
+                    and journal_path.exists()
+                    and os.path.samefile(path_str, str(journal_path))
+                ):
+                    nonlocal writer_conn
+                    writer_adopted[0] = True
+                    writer_conn = sqlite3.connect(str(db_file), isolation_level=None)
+                    writer_conn.execute("PRAGMA journal_mode=DELETE")
+                    writer_conn.execute("BEGIN IMMEDIATE")
+                    writer_conn.execute(
+                        "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
+                        ("person", "Adopted Journal Writer", None, "2026-12-08T00:00:00Z"),
+                    )
+                return fd
+
+            try:
+                with mock.patch.object(crm_mod.os, "open", side_effect=spy_open):
+                    with self.assertRaises(crm_mod.CrmError) as ctx:
+                        crm_mod.handle_backup({"out": str(out_path)}, None, target)
+                self.assertEqual(ctx.exception.code, "refused", f"{label}: {ctx.exception}")
+                if writer_adopted[0]:
+                    self.fail(
+                        f"{label}: backup created the real journal path {journal_path} "
+                        f"(still exists={journal_path.exists()})"
+                    )
+                created = [p for p, flags in opened if flags & os.O_CREAT]
+                if expect_zero_creates:
+                    self.assertEqual(created, [], f"{label}: exact sidecar check should not create any file: {created}")
+                for opened_path, _flags in opened:
+                    self.assertNotEqual(
+                        os.path.basename(opened_path),
+                        out_path.name,
+                        f"{label}: must not open --out sidecar path: {opened_path}",
+                    )
+                    self.assertNotIn(
+                        os.path.basename(opened_path),
+                        sidecar_names,
+                        f"{label}: must not open real sidecar name: {opened_path}",
+                    )
+            finally:
+                if writer_conn is not None:
+                    try:
+                        writer_conn.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    writer_conn.close()
+
+        # 1. Exact sidecar names (and via parent symlink): refused with zero O_CREAT calls.
+        src_db = Path(self.db_path)
+        src_dir_link = base / "src_dir_link_nocreate"
+        os.symlink(str(src_db.parent), str(src_dir_link))
+        for label, sc_path in (
+            ("exact_journal", Path(f"{src_db}-journal")),
+            ("exact_wal", Path(f"{src_db}-wal")),
+            ("exact_shm", Path(f"{src_db}-shm")),
+            ("symlink_parent_journal", src_dir_link / f"{src_db.name}-journal"),
+        ):
+            assert_no_sidecar_open(src_db, sc_path, expect_zero_creates=True, label=label)
+
+        # 2. Digits-only case-variant sidecars on case-insensitive FS: probe only, never sidecar path.
+        digits_dir = base / "digits_nocreate"
+        digits_dir.mkdir()
+        digits_db = digits_dir / "1234"
+        self.init_db(db_path=str(digits_db))
+        case_probe = digits_dir / "case_probe"
+        case_probe.write_bytes(b"")
+        fs_case_insensitive = (digits_dir / "CASE_PROBE").exists() and os.path.samefile(
+            str(case_probe), str(digits_dir / "CASE_PROBE")
+        )
+        case_probe.unlink()
+        if fs_case_insensitive:
+            for label, name in (
+                ("digits_JOURNAL", "1234-JOURNAL"),
+                ("digits_Wal", "1234-Wal"),
+                ("digits_SHM", "1234-SHM"),
+            ):
+                assert_no_sidecar_open(digits_db, digits_dir / name, expect_zero_creates=False, label=label)
+            self.assertEqual(sorted(p.name for p in digits_dir.iterdir()), ["1234"])
+
+        # 3. NFD vs NFC Unicode-normalizing FS sidecars: probe only, never sidecar path.
+        uni_dir = base / "unicode_nocreate"
+        uni_dir.mkdir()
+        nfc_probe = uni_dir / "caf\u00e9_probe"
+        nfc_probe.write_bytes(b"")
+        nfd_probe = uni_dir / "cafe\u0301_probe"
+        fs_normalizes_unicode = nfd_probe.exists() and os.path.samefile(str(nfc_probe), str(nfd_probe))
+        nfc_probe.unlink()
+        if fs_normalizes_unicode:
+            cafe_db = uni_dir / "caf\u00e9.db"
+            self.init_db(db_path=str(cafe_db))
+            for label, suffix in (
+                ("nfd_journal", "-journal"),
+                ("nfd_wal", "-wal"),
+                ("nfd_shm", "-shm"),
+            ):
+                assert_no_sidecar_open(
+                    cafe_db, uni_dir / f"cafe\u0301.db{suffix}", expect_zero_creates=False, label=label
+                )
+            self.assertEqual(len(list(uni_dir.iterdir())), 1)
+
+        # 4. Active rollback-journal writer transaction: sidecar refusal preserves journal inode and commit.
+        live_dir = base / "live_writer_journal"
+        live_dir.mkdir()
+        live_db = live_dir / "live.db"
+        self.init_db(db_path=str(live_db))
+        live_journal = live_dir / "live.db-journal"
+        live_target = crm_mod.Target(path=str(live_db), explicit=True, path_ok_for_real=False)
+
+        wconn = sqlite3.connect(str(live_db), isolation_level=None)
+        try:
+            self.assertEqual(wconn.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower(), "delete")
+            wconn.execute("BEGIN IMMEDIATE")
+            wconn.execute(
+                "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
+                ("person", "Active Journal Writer", None, "2026-12-08T00:00:00Z"),
+            )
+            self.assertTrue(live_journal.exists(), "expected SQLite rollback journal during open transaction")
+            st_before = os.stat(live_journal)
+            self.assertGreater(st_before.st_size, 0)
+            journal_key_before = (st_before.st_dev, st_before.st_ino)
+
+            variants = [("live_exact_journal", live_journal)]
+            if fs_case_insensitive:
+                variants.append(("live_case_JOURNAL", live_dir / "live.db-JOURNAL"))
+            for label, sc_out in variants:
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    crm_mod.handle_backup({"out": str(sc_out)}, None, live_target)
+                self.assertEqual(ctx.exception.code, "refused", f"{label}: {ctx.exception}")
+                self.assertTrue(live_journal.exists(), f"{label}: writer journal was removed")
+                st_after = os.stat(live_journal)
+                self.assertEqual(
+                    (st_after.st_dev, st_after.st_ino),
+                    journal_key_before,
+                    f"{label}: writer journal inode changed",
+                )
+                self.assertGreater(st_after.st_size, 0, f"{label}: writer journal was truncated")
+
+            wconn.execute("COMMIT")
+        finally:
+            wconn.close()
+
+        self.assertEqual(sorted(p.name for p in live_dir.iterdir()), ["live.db"])
+        code, list_res, _ = self.run_crm("contact", "list", "--name", "Active Journal Writer", db_path=str(live_db))
+        self.assertEqual(code, 0, list_res)
+        self.assertEqual(len(list_res["data"]["contacts"]), 1)
+
     def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
         self.init_db()
         code, add_res, _ = self.run_crm(

@@ -503,16 +503,59 @@ def _precreate_real_file(db_path: str) -> Tuple[int, int]:
         os.close(fd)
 
 
-def _claimed_is_source_sidecar(created_key: Tuple[int, int], source_path: str) -> bool:
+def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out_base: str) -> bool:
+    for _ in range(5):
+        token = uuid.uuid4().hex[:16]
+        probe_path = os.path.join(src_dir, f"{sidecar_name}.{token}")
+        try:
+            fd = os.open(probe_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+        except FileExistsError:
+            continue
+        except OSError:
+            return False
+        probe_key: Optional[Tuple[int, int]] = None
+        try:
+            st = os.fstat(fd)
+            probe_key = (st.st_dev, st.st_ino)
+            os.close(fd)
+            fd = -1
+            try:
+                out_st = os.stat(os.path.join(out_dir, f"{out_base}.{token}"))
+            except OSError:
+                return False
+            return (out_st.st_dev, out_st.st_ino) == probe_key
+        finally:
+            if fd >= 0:
+                os.close(fd)
+            if probe_key is not None:
+                _unlink_if_same_file(probe_path, probe_key)
+    return False
+
+
+def _is_source_sidecar_path(out_path: str, source_path: str) -> bool:
+    out_dir = os.path.dirname(out_path)
+    out_base = os.path.basename(out_path)
+    if not out_base:
+        return False
+    out_real_dir = os.path.realpath(out_dir)
     src_candidates = {os.path.abspath(source_path), os.path.realpath(source_path)}
     for src in src_candidates:
-        for suffix in SOURCE_SIDECAR_SUFFIXES:
-            try:
-                st = os.stat(f"{src}{suffix}")
-            except OSError:
-                continue
-            if (st.st_dev, st.st_ino) == created_key:
-                return True
+        src_dir = os.path.dirname(src)
+        src_base = os.path.basename(src)
+        src_real_dir = os.path.realpath(src_dir)
+        try:
+            same_dir = os.path.samefile(out_dir, src_dir)
+        except OSError:
+            same_dir = False
+        if out_real_dir != src_real_dir and not same_dir:
+            continue
+        sidecars = tuple(f"{src_base}{suffix}" for suffix in SOURCE_SIDECAR_SUFFIXES)
+        if out_base in sidecars:
+            return True
+        if same_dir:
+            for sidecar_name in sidecars:
+                if _probe_sidecar_equivalent(src_dir, out_dir, sidecar_name, out_base):
+                    return True
     return False
 
 
@@ -2037,15 +2080,15 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
                 "refused",
                 f"Backup path for a real database must be outside the repository: {out_path}",
             )
+        if _is_source_sidecar_path(out_path, target.path):
+            raise CrmError(
+                "refused",
+                f"Refusing to write backup to source database sidecar path: {out_path}",
+            )
         claim_fd, created_key = _claim_backup_file(out_path)
         dst_conn: Optional[sqlite3.Connection] = None
         verify_conn: Optional[sqlite3.Connection] = None
         try:
-            if _claimed_is_source_sidecar(created_key, target.path):
-                raise CrmError(
-                    "refused",
-                    f"Refusing to write backup to source database sidecar path: {out_path}",
-                )
             if not _is_same_regular_file(out_path, created_key):
                 raise CrmError("db_error", f"Backup output path changed before write: {out_path}")
             dst_conn = connect_sqlite(out_path)
