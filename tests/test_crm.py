@@ -4106,6 +4106,279 @@ class CrmCliTest(unittest.TestCase):
             self.assertTrue(crm_mod.outside_repo(str(outside / "new" / "crm.db")))
             self.assertTrue(crm_mod.outside_repo(str(out_out_link / "crm.db")))
 
+    @unittest.skipUnless(sys.platform == "darwin", "macOS /.vol volfs paths are Darwin-only")
+    def test_r4_darwin_volfs_db_and_anchor_paths_refused(self) -> None:
+        if not os.path.isdir("/.vol"):
+            self.skipTest("/.vol is unavailable on this macOS host")
+
+        checkout = self._make_checkout_copy("r4_volfs_checkout")
+        data_dir = checkout / "data"
+        data_dir.mkdir(exist_ok=True)
+        outside = Path(self.tmpdir.name) / "r4_volfs_outside"
+        outside.mkdir()
+
+        data_st = os.stat(data_dir)
+        volfs_data = f"/.vol/{data_st.st_dev}/{data_st.st_ino}"
+        if not (os.path.isdir(volfs_data) and os.path.samefile(volfs_data, str(data_dir))):
+            self.skipTest(f"/.vol path did not resolve to directory: {volfs_data}")
+
+        # 1. init --mode real into /.vol/<dev>/<repo_data_ino>/volfs_real.db (and nested) -> refused.
+        for rel in ("volfs_real.db", "nested/volfs_real.db"):
+            code, err, _ = self.run_crm(
+                "init", "--mode", "real",
+                crm_bin=checkout / "crm", cwd=str(checkout), db_path=f"{volfs_data}/{rel}",
+            )
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err["error"]["code"], "refused")
+            self.assertFalse((data_dir / rel.split("/")[0]).exists())
+
+        # 2. Outside real DB works normally, and outside /.vol path is accepted (not blanket-banned).
+        real_db = outside / "real.db"
+        code, res, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, res)
+        out_st = os.stat(outside)
+        volfs_outside = f"/.vol/{out_st.st_dev}/{out_st.st_ino}"
+        code, ok_vol, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=f"{volfs_outside}/ok_volfs.db",
+        )
+        self.assertEqual(code, 0, ok_vol)
+        self.assertTrue((outside / "ok_volfs.db").exists())
+
+        # 3. Real DB copied into repo/data accessed via /.vol dir path -> refused, status path_ok=False.
+        copied_real = data_dir / "copied_real.db"
+        shutil.copy2(real_db, copied_real)
+        copied_bytes = copied_real.read_bytes()
+        dir_alias = f"{volfs_data}/copied_real.db"
+        code, err, _ = self.run_crm(
+            "contact", "list",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=dir_alias,
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(copied_real.read_bytes(), copied_bytes)
+
+        code, st, _ = self.run_crm(
+            "status",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=dir_alias,
+        )
+        self.assertEqual(code, 0, st)
+        self.assertEqual(st["mode"], "real")
+        self.assertFalse(st["data"]["path_ok"])
+
+        # Direct file-inode volfs path is also classified inside-repo by outside_repo() and rejected by CLI.
+        copied_st = os.stat(copied_real)
+        file_alias = f"/.vol/{copied_st.st_dev}/{copied_st.st_ino}"
+        crm_mod = self._load_crm_module()
+        with mock.patch.object(crm_mod, "SCRIPT_DIR", checkout.resolve()):
+            self.assertFalse(crm_mod.outside_repo(file_alias))
+        code, err, _ = self.run_crm(
+            "contact", "list",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=file_alias,
+        )
+        self.assertEqual(code, 1, err)
+        self.assertIn(err["error"]["code"], ("refused", "db_error"))
+        self.assertEqual(copied_real.read_bytes(), copied_bytes)
+
+        # 4. Anchor path via /.vol/<dev>/<repo_data_ino>/... for a real DB -> refused (new and existing).
+        volfs_anchor_new = f"{volfs_data}/volfs.anchor"
+        code, err, _ = self.run_crm(
+            "verify-audit", "--anchor-file", volfs_anchor_new, "--anchor-new",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertNotIn("details", err["error"])
+        self.assertFalse((data_dir / "volfs.anchor").exists())
+
+        existing_anchor = data_dir / "existing_volfs.anchor"
+        existing_anchor.write_bytes(b"placeholder\n")
+        code, err, _ = self.run_crm(
+            "verify-audit", "--anchor-file", f"{volfs_data}/existing_volfs.anchor",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertNotIn("details", err["error"])
+        self.assertEqual(existing_anchor.read_bytes(), b"placeholder\n")
+
+    def test_r4_post_open_toctou_recheck_refuses_without_writing(self) -> None:
+        crm_mod = self._load_crm_module()
+        checkout = self._make_checkout_copy("r4_toctou_checkout")
+        outside = Path(self.tmpdir.name) / "r4_toctou_outside"
+        outside.mkdir()
+        real_db = outside / "recheck.db"
+
+        code, res, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, res)
+        before_bytes = real_db.read_bytes()
+        real_connect = crm_mod.connect_sqlite
+        target = crm_mod.Target(path=str(real_db), explicit=True, path_ok_for_real=True)
+
+        with mock.patch.object(crm_mod, "SCRIPT_DIR", checkout.resolve()):
+            # 1. Inode swap right after connect -> refused, nothing written.
+            replacement = outside / "replacement.db"
+            shutil.copy2(real_db, replacement)
+            replacement_bytes = replacement.read_bytes()
+
+            def connect_then_swap(path: str) -> sqlite3.Connection:
+                conn = real_connect(path)
+                os.replace(str(replacement), path)
+                return conn
+
+            with mock.patch.object(crm_mod, "connect_sqlite", side_effect=connect_then_swap):
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    with crm_mod.open_db(target, write=True) as (conn, _info):
+                        conn.execute(
+                            "INSERT INTO contacts (kind, name, email, created_at) "
+                            "VALUES ('person', 'Should Not Commit', NULL, '2026-01-01T00:00:00Z')"
+                        )
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertEqual(real_db.read_bytes(), replacement_bytes)
+
+            # 2. Hardlink added right after connect -> refused, nothing written.
+            hl_path = outside / "recheck_hl.db"
+
+            def connect_then_hardlink(path: str) -> sqlite3.Connection:
+                conn = real_connect(path)
+                os.link(path, str(hl_path))
+                return conn
+
+            try:
+                with mock.patch.object(crm_mod, "connect_sqlite", side_effect=connect_then_hardlink):
+                    with self.assertRaises(crm_mod.CrmError) as ctx:
+                        with crm_mod.open_db(target, write=True) as (conn, _info):
+                            conn.execute(
+                                "INSERT INTO contacts (kind, name, email, created_at) "
+                                "VALUES ('person', 'Should Not Commit', NULL, '2026-01-01T00:00:00Z')"
+                            )
+                self.assertEqual(ctx.exception.code, "refused")
+                self.assertEqual(real_db.read_bytes(), before_bytes)
+            finally:
+                if hl_path.exists():
+                    hl_path.unlink()
+
+            # 3. outside_repo flips to False after connect -> refused, nothing written.
+            flipped = {"val": True}
+
+            def connect_then_flip(path: str) -> sqlite3.Connection:
+                conn = real_connect(path)
+                flipped["val"] = False
+                return conn
+
+            with mock.patch.object(crm_mod, "connect_sqlite", side_effect=connect_then_flip):
+                with mock.patch.object(crm_mod, "outside_repo", side_effect=lambda _p: flipped["val"]):
+                    with self.assertRaises(crm_mod.CrmError) as ctx:
+                        with crm_mod.open_db(target, write=True) as (conn, _info):
+                            conn.execute(
+                                "INSERT INTO contacts (kind, name, email, created_at) "
+                                "VALUES ('person', 'Should Not Commit', NULL, '2026-01-01T00:00:00Z')"
+                            )
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertEqual(real_db.read_bytes(), before_bytes)
+
+            # 4. Leaf symlink at path (O_NOFOLLOW fails) -> refused even if Target.path_ok_for_real was True.
+            leaf_sym = outside / "leaf_sym.db"
+            os.symlink(str(real_db), str(leaf_sym))
+            sym_target = crm_mod.Target(path=str(leaf_sym), explicit=True, path_ok_for_real=True)
+            with self.assertRaises(crm_mod.CrmError) as ctx:
+                with crm_mod.open_db(sym_target, write=True) as (conn, _info):
+                    conn.execute(
+                        "INSERT INTO contacts (kind, name, email, created_at) "
+                        "VALUES ('person', 'Should Not Commit', NULL, '2026-01-01T00:00:00Z')"
+                    )
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertEqual(real_db.read_bytes(), before_bytes)
+
+            # 5. handle_init on existing real DB also runs post-open re-check.
+            flipped["val"] = True
+            with mock.patch.object(crm_mod, "connect_sqlite", side_effect=connect_then_flip):
+                with mock.patch.object(crm_mod, "outside_repo", side_effect=lambda _p: flipped["val"]):
+                    with self.assertRaises(crm_mod.CrmError) as ctx:
+                        crm_mod.handle_init({}, None, target)
+            self.assertEqual(ctx.exception.code, "refused")
+
+            # 6. handle_init --mode real on new DB refuses and unlinks empty file if outside_repo flips post-open.
+            new_real = outside / "new_flip.db"
+            new_target = crm_mod.Target(path=str(new_real), explicit=True, path_ok_for_real=True)
+            flipped["val"] = True
+            with mock.patch.object(crm_mod, "connect_sqlite", side_effect=connect_then_flip):
+                with mock.patch.object(crm_mod, "outside_repo", side_effect=lambda _p: flipped["val"]):
+                    with self.assertRaises(crm_mod.CrmError) as ctx:
+                        crm_mod.handle_init({"mode": "real"}, None, new_target)
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertFalse(new_real.exists())
+
+    def test_r4_real_init_cleanup_guards_concurrent_file(self) -> None:
+        crm_mod = self._load_crm_module()
+        checkout = self._make_checkout_copy("r4_cleanup_checkout")
+        outside = Path(self.tmpdir.name) / "r4_cleanup_outside"
+        outside.mkdir()
+        real_connect = crm_mod.connect_sqlite
+        seed = json.loads((checkout / "demo.json").read_text(encoding="utf-8"))
+
+        with mock.patch.object(crm_mod, "SCRIPT_DIR", checkout.resolve()):
+            # 1. Concurrent writer seeds the pre-created 0-byte file before BEGIN IMMEDIATE ->
+            #    real init returns refused and MUST NOT unlink the concurrent DB.
+            raced_db = outside / "raced_demo.db"
+            raced_target = crm_mod.Target(path=str(raced_db), explicit=True, path_ok_for_real=True)
+            concurrent_bytes: dict[str, bytes] = {}
+
+            def seed_concurrently_then_connect(path: str) -> sqlite3.Connection:
+                other = real_connect(path)
+                try:
+                    other.execute("BEGIN IMMEDIATE")
+                    crm_mod.create_schema(other, "demo", "1" * 32)
+                    crm_mod.insert_seed_rows(other, seed)
+                    other.execute("COMMIT")
+                finally:
+                    other.close()
+                concurrent_bytes["data"] = Path(path).read_bytes()
+                return real_connect(path)
+
+            with mock.patch.object(crm_mod, "connect_sqlite", side_effect=seed_concurrently_then_connect):
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    crm_mod.handle_init({"mode": "real"}, None, raced_target)
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertTrue(raced_db.exists(), "real init cleanup unlinked another process's populated DB")
+            self.assertEqual(raced_db.read_bytes(), concurrent_bytes["data"])
+
+            # 2. Concurrent process replaces our pre-created 0-byte file with a different 0-byte file
+            #    (different inode) -> refused and MUST NOT unlink the replacement file.
+            swapped_db = outside / "swapped_zero.db"
+            swapped_target = crm_mod.Target(path=str(swapped_db), explicit=True, path_ok_for_real=True)
+            replacement_key: dict[str, tuple[int, int]] = {}
+
+            def swap_zero_file_then_connect(path: str) -> sqlite3.Connection:
+                other_zero = outside / "other_zero.db"
+                other_zero.write_bytes(b"")
+                st = os.stat(other_zero)
+                replacement_key["key"] = (st.st_dev, st.st_ino)
+                os.replace(str(other_zero), path)
+                return real_connect(path)
+
+            with mock.patch.object(crm_mod, "connect_sqlite", side_effect=swap_zero_file_then_connect):
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    crm_mod.handle_init({"mode": "real"}, None, swapped_target)
+            self.assertEqual(ctx.exception.code, "refused")
+            self.assertTrue(swapped_db.exists(), "real init cleanup unlinked a different 0-byte inode")
+            st_after = os.stat(swapped_db)
+            self.assertEqual((st_after.st_dev, st_after.st_ino), replacement_key["key"])
+
+            # 3. Genuine failure during create_schema on our own still-0-byte file -> unlinked cleanly.
+            failed_db = outside / "failed_own.db"
+            failed_target = crm_mod.Target(path=str(failed_db), explicit=True, path_ok_for_real=True)
+            with mock.patch.object(crm_mod, "create_schema", side_effect=RuntimeError("boom")):
+                with self.assertRaises(RuntimeError):
+                    crm_mod.handle_init({"mode": "real"}, None, failed_target)
+            self.assertFalse(failed_db.exists(), "real init cleanup left behind its own 0-byte file")
+
 
 if __name__ == "__main__":
     unittest.main()
