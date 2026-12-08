@@ -1117,6 +1117,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(res["data"]["followups"])
         self.assertIsNone(res["data"]["audit_entries"])
         self.assertIsNone(res["data"]["expect_mode_ok"])
+        self.assertIsNone(res["data"]["path_ok"])
         self.assertFalse(os.path.exists(self.db_path))
 
         # Absent file with AGENT_CRM_EXPECT_MODE=demo still returns expect_mode_ok=null (not false).
@@ -1151,6 +1152,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res["data"]["followups"], len(seed["followups"]))
         self.assertEqual(res["data"]["audit_entries"], 0)
         self.assertTrue(res["data"]["expect_mode_ok"])
+        self.assertTrue(res["data"]["path_ok"])
 
         # status is exempt from AGENT_CRM_EXPECT_MODE refusal and reports expect_mode_ok.
         # Empty AGENT_CRM_EXPECT_MODE counts as unset.
@@ -1226,6 +1228,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertIsNone(res["data"]["head_hash"])
         self.assertIsNone(res["data"]["contacts"])
         self.assertIsNone(res["data"]["expect_mode_ok"])
+        self.assertIsNone(res["data"]["path_ok"])
         self.assertEqual(Path(foreign_db).read_bytes(), foreign_bytes)
 
     def test_legacy_v1_refused_then_rebuilt_by_reset(self) -> None:
@@ -1318,6 +1321,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(st["data"]["kind"], "current")
         self.assertEqual(st["data"]["mode"], "real")
         self.assertEqual(st["data"]["db_id"], real_id)
+        self.assertTrue(st["data"]["path_ok"])
 
     def test_crm_meta_triggers_block_second_row_update_delete(self) -> None:
         self.init_db()
@@ -1363,7 +1367,7 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(code, 0, f"{label} status failed: {st}")
             self.assertEqual(st["data"]["kind"], expected_kind, f"{label}: {st}")
             if expected_kind == "damaged":
-                for field in ("mode", "schema_version", "db_id", "head_hash", "contacts", "notes", "followups", "audit_entries", "expect_mode_ok"):
+                for field in ("mode", "schema_version", "db_id", "head_hash", "contacts", "notes", "followups", "audit_entries", "expect_mode_ok", "path_ok"):
                     self.assertIsNone(st["data"][field], f"{label}: expected {field}=None, got {st['data']}")
             elif expected_kind == "newer":
                 self.assertIsNotNone(st["data"]["mode"], f"{label}: {st}")
@@ -3522,6 +3526,585 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(cli_res["data"]["bad_count"], 0)
         self.assertLess(inproc_s, 2.0, f"in-process 10k verify took {inproc_s:.4f}s >= 2.0s")
         self.assertLess(cli_s, 2.0, f"CLI verify-audit 10k took {cli_s:.4f}s >= 2.0s")
+
+    def _make_checkout_copy(self, name: str = "checkout", include_demo: bool = True) -> Path:
+        checkout = Path(self.tmpdir.name) / name
+        checkout.mkdir()
+        shutil.copy2(CRM_BIN, checkout / "crm")
+        (checkout / "crm").chmod(0o755)
+        if include_demo:
+            shutil.copy2(DEMO_JSON, checkout / "demo.json")
+        return checkout
+
+    def test_r4_init_real_empty_schema_file_modes_and_readme_loop(self) -> None:
+        checkout = self._make_checkout_copy("r4_loop_checkout", include_demo=False)
+        outside = Path(self.tmpdir.name) / "r4_outside"
+        outside.mkdir(mode=0o755)
+        outside_mode_before = os.stat(outside).st_mode & 0o777
+        real_db = outside / "new_parent" / "nested" / "real.db"
+
+        prev_umask = os.umask(0o022)
+        try:
+            code, res, _ = self.run_crm(
+                "init", "--mode", "real",
+                crm_bin=checkout / "crm",
+                cwd=str(checkout),
+                db_path=str(real_db),
+            )
+        finally:
+            os.umask(prev_umask)
+
+        self.assertEqual(code, 0, res)
+        self.assertTrue(res["ok"])
+        self.assertEqual(res["command"], "init")
+        self.assertEqual(res["mode"], "real")
+        self.assertEqual(
+            res["data"],
+            {
+                "db_path": os.path.abspath(str(real_db)),
+                "created": True,
+                "contacts": 0,
+                "notes": 0,
+                "followups": 0,
+                "audit_entries": 0,
+            },
+        )
+        # File mode 0600, newly created parent dirs 0700, pre-existing parent unchanged.
+        self.assertEqual(os.stat(real_db).st_mode & 0o777, 0o600)
+        self.assertEqual(os.stat(outside / "new_parent").st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(outside / "new_parent" / "nested").st_mode & 0o777, 0o700)
+        self.assertEqual(os.stat(outside).st_mode & 0o777, outside_mode_before)
+
+        # status reports mode='real', path_ok=True, counts=0.
+        code, st, _ = self.run_crm(
+            "status", crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, st)
+        self.assertEqual(st["mode"], "real")
+        self.assertEqual(st["data"]["kind"], "current")
+        self.assertEqual(st["data"]["mode"], "real")
+        self.assertEqual(st["data"]["schema_version"], 3)
+        self.assertTrue(st["data"]["path_ok"])
+        self.assertTrue(st["data"]["expect_mode_ok"])
+        self.assertEqual(st["data"]["contacts"], 0)
+
+        # Idempotent plain init and init --mode real keep mode='real'; init --mode demo refused.
+        for argv in (("init",), ("init", "--mode", "real")):
+            code, r_idemp, _ = self.run_crm(
+                *argv, crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+            )
+            self.assertEqual(code, 0, f"argv={argv}: {r_idemp}")
+            self.assertEqual(r_idemp["mode"], "real")
+            self.assertFalse(r_idemp["data"]["created"])
+
+        before_bytes = real_db.read_bytes()
+        code, err_demo, _ = self.run_crm(
+            "init", "--mode", "demo",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(err_demo["error"]["code"], "refused")
+        self.assertEqual(real_db.read_bytes(), before_bytes)
+
+        # Run the README loop against the real DB with AGENT_CRM_EXPECT_MODE=real.
+        env = {"AGENT_CRM_ACTOR": "outreach-agent", "AGENT_CRM_EXPECT_MODE": "real"}
+        code, c_res, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Ada Lovelace", "--email", "ada@example.com",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, c_res)
+        self.assertEqual(c_res["mode"], "real")
+        cid = c_res["data"]["contact"]["id"]
+        self.assertEqual(cid, 1)
+
+        code, n_res, _ = self.run_crm(
+            "note", "add", "--contact", str(cid), "--channel", "email", "--body", "Sent scope.",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, n_res)
+        self.assertEqual(n_res["mode"], "real")
+
+        code, f_res, _ = self.run_crm(
+            "followup", "add", "--contact", str(cid), "--summary", "Review reply", "--due", "2026-01-01",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, f_res)
+        self.assertEqual(f_res["mode"], "real")
+        fid = f_res["data"]["followup"]["id"]
+
+        code, due_res, _ = self.run_crm(
+            "followup", "due",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, due_res)
+        self.assertEqual(due_res["mode"], "real")
+        self.assertEqual([item["id"] for item in due_res["data"]["followups"]], [fid])
+
+        code, show_res, _ = self.run_crm(
+            "contact", "show", str(cid),
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, show_res)
+        self.assertEqual(show_res["mode"], "real")
+        self.assertEqual(len(show_res["data"]["notes"]), 1)
+        self.assertEqual(len(show_res["data"]["followups"]), 1)
+
+        code, cl_res, _ = self.run_crm(
+            "followup", "close", str(fid), "--actor", "triage-agent",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, cl_res)
+        self.assertEqual(cl_res["mode"], "real")
+
+        code, au_res, _ = self.run_crm(
+            "audit",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, au_res)
+        self.assertEqual(au_res["mode"], "real")
+        self.assertEqual(len(au_res["data"]["entries"]), 4)
+
+        anchor_out = outside / "real.anchor"
+        code, va_res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(anchor_out), "--anchor-new",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db), env_extra=env,
+        )
+        self.assertEqual(code, 0, va_res)
+        self.assertEqual(va_res["mode"], "real")
+        self.assertEqual(va_res["data"]["entries"], 4)
+        self.assertTrue(anchor_out.exists())
+
+    def test_r4_init_real_refusals_env_zero_byte_demo_and_expect_mode(self) -> None:
+        checkout = self._make_checkout_copy("r4_refuse_checkout")
+        outside = Path(self.tmpdir.name) / "r4_refuse_outside"
+        outside.mkdir()
+
+        # 1. Unset or empty AGENT_CRM_DB -> refused, no data/crm.db created.
+        for db_env in (None, ""):
+            code, err, _ = self.run_crm(
+                "init", "--mode", "real",
+                crm_bin=checkout / "crm", cwd=str(checkout),
+                env_extra={"AGENT_CRM_DB": db_env},
+            )
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err["error"]["code"], "refused")
+            self.assertFalse((checkout / "data" / "crm.db").exists())
+
+        # 2. Relative AGENT_CRM_DB (even from an outside CWD) -> refused, no file created.
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(outside),
+            env_extra={"AGENT_CRM_DB": "rel_real.db"},
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertFalse((outside / "rel_real.db").exists())
+
+        # 3. Existing zero-byte file -> refused with hint to remove, file stays 0 bytes.
+        zero_db = outside / "zero.db"
+        zero_db.write_bytes(b"")
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(zero_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertIn("remove", err["error"]["message"].lower())
+        self.assertTrue(zero_db.exists())
+        self.assertEqual(zero_db.read_bytes(), b"")
+
+        # Demo init on a zero-byte file stays unchanged (succeeds).
+        code, demo_z, _ = self.run_crm(
+            "init", crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(zero_db),
+        )
+        self.assertEqual(code, 0, demo_z)
+        self.assertEqual(demo_z["mode"], "demo")
+        self.assertTrue(demo_z["data"]["created"])
+
+        # 4. Existing demo DB with init --mode real -> refused, bytes unchanged.
+        demo_bytes = zero_db.read_bytes()
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(zero_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(zero_db.read_bytes(), demo_bytes)
+
+        # 5. Dangling symlink outside repo -> refused, target not created.
+        dangling_target = outside / "dangling_target.db"
+        dangling_link = outside / "dangling_link.db"
+        os.symlink(str(dangling_target), str(dangling_link))
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(dangling_link),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertFalse(dangling_target.exists())
+
+        # 6. AGENT_CRM_EXPECT_MODE=demo on init --mode real -> refused, no dir/file created.
+        expect_db = outside / "expect_dir" / "real.db"
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(expect_db),
+            env_extra={"AGENT_CRM_EXPECT_MODE": "demo"},
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertFalse((outside / "expect_dir").exists())
+
+        # 7. Precedence: invalid --mode returns invalid_args (exit 2), directory returns db_error.
+        code, err, _ = self.run_crm(
+            "init", "--mode", "staging",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(outside / "bad_mode.db"),
+        )
+        self.assertEqual(code, 2, err)
+        self.assertEqual(err["error"]["code"], "invalid_args")
+
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(outside),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "db_error")
+
+    def test_r4_in_repo_case_variant_symlink_and_hardlink_refused(self) -> None:
+        checkout = self._make_checkout_copy("r4_paths_checkout")
+        outside = Path(self.tmpdir.name) / "r4_paths_outside"
+        outside.mkdir()
+        real_db = outside / "real.db"
+
+        code, res, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, res)
+        real_bytes = real_db.read_bytes()
+
+        # 1. Direct path inside repo (and nested non-existent dir) -> refused, nothing created.
+        in_repo_new = checkout / "sub" / "real.db"
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(in_repo_new),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertFalse((checkout / "sub").exists())
+
+        # Double-slash path inside repo -> refused.
+        dbl_in_repo = "/" + os.path.realpath(str(checkout / "dbl_real.db"))
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=dbl_in_repo,
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertFalse((checkout / "dbl_real.db").exists())
+
+        # 2. Case-variant path inside repo (on case-insensitive volume).
+        real_checkout = Path(os.path.realpath(str(checkout)))
+        case_checkout = real_checkout.parent / real_checkout.name.swapcase()
+        if case_checkout.exists() and os.path.samefile(str(case_checkout), str(real_checkout)):
+            case_new = case_checkout / "case_real.db"
+            code, err, _ = self.run_crm(
+                "init", "--mode", "real",
+                crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(case_new),
+            )
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err["error"]["code"], "refused")
+            self.assertFalse((checkout / "case_real.db").exists())
+
+        # 3. In-repo symlink to outside real DB + in-repo directory symlink -> refused; status path_ok=False.
+        in_repo_link = checkout / "link_real.db"
+        os.symlink(str(real_db), str(in_repo_link))
+        code, err, _ = self.run_crm(
+            "contact", "list",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(in_repo_link),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(real_db.read_bytes(), real_bytes)
+
+        code, st, _ = self.run_crm(
+            "status",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(in_repo_link),
+        )
+        self.assertEqual(code, 0, st)
+        self.assertEqual(st["mode"], "real")
+        self.assertFalse(st["data"]["path_ok"])
+
+        in_repo_dir_link = checkout / "link_outside_dir"
+        os.symlink(str(outside), str(in_repo_dir_link))
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(in_repo_dir_link / "via_dir_link.db"),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertFalse((outside / "via_dir_link.db").exists())
+
+        # Outside symlink pointing inside repo (dangling) -> refused.
+        out_to_repo_link = outside / "escape_into_repo.db"
+        os.symlink(str(checkout / "escaped.db"), str(out_to_repo_link))
+        code, err, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(out_to_repo_link),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertFalse((checkout / "escaped.db").exists())
+
+        # 4. Relative AGENT_CRM_DB to existing outside real DB -> refused; status path_ok=False.
+        code, err, _ = self.run_crm(
+            "contact", "list",
+            crm_bin=checkout / "crm", cwd=str(outside),
+            env_extra={"AGENT_CRM_DB": "real.db"},
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(real_db.read_bytes(), real_bytes)
+
+        code, st, _ = self.run_crm(
+            "status",
+            crm_bin=checkout / "crm", cwd=str(outside),
+            env_extra={"AGENT_CRM_DB": "real.db"},
+        )
+        self.assertEqual(code, 0, st)
+        self.assertEqual(st["mode"], "real")
+        self.assertFalse(st["data"]["path_ok"])
+
+        # 5. Hardlinked real DB (st_nlink == 2) -> refused even at outside path; status path_ok=False.
+        hl_db = outside / "real_hardlink.db"
+        os.link(str(real_db), str(hl_db))
+        try:
+            code, err, _ = self.run_crm(
+                "contact", "list",
+                crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+            )
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err["error"]["code"], "refused")
+            self.assertEqual(real_db.read_bytes(), real_bytes)
+
+            code, err_init, _ = self.run_crm(
+                "init",
+                crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+            )
+            self.assertEqual(code, 1, err_init)
+            self.assertEqual(err_init["error"]["code"], "refused")
+
+            code, st, _ = self.run_crm(
+                "status",
+                crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+            )
+            self.assertEqual(code, 0, st)
+            self.assertEqual(st["mode"], "real")
+            self.assertFalse(st["data"]["path_ok"])
+        finally:
+            hl_db.unlink()
+
+    def test_r4_real_db_copied_into_data_refused_for_all_commands_except_status(self) -> None:
+        crm_mod = self._load_crm_module()
+        checkout = self._make_checkout_copy("r4_data_copy_checkout")
+        outside = Path(self.tmpdir.name) / "r4_data_copy_outside"
+        outside.mkdir()
+        real_db = outside / "real.db"
+
+        code, res, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, res)
+        code, c_res, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Real Person", "--actor", "ops",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, c_res)
+        cid = c_res["data"]["contact"]["id"]
+        code, f_res, _ = self.run_crm(
+            "followup", "add", "--contact", str(cid), "--summary", "Follow up", "--due", "2026-12-01", "--actor", "ops",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, f_res)
+        fid = f_res["data"]["followup"]["id"]
+
+        # Copy real DB into <checkout>/data/crm.db and run with AGENT_CRM_DB unset.
+        (checkout / "data").mkdir()
+        copied_db = checkout / "data" / "crm.db"
+        shutil.copy2(real_db, copied_db)
+        before_bytes = copied_db.read_bytes()
+
+        # Build valid CLI invocations for every command in crm.COMMANDS.
+        out_anchor = outside / "copied.anchor"
+        cmd_invocations: dict[tuple[str, ...], list[list[str]]] = {
+            ("init",): [["init"], ["init", "--mode", "real"], ["init", "--mode", "demo"]],
+            ("status",): [["status"]],
+            ("reset",): [["reset", "--yes", "--actor", "ops"]],
+            ("contact", "add"): [["contact", "add", "--kind", "person", "--name", "X", "--actor", "ops"]],
+            ("contact", "list"): [["contact", "list"]],
+            ("contact", "show"): [["contact", "show", str(cid)], ["contact", "show", "9999"]],
+            ("note", "add"): [["note", "add", "--contact", str(cid), "--body", "Hi", "--actor", "ops"]],
+            ("followup", "add"): [[
+                "followup", "add", "--contact", str(cid), "--summary", "S", "--due", "2026-12-01", "--actor", "ops",
+            ]],
+            ("followup", "due"): [["followup", "due"]],
+            ("followup", "close"): [["followup", "close", str(fid), "--actor", "ops"]],
+            ("audit",): [["audit"]],
+            ("verify-audit",): [["verify-audit"], ["verify-audit", "--anchor-file", str(out_anchor), "--anchor-new"]],
+        }
+        self.assertEqual(
+            set(cmd_invocations.keys()),
+            set(crm_mod.COMMANDS.keys()),
+            "Test invocation table must cover every command in crm.COMMANDS",
+        )
+
+        for cmd_key in crm_mod.COMMANDS:
+            for argv in cmd_invocations[cmd_key]:
+                code, payload, _ = self.run_crm(
+                    *argv,
+                    crm_bin=checkout / "crm",
+                    cwd=str(checkout),
+                    env_extra={"AGENT_CRM_DB": None},
+                )
+                if cmd_key == ("status",):
+                    self.assertEqual(code, 0, f"status failed on copied real DB: {payload}")
+                    self.assertTrue(payload["ok"])
+                    self.assertEqual(payload["mode"], "real")
+                    self.assertEqual(payload["data"]["kind"], "current")
+                    self.assertFalse(payload["data"]["path_ok"])
+                else:
+                    self.assertEqual(code, 1, f"expected refusal for {argv}, got {code}: {payload}")
+                    self.assertFalse(payload["ok"])
+                    self.assertEqual(payload["error"]["code"], "refused", f"argv={argv}: {payload}")
+                self.assertEqual(copied_db.read_bytes(), before_bytes, f"bytes changed for argv={argv}")
+                self.assertFalse(out_anchor.exists(), f"anchor created during refused argv={argv}")
+
+    def test_r4_verify_audit_anchor_outside_repo_rule_for_real_db(self) -> None:
+        checkout = self._make_checkout_copy("r4_anchor_checkout")
+        outside = Path(self.tmpdir.name) / "r4_anchor_outside"
+        outside.mkdir()
+        real_db = outside / "real.db"
+
+        code, res, _ = self.run_crm(
+            "init", "--mode", "real",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, res)
+        code, st, _ = self.run_crm(
+            "status", crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, st)
+        db_id = st["data"]["db_id"]
+        gen = st["data"]["head_hash"]
+
+        # 1. New anchor inside repo (--anchor-new) -> refused, no file created, no error.details.
+        in_repo_new = checkout / "in_repo.anchor"
+        code, err, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(in_repo_new), "--anchor-new",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertNotIn("details", err["error"])
+        self.assertFalse(in_repo_new.exists())
+
+        # 2. Existing anchor inside repo -> refused, bytes unchanged.
+        in_repo_existing = checkout / "existing.anchor"
+        existing_bytes = f"{db_id}:0:{gen}:0:0\n".encode("utf-8")
+        in_repo_existing.write_bytes(existing_bytes)
+        code, err, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(in_repo_existing),
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertNotIn("details", err["error"])
+        self.assertEqual(in_repo_existing.read_bytes(), existing_bytes)
+
+        # 3. Relative anchor path from inside repo -> refused.
+        code, err, _ = self.run_crm(
+            "verify-audit", "--anchor-file", "existing.anchor",
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+
+        # 4. In-repo symlink to outside anchor -> refused, outside anchor untouched.
+        out_anchor = outside / "real.anchor"
+        out_anchor.write_bytes(existing_bytes)
+        in_repo_link = checkout / "anchor_link.anchor"
+        os.symlink(str(out_anchor), str(in_repo_link))
+        code, err, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(in_repo_link),
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(out_anchor.read_bytes(), existing_bytes)
+
+        # 5. Case-variant anchor path inside repo (on case-insensitive volume) -> refused.
+        real_checkout = Path(os.path.realpath(str(checkout)))
+        case_checkout = real_checkout.parent / real_checkout.name.swapcase()
+        if case_checkout.exists() and os.path.samefile(str(case_checkout), str(real_checkout)):
+            code, err, _ = self.run_crm(
+                "verify-audit", "--anchor-file", str(case_checkout / "case.anchor"), "--anchor-new",
+                crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+            )
+            self.assertEqual(code, 1, err)
+            self.assertEqual(err["error"]["code"], "refused")
+            self.assertFalse((checkout / "case.anchor").exists())
+
+        # 6. Outside anchor succeeds for real DB.
+        code, ok_res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(out_anchor),
+            crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
+        )
+        self.assertEqual(code, 0, ok_res)
+        self.assertEqual(ok_res["mode"], "real")
+
+        # 7. Demo DB still allows an anchor file inside the repo.
+        demo_db = checkout / "data" / "crm.db"
+        code, d_init, _ = self.run_crm(
+            "init", crm_bin=checkout / "crm", cwd=str(checkout), env_extra={"AGENT_CRM_DB": None},
+        )
+        self.assertEqual(code, 0, d_init)
+        demo_anchor = checkout / "demo_in_repo.anchor"
+        code, d_va, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(demo_anchor), "--anchor-new",
+            crm_bin=checkout / "crm", cwd=str(checkout), env_extra={"AGENT_CRM_DB": None},
+        )
+        self.assertEqual(code, 0, d_va)
+        self.assertTrue(demo_anchor.exists())
+        self.assertTrue(demo_db.exists())
+
+    def test_r4_outside_repo_helper_edge_cases(self) -> None:
+        crm_mod = self._load_crm_module()
+        repo = Path(self.tmpdir.name) / "repo_dir"
+        repo.mkdir()
+        sibling_prefix = Path(self.tmpdir.name) / "repo_dir_other"
+        sibling_prefix.mkdir()
+        outside = Path(self.tmpdir.name) / "outside_dir"
+        outside.mkdir()
+
+        in_link = repo / "link_out"
+        os.symlink(str(outside), str(in_link))
+        out_link = outside / "link_in"
+        os.symlink(str(repo), str(out_link))
+        out_out_link = outside / "link_sibling"
+        os.symlink(str(sibling_prefix), str(out_out_link))
+
+        with mock.patch.object(crm_mod, "SCRIPT_DIR", repo.resolve()):
+            self.assertFalse(crm_mod.outside_repo(""))
+            self.assertFalse(crm_mod.outside_repo("relative/crm.db"))
+            self.assertFalse(crm_mod.outside_repo("/tmp/bad\x00path"))
+            self.assertFalse(crm_mod.outside_repo(str(repo)))
+            self.assertFalse(crm_mod.outside_repo(str(repo / "data" / "crm.db")))
+            self.assertFalse(crm_mod.outside_repo(str(repo / "nonexistent" / "deep" / "crm.db")))
+            self.assertFalse(crm_mod.outside_repo(str(in_link / "crm.db")))
+            self.assertFalse(crm_mod.outside_repo(str(out_link / "nonexistent" / "crm.db")))
+            self.assertTrue(crm_mod.outside_repo(str(sibling_prefix / "crm.db")))
+            self.assertTrue(crm_mod.outside_repo(str(outside / "new" / "crm.db")))
+            self.assertTrue(crm_mod.outside_repo(str(out_out_link / "crm.db")))
 
 
 if __name__ == "__main__":
