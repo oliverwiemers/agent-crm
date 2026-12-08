@@ -4736,6 +4736,13 @@ class CrmCliTest(unittest.TestCase):
         dangling_deep_target = base / "no_such_dir" / "deep.db"
         dangling_deep = base / "dangling_deep.db"
         os.symlink(str(dangling_deep_target), str(dangling_deep))
+        src_dir_link = base / "src_dir_link"
+        os.symlink(str(Path(self.db_path).parent), str(src_dir_link))
+        src_name = Path(self.db_path).name
+        src_journal = Path(self.db_path + "-journal")
+        src_wal = Path(self.db_path + "-wal")
+        src_shm = Path(self.db_path + "-shm")
+        src_wal_via_link = src_dir_link / (src_name + "-wal")
         src_bytes = Path(self.db_path).read_bytes()
 
         for label, target_path in [
@@ -4746,6 +4753,10 @@ class CrmCliTest(unittest.TestCase):
             ("dangling_link", dangling_link),
             ("dangling_deep", dangling_deep),
             ("self_db", Path(self.db_path)),
+            ("source_journal", src_journal),
+            ("source_wal", src_wal),
+            ("source_shm", src_shm),
+            ("source_wal_via_parent_symlink", src_wal_via_link),
         ]:
             code, err, _ = self.run_crm("backup", "--out", str(target_path))
             self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
@@ -4758,7 +4769,14 @@ class CrmCliTest(unittest.TestCase):
         self.assertTrue(os.path.islink(link_to_existing))
         self.assertTrue(os.path.islink(dangling_link) and not dangling_target.exists())
         self.assertTrue(os.path.islink(dangling_deep) and not dangling_deep_target.exists())
+        self.assertFalse(src_journal.exists())
+        self.assertFalse(src_wal.exists())
+        self.assertFalse(src_shm.exists())
         self.assertEqual(Path(self.db_path).read_bytes(), src_bytes)
+        code, list_res, _ = self.run_crm("contact", "list")
+        self.assertEqual(code, 0, list_res)
+        code, add_res, _ = self.run_crm("contact", "add", "--kind", "person", "--name", "Post Sidecar Check", "--actor", "ops")
+        self.assertEqual(code, 0, add_res)
 
     def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
         self.init_db()
@@ -4859,10 +4877,26 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(exp_err["error"]["code"], "refused")
         self.assertFalse(bak_exp.exists())
 
-        # Missing parent directory -> db_error.
-        code, mp_err, _ = self.run_crm("backup", "--out", str(base / "no_parent_dir" / "bak.db"))
+        # Missing parent directory -> clear db_error message, nothing created.
+        missing_dir = base / "no_parent_dir"
+        code, mp_err, _ = self.run_crm("backup", "--out", str(missing_dir / "bak.db"))
         self.assertEqual(code, 1, mp_err)
         self.assertEqual(mp_err["error"]["code"], "db_error")
+        self.assertEqual(
+            mp_err["error"]["message"],
+            f"Backup directory does not exist: {os.path.abspath(str(missing_dir))}",
+        )
+        self.assertFalse(missing_dir.exists())
+
+        nested_missing_dir = missing_dir / "nested"
+        code, mp_nested, _ = self.run_crm("backup", "--out", str(nested_missing_dir / "bak.db"))
+        self.assertEqual(code, 1, mp_nested)
+        self.assertEqual(mp_nested["error"]["code"], "db_error")
+        self.assertEqual(
+            mp_nested["error"]["message"],
+            f"Backup directory does not exist: {os.path.abspath(str(nested_missing_dir))}",
+        )
+        self.assertFalse(missing_dir.exists())
 
         # WAL-mode source DB produces clean 0400 backup with no -wal/-shm sidecars and restores cleanly.
         wal_dir = base / "wal_check"
@@ -4918,7 +4952,7 @@ class CrmCliTest(unittest.TestCase):
             def __init__(self, inner: sqlite3.Connection) -> None:
                 self._inner = inner
 
-            def backup(self, dst: sqlite3.Connection) -> None:
+            def backup(self, dst: sqlite3.Connection, *args: object, **kwargs: object) -> None:
                 dst.execute("CREATE TABLE partial_marker(x INT)")
                 dst.commit()
                 raise sqlite3.OperationalError("simulated disk full")
@@ -4937,14 +4971,21 @@ class CrmCliTest(unittest.TestCase):
                 crm_mod.handle_backup({"out": str(partial1)}, None, target)
         self.assertFalse(partial1.exists(), "partial backup file was not unlinked on backup failure")
 
-        # 2. Failure on chmod 0400 unlinks partial file.
+        # 2. Failure on fchmod 0400 unlinks partial file.
         partial2 = base / "partial_chmod_fail.db"
-        with mock.patch.object(crm_mod.os, "chmod", side_effect=PermissionError("chmod failed")):
+        real_fchmod = os.fchmod
+
+        def fail_fchmod_0400(fd: int, mode: int) -> None:
+            if mode == 0o400:
+                raise PermissionError("fchmod failed")
+            real_fchmod(fd, mode)
+
+        with mock.patch.object(crm_mod.os, "fchmod", side_effect=fail_fchmod_0400):
             with self.assertRaises(PermissionError):
                 crm_mod.handle_backup({"out": str(partial2)}, None, target)
-        self.assertFalse(partial2.exists(), "partial backup file was not unlinked on chmod failure")
+        self.assertFalse(partial2.exists(), "partial backup file was not unlinked on fchmod failure")
 
-        # 3. Failure after chmod 0400 (during destination verify) still unlinks the 0400 partial file.
+        # 3. Failure after fchmod 0400 (during destination verify) still unlinks the 0400 partial file.
         partial3 = base / "partial_verify_fail.db"
         with mock.patch.object(crm_mod, "verify_chain", side_effect=RuntimeError("verify boom")):
             with self.assertRaises(RuntimeError):
@@ -4958,11 +4999,13 @@ class CrmCliTest(unittest.TestCase):
         other_st = os.stat(other_file)
         other_key = (other_st.st_dev, other_st.st_ino)
 
-        def chmod_swap_then_fail(path: str, mode: int) -> None:
-            os.replace(str(other_file), path)
-            raise RuntimeError("boom after swap")
+        def fchmod_swap_then_fail(fd: int, mode: int) -> None:
+            real_fchmod(fd, mode)
+            if mode == 0o400:
+                os.replace(str(other_file), str(swapped_out))
+                raise RuntimeError("boom after swap")
 
-        with mock.patch.object(crm_mod.os, "chmod", side_effect=chmod_swap_then_fail):
+        with mock.patch.object(crm_mod.os, "fchmod", side_effect=fchmod_swap_then_fail):
             with self.assertRaises(RuntimeError):
                 crm_mod.handle_backup({"out": str(swapped_out)}, None, target)
         self.assertTrue(swapped_out.exists(), "cleanup unlinked a concurrently replaced file")
@@ -4972,10 +5015,11 @@ class CrmCliTest(unittest.TestCase):
         # 5. Proof that head_hash, counts, and chain_ok are read from DESTINATION, not source:
         #    advance source immediately after conn.backup(dst_conn) finishes.
         dest_proof_bak = base / "dest_proof.db"
-        real_chmod = os.chmod
 
-        def advance_source_on_chmod(path: str, mode: int) -> None:
-            real_chmod(path, mode)
+        def advance_source_on_fchmod(fd: int, mode: int) -> None:
+            real_fchmod(fd, mode)
+            if mode != 0o400:
+                return
             wconn = real_connect(self.db_path)
             try:
                 wconn.execute("BEGIN IMMEDIATE")
@@ -4992,7 +5036,7 @@ class CrmCliTest(unittest.TestCase):
             finally:
                 wconn.close()
 
-        with mock.patch.object(crm_mod.os, "chmod", side_effect=advance_source_on_chmod):
+        with mock.patch.object(crm_mod.os, "fchmod", side_effect=advance_source_on_fchmod):
             mode, data = crm_mod.handle_backup({"out": str(dest_proof_bak)}, None, target)
         self.assertEqual(mode, "demo")
         self.assertEqual(data["head_hash"], initial_head, "backup read head_hash from source instead of destination")
@@ -5005,6 +5049,108 @@ class CrmCliTest(unittest.TestCase):
         self.assertNotEqual(st_src_after["data"]["head_hash"], initial_head)
         self.assertEqual(st_src_after["data"]["audit_entries"], 2)
 
+        # 6. Success-path TOCTOU: swapping claimed --out for a symlink to a victim DB right after claim
+        #    must fail with db_error, leave victim DB bytes and mode untouched, and not unlink the symlink.
+        victim_db = base / "victim.db"
+        vconn_init = sqlite3.connect(str(victim_db))
+        try:
+            vconn_init.execute("CREATE TABLE victim_secret(v TEXT)")
+            vconn_init.execute("INSERT INTO victim_secret VALUES ('untouched')")
+            vconn_init.commit()
+        finally:
+            vconn_init.close()
+        os.chmod(victim_db, 0o600)
+        victim_bytes = victim_db.read_bytes()
+
+        toctou_before_open = base / "toctou_before_open.db"
+        real_claim = crm_mod._claim_backup_file
+
+        def claim_then_swap_symlink(path: str):
+            fd, key = real_claim(path)
+            os.unlink(path)
+            os.symlink(str(victim_db), path)
+            return fd, key
+
+        with mock.patch.object(crm_mod, "_claim_backup_file", side_effect=claim_then_swap_symlink):
+            with self.assertRaises(crm_mod.CrmError) as cm_pre:
+                crm_mod.handle_backup({"out": str(toctou_before_open)}, None, target)
+        self.assertEqual(cm_pre.exception.code, "db_error")
+        self.assertEqual(victim_db.read_bytes(), victim_bytes)
+        self.assertEqual(os.stat(victim_db).st_mode & 0o777, 0o600)
+        self.assertTrue(os.path.islink(toctou_before_open), "cleanup unlinked replacement symlink")
+
+        # 7. Success-path TOCTOU: swapping --out for a symlink to victim DB right after conn.backup
+        #    must still fchmod only the claimed fd, fail with db_error, leave victim untouched, and keep symlink.
+        toctou_after_copy = base / "toctou_after_copy.db"
+
+        def fchmod_swap_to_victim_symlink(fd: int, mode: int) -> None:
+            if mode == 0o400:
+                os.unlink(str(toctou_after_copy))
+                os.symlink(str(victim_db), str(toctou_after_copy))
+            real_fchmod(fd, mode)
+
+        with mock.patch.object(crm_mod.os, "fchmod", side_effect=fchmod_swap_to_victim_symlink):
+            with self.assertRaises(crm_mod.CrmError) as cm_post:
+                crm_mod.handle_backup({"out": str(toctou_after_copy)}, None, target)
+        self.assertEqual(cm_post.exception.code, "db_error")
+        self.assertEqual(victim_db.read_bytes(), victim_bytes)
+        self.assertEqual(os.stat(victim_db).st_mode & 0o777, 0o600)
+        self.assertTrue(os.path.islink(toctou_after_copy), "cleanup unlinked replacement symlink")
+
+    def test_r5_backup_honours_busy_timeout_on_exclusive_lock(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        base = Path(self.tmpdir.name)
+
+        # 1. Exclusive lock held before backup starts -> CLI returns db_error within ~10s, no file left.
+        locked_out_cli = base / "locked_cli.db"
+        locker1 = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            locker1.execute("BEGIN EXCLUSIVE")
+            t0 = time.monotonic()
+            code, err, _ = self.run_crm("backup", "--out", str(locked_out_cli))
+            elapsed1 = time.monotonic() - t0
+        finally:
+            try:
+                locker1.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            locker1.close()
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertGreaterEqual(elapsed1, 4.5, f"backup returned too early under lock: {elapsed1:.2f}s")
+        self.assertLess(elapsed1, 10.0, f"backup exceeded timeout budget under lock: {elapsed1:.2f}s")
+        self.assertFalse(locked_out_cli.exists(), "file left at --out after pre-open lock timeout")
+
+        # 2. Exclusive lock acquired right after _claim_backup_file (before conn.backup) ->
+        #    returns db_error within ~10s and unlinks the claimed partial file.
+        locked_out_mid = base / "locked_mid.db"
+        target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
+        locker2 = sqlite3.connect(self.db_path, isolation_level=None)
+        real_claim = crm_mod._claim_backup_file
+
+        def claim_then_lock_source(path: str):
+            claimed = real_claim(path)
+            locker2.execute("BEGIN EXCLUSIVE")
+            return claimed
+
+        try:
+            with mock.patch.object(crm_mod, "_claim_backup_file", side_effect=claim_then_lock_source):
+                t1 = time.monotonic()
+                with self.assertRaises(crm_mod.CrmError) as cm:
+                    crm_mod.handle_backup({"out": str(locked_out_mid)}, None, target)
+                elapsed2 = time.monotonic() - t1
+        finally:
+            try:
+                locker2.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+            locker2.close()
+        self.assertEqual(cm.exception.code, "db_error")
+        self.assertGreaterEqual(elapsed2, 4.5, f"mid-backup lock returned too early: {elapsed2:.2f}s")
+        self.assertLess(elapsed2, 10.0, f"mid-backup lock exceeded timeout budget: {elapsed2:.2f}s")
+        self.assertFalse(locked_out_mid.exists(), "claimed partial file left at --out after mid-backup lock timeout")
+
     def test_r5_backup_concurrent_writes_200x_consistent(self) -> None:
         crm_mod = self._load_crm_module()
         self.init_db()
@@ -5013,6 +5159,13 @@ class CrmCliTest(unittest.TestCase):
         db_id = st0["data"]["db_id"]
         gen = crm_mod.genesis_hash(db_id, "demo")
 
+        setup_conn = crm_mod.connect_sqlite(self.db_path)
+        try:
+            self.assertEqual(setup_conn.execute("PRAGMA journal_mode=WAL").fetchone()[0].lower(), "wal")
+            setup_conn.execute("PRAGMA wal_autocheckpoint=0")
+        finally:
+            setup_conn.close()
+
         target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
         stop = threading.Event()
         writes = [0]
@@ -5020,6 +5173,7 @@ class CrmCliTest(unittest.TestCase):
 
         def writer() -> None:
             wconn = crm_mod.connect_sqlite(self.db_path)
+            wconn.execute("PRAGMA wal_autocheckpoint=0")
             try:
                 while not stop.is_set():
                     try:
@@ -5061,12 +5215,17 @@ class CrmCliTest(unittest.TestCase):
             prev_audit_count = 0
             for i in range(200):
                 bak_path = bak_dir / f"bak_{i:03d}.db"
+                committed_before = writes[0]
                 mode, data = crm_mod.handle_backup({"out": str(bak_path)}, None, target)
                 self.assertEqual(mode, "demo")
                 self.assertEqual(data["mode"], "demo")
                 self.assertEqual(data["db_id"], db_id)
                 self.assertTrue(data["chain_ok"], f"backup {i} had broken chain: {data}")
                 self.assertEqual(os.stat(bak_path).st_mode & 0o777, 0o400)
+                self.assertGreaterEqual(
+                    data["audit_entries"], committed_before,
+                    f"backup {i} missed committed WAL writes: got {data['audit_entries']}, committed_before={committed_before}",
+                )
                 self.assertGreaterEqual(data["audit_entries"], prev_audit_count)
                 prev_audit_count = data["audit_entries"]
                 seen_audit_counts.add(data["audit_entries"])
@@ -5115,13 +5274,18 @@ class CrmCliTest(unittest.TestCase):
 
         conn = crm_mod.connect_sqlite(str(perf_db))
         ts = "2026-12-08T00:00:00Z"
-        batch = [("person", f"Contact {i}", f"c{i}@example.com", ts) for i in range(1, 10001)]
         try:
             conn.execute("BEGIN IMMEDIATE")
-            conn.executemany(
-                "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-                batch,
-            )
+            for i in range(1, 10001):
+                name = f"Contact {i}"
+                email = f"c{i}@example.com"
+                cur = conn.execute(
+                    "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
+                    ("person", name, email, ts),
+                )
+                cid = int(cur.lastrowid)
+                contact = {"id": cid, "kind": "person", "name": name, "email": email, "created_at": ts}
+                crm_mod.append_audit(conn, "perf-seed", "contact.add", "contact", cid, contact, ts)
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -5134,6 +5298,7 @@ class CrmCliTest(unittest.TestCase):
 
         self.assertEqual(mode, "real")
         self.assertEqual(data["contacts"], 10000)
+        self.assertEqual(data["audit_entries"], 10000)
         self.assertTrue(data["chain_ok"])
 
         bak_cli = outside / "bak_10k_cli.db"
@@ -5143,11 +5308,13 @@ class CrmCliTest(unittest.TestCase):
 
         print(
             f"test_r5_backup_10k_contacts_perf_under_1s: "
+            f"audit_entries={data['audit_entries']} "
             f"inproc={inproc_s * 1000:.2f}ms ({inproc_s:.4f}s) "
             f"cli={cli_s * 1000:.2f}ms ({cli_s:.4f}s) (limit < 1.0s)"
         )
         self.assertEqual(code, 0, cli_res)
         self.assertEqual(cli_res["data"]["contacts"], 10000)
+        self.assertEqual(cli_res["data"]["audit_entries"], 10000)
         self.assertTrue(cli_res["data"]["chain_ok"])
         self.assertLess(inproc_s, 1.0, f"10k-contact in-process backup took {inproc_s:.4f}s (>= 1.0s)")
         self.assertLess(cli_s, 1.0, f"10k-contact CLI backup took {cli_s:.4f}s (>= 1.0s)")
