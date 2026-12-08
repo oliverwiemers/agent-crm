@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import importlib.machinery
 import importlib.util
+import os
 from pathlib import Path
 import re
 import sys
@@ -18,19 +19,27 @@ README_PATH = REPO_ROOT / "README.md"
 CRM_PATH = REPO_ROOT / "crm"
 VERIFY_LOOP_PATH = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "scripts" / "verify-loop.sh"
 
-# Matches inline markdown links [label](target) while skipping images ![alt](src).
-# Label allows empty text so code-span labels like [`SKILL.md`](path) stay matched
-# after stripping inline code spans.
-LINK_RE = re.compile(r"(?<!!)\[[^\]]*\]\(([^)]+)\)")
 REF_DEF_RE = re.compile(r"^\s*\[([^\]]+)\]:\s*(.+?)\s*$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+FLAG_TOKEN_RE = re.compile(r"(?<![\w-])--[a-zA-Z0-9][a-zA-Z0-9-]*(?![\w-])")
+SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+
+URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
+DATE_SLASH_RE = re.compile(
+    r"\b(?:\d{1,4}/\d{1,2}/\d{1,4}|(?:19|20)\d{2}/\d{1,2}|\d{1,2}/(?:19|20)\d{2})\b"
+)
+VERSION_REF_RE = re.compile(r"\b(?:Python|SQLite)\s+\d+(?:\.\d+)*\b", re.IGNORECASE)
 HARDCODED_COUNT_RE = re.compile(
-    r"\b(?:"
-    r"\d+(?:/\d+)?\s+(?:[\w-]+\s+){0,3}mutants"
-    r"|\d+/\d+\s+(?:score|caught)"
-    r"|\d+(?:/\d+)?\s+(?:loop\s+steps|tests)"
-    r")\b",
+    r"(?:"
+    r"(?<![/\w-])(?<!\d\.)\d+/\d+(?!\.\d)(?![/\w-])"
+    r"|\b\d+(?:/\d+)?\s+(?:[\w,-]+\s+){0,5}mutants\b"
+    r"|\b\d+(?:/\d+)?\s+(?:[\w,-]+\s+){0,4}tests\b(?!/)"
+    r"|\b\d+(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}loop\s+steps\b"
+    r"|\b\d+-step\s+(?:[\w,-]+\s+){0,2}loop\b"
+    r"|\b\d{2,}(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}steps\b"
+    r"|\b\d+\s+(?:round-\d+|R\d+)\s*\+\s*\d+\s+(?:round-\d+|R\d+)\b"
+    r")",
     re.IGNORECASE,
 )
 
@@ -103,8 +112,12 @@ def _extract_heading_slugs(md_path: Path) -> Set[str]:
     return slugs
 
 
-def _strip_code_spans(line: str) -> str:
-    return re.sub(r"(`+).*?\1", "", line)
+def _mask_code_spans(line: str) -> str:
+    return re.sub(r"(`+).*?\1", lambda m: " " * len(m.group(0)), line)
+
+
+def _normalize_ref_label(label: str) -> str:
+    return re.sub(r"\s+", " ", label.strip()).lower()
 
 
 def _parse_link_target(raw: str) -> str:
@@ -116,26 +129,149 @@ def _parse_link_target(raw: str) -> str:
     return stripped.split()[0]
 
 
-def _iter_markdown_links_from_text(text: str) -> List[Tuple[int, str]]:
-    links: List[Tuple[int, str]] = []
+def _scan_line_links(line: str) -> Tuple[List[str], List[str]]:
+    """Return (inline_targets, reference_labels) on a single non-fenced markdown line.
 
-    for lineno, line in _iter_non_fenced_lines(text):
-        ref_match = REF_DEF_RE.match(line)
-        if ref_match:
-            target = _parse_link_target(ref_match.group(2))
-            if target:
-                links.append((lineno, target))
+    Handles nested brackets in link labels (e.g. [a [b] c](target)), inline code spans
+    inside labels, and full/collapsed reference links ([text][ref], [text][]).
+    """
+    masked = _mask_code_spans(line)
+    inline_targets: List[str] = []
+    ref_labels: List[str] = []
+    n = len(masked)
+    i = 0
+
+    while i < n:
+        ch = masked[i]
+        if ch == "\\" and i + 1 < n:
+            i += 2
             continue
-        cleaned = _strip_code_spans(line)
-        for m in LINK_RE.finditer(cleaned):
-            target = _parse_link_target(m.group(1))
-            if target:
-                links.append((lineno, target))
-    return links
+        if ch != "[":
+            i += 1
+            continue
+
+        is_image = i > 0 and masked[i - 1] == "!" and not (i > 1 and masked[i - 2] == "\\")
+
+        # Find the matching ']' allowing nested [...] in the label.
+        depth = 0
+        j = i
+        close_bracket = -1
+        while j < n:
+            c = masked[j]
+            if c == "\\" and j + 1 < n:
+                j += 2
+                continue
+            if c == "[":
+                depth += 1
+            elif c == "]":
+                depth -= 1
+                if depth == 0:
+                    close_bracket = j
+                    break
+            j += 1
+
+        if close_bracket == -1:
+            i += 1
+            continue
+
+        k = close_bracket + 1
+        # Inline link: [label](target)
+        if k < n and masked[k] == "(":
+            p_depth = 0
+            in_angle = False
+            j = k
+            close_paren = -1
+            while j < n:
+                c = masked[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "<" and p_depth == 1:
+                    in_angle = True
+                elif c == ">" and in_angle:
+                    in_angle = False
+                elif not in_angle:
+                    if c == "(":
+                        p_depth += 1
+                    elif c == ")":
+                        p_depth -= 1
+                        if p_depth == 0:
+                            close_paren = j
+                            break
+                j += 1
+
+            if close_paren != -1:
+                if not is_image:
+                    target = _parse_link_target(line[k + 1 : close_paren])
+                    if target:
+                        inline_targets.append(target)
+                i = close_paren + 1
+                continue
+
+        # Full or collapsed reference link: [label][ref] or [label][]
+        if k < n and masked[k] == "[":
+            j = k + 1
+            close_ref = -1
+            invalid_ref = False
+            while j < n:
+                c = masked[j]
+                if c == "\\" and j + 1 < n:
+                    j += 2
+                    continue
+                if c == "[":
+                    invalid_ref = True
+                    break
+                if c == "]":
+                    close_ref = j
+                    break
+                j += 1
+
+            if not invalid_ref and close_ref != -1:
+                if not is_image:
+                    raw_ref = line[k + 1 : close_ref]
+                    if not raw_ref.strip():
+                        raw_ref = line[i + 1 : close_bracket]
+                    if raw_ref.strip():
+                        ref_labels.append(raw_ref)
+                i = close_ref + 1
+                continue
+
+        i += 1
+
+    return inline_targets, ref_labels
 
 
-def _iter_markdown_links(md_path: Path) -> List[Tuple[int, str]]:
-    return _iter_markdown_links_from_text(md_path.read_text(encoding="utf-8"))
+def _resolve_case_exact_path(base_dir: Path, path_part: str) -> Tuple[Optional[Path], Optional[str]]:
+    if path_part.startswith("/"):
+        cur = Path("/")
+        parts = [p for p in path_part.split("/") if p]
+    else:
+        cur = base_dir.resolve()
+        parts = [p for p in path_part.split("/") if p]
+
+    for comp in parts:
+        if comp == ".":
+            continue
+        if comp == "..":
+            cur = cur.parent
+            continue
+        if not cur.is_dir():
+            return None, f"parent directory does not exist: {cur}"
+        try:
+            entries = os.listdir(cur)
+        except OSError as exc:
+            return None, f"could not list directory {cur}: {exc}"
+        if comp not in entries:
+            ci_match = next((e for e in entries if e.lower() == comp.lower()), None)
+            if ci_match is not None:
+                return None, f"case mismatch for '{comp}' (filesystem has '{ci_match}' in {cur})"
+            return None, f"target file does not exist: {cur / comp}"
+        cur = cur / comp
+
+    dest = cur.resolve()
+    if not dest.exists():
+        return None, f"target file does not exist: {dest}"
+    return dest, None
 
 
 def _find_broken_links_in_text(
@@ -148,7 +284,35 @@ def _find_broken_links_in_text(
     failures: List[str] = []
     rel_src = md_path.relative_to(repo_root) if repo_root in md_path.parents or md_path == repo_root else md_path
 
-    for lineno, target in _iter_markdown_links_from_text(text):
+    ref_defs: Dict[str, Tuple[int, str]] = {}
+    targets: List[Tuple[int, str]] = []
+    ref_uses: List[Tuple[int, str]] = []
+
+    for lineno, line in _iter_non_fenced_lines(text):
+        ref_match = REF_DEF_RE.match(line)
+        if ref_match:
+            norm_label = _normalize_ref_label(ref_match.group(1))
+            target = _parse_link_target(ref_match.group(2))
+            if norm_label and target:
+                ref_defs.setdefault(norm_label, (lineno, target))
+                targets.append((lineno, target))
+            continue
+
+        inline_targets, line_refs = _scan_line_links(line)
+        for target in inline_targets:
+            targets.append((lineno, target))
+        for raw_ref in line_refs:
+            ref_uses.append((lineno, raw_ref))
+
+    for lineno, raw_ref in ref_uses:
+        norm_ref = _normalize_ref_label(raw_ref)
+        if norm_ref not in ref_defs:
+            failures.append(
+                f"{rel_src}:{lineno}: undefined reference link '[{raw_ref}]'. "
+                f"Add a matching '[{raw_ref}]: <target>' definition or fix the reference in {rel_src}."
+            )
+
+    for lineno, target in targets:
         if re.match(r"^[a-zA-Z][a-zA-Z0-9+.-]*:", target):
             continue
         path_part, _, anchor = target.partition("#")
@@ -156,16 +320,21 @@ def _find_broken_links_in_text(
         anchor = unquote(anchor)
 
         if path_part:
-            dest = (md_path.parent / path_part).resolve()
+            dest, path_err = _resolve_case_exact_path(md_path.parent, path_part)
+            if path_err is not None or dest is None:
+                failures.append(
+                    f"{rel_src}:{lineno}: broken link '{target}' ({path_err}). "
+                    f"Fix or remove the link in {rel_src}."
+                )
+                continue
         else:
             dest = md_path.resolve()
-
-        if not dest.exists():
-            failures.append(
-                f"{rel_src}:{lineno}: broken link '{target}' (target file does not exist: {dest}). "
-                f"Fix or remove the link in {rel_src}."
-            )
-            continue
+            if not dest.exists():
+                failures.append(
+                    f"{rel_src}:{lineno}: broken link '{target}' (target file does not exist: {dest}). "
+                    f"Fix or remove the link in {rel_src}."
+                )
+                continue
 
         if anchor:
             if not dest.is_file():
@@ -174,10 +343,16 @@ def _find_broken_links_in_text(
                     f"Point the link at a markdown file with a matching heading."
                 )
                 continue
+            rel_dest = dest.relative_to(repo_root) if repo_root in dest.parents or dest == repo_root else dest
+            if dest.suffix.lower() != ".md":
+                failures.append(
+                    f"{rel_src}:{lineno}: link '{target}' has anchor '#{anchor}' pointing to a non-markdown file "
+                    f"({rel_dest}). Heading anchors are only valid for .md targets."
+                )
+                continue
             if dest not in cache:
                 cache[dest] = _extract_heading_slugs(dest)
             if anchor not in cache[dest]:
-                rel_dest = dest.relative_to(repo_root) if repo_root in dest.parents or dest == repo_root else dest
                 failures.append(
                     f"{rel_src}:{lineno}: broken anchor '#{anchor}' in link '{target}' "
                     f"(no matching heading in {rel_dest}). Update the anchor or add the heading."
@@ -188,7 +363,10 @@ def _find_broken_links_in_text(
 def _find_hardcoded_counts(text: str, rel_path: str) -> List[str]:
     violations: List[str] = []
     for lineno, line in _iter_non_fenced_lines(text):
-        for m in HARDCODED_COUNT_RE.finditer(line):
+        cleaned = URL_RE.sub(" ", line)
+        cleaned = DATE_SLASH_RE.sub(" ", cleaned)
+        cleaned = VERSION_REF_RE.sub(" ", cleaned)
+        for m in HARDCODED_COUNT_RE.finditer(cleaned):
             violations.append(
                 f"{rel_path}:{lineno}: hard-coded count '{m.group(0)}' in line: {line.strip()!r}. "
                 f"Remove numeric mutant/step/test counts from {rel_path}."
@@ -196,14 +374,12 @@ def _find_hardcoded_counts(text: str, rel_path: str) -> List[str]:
     return violations
 
 
-def _collect_doc_files(include_all_agents: bool = False) -> List[Path]:
-    files: List[Path] = []
-    if README_PATH.is_file():
-        files.append(README_PATH)
-    docs_dir = REPO_ROOT / "docs"
+def _collect_doc_files(include_all_agents: bool = False, repo_root: Path = REPO_ROOT) -> List[Path]:
+    files: List[Path] = [p for p in sorted(repo_root.glob("*.md")) if p.is_file()]
+    docs_dir = repo_root / "docs"
     if docs_dir.is_dir():
         files.extend(sorted(docs_dir.rglob("*.md")))
-    agents_root = REPO_ROOT / ".agents" if include_all_agents else REPO_ROOT / ".agents" / "skills"
+    agents_root = repo_root / ".agents" if include_all_agents else repo_root / ".agents" / "skills"
     if agents_root.is_dir():
         files.extend(sorted(agents_root.rglob("*.md")))
     return files
@@ -260,6 +436,10 @@ def _check_readme_contract(
     commands: Dict[Tuple[str, ...], Any],
     error_exit_codes: Dict[str, int],
 ) -> List[str]:
+    """Check README command names, flag names (both directions), and error-code exit groups.
+
+    Flag defaults and numeric ranges (e.g. default 20, 1 to 500) are not checked here.
+    """
     problems: List[str] = []
     rows = _extract_command_reference_rows(readme_text)
     if not rows:
@@ -288,6 +468,7 @@ def _check_readme_contract(
     ]
 
     missing_flags: List[str] = []
+    extra_flags: List[str] = []
     for cmd_tokens, spec in commands.items():
         row = rows_by_cmd.get(cmd_tokens)
         if row is None:
@@ -296,6 +477,9 @@ def _check_readme_contract(
         for flag_name in spec.flags:
             if not re.search(rf"(?<![\w-]){re.escape(flag_name)}(?![\w-])", args_cell):
                 missing_flags.append(f"{' '.join(cmd_tokens)} {flag_name}")
+        for doc_flag in sorted(set(FLAG_TOKEN_RE.findall(args_cell))):
+            if doc_flag not in spec.flags:
+                extra_flags.append(f"{' '.join(cmd_tokens)} {doc_flag}")
 
     if missing_commands:
         problems.append(
@@ -320,6 +504,12 @@ def _check_readme_contract(
             + ", ".join(missing_flags)
             + ". Document every flag in its command's Arguments and defaults cell."
         )
+    if extra_flags:
+        problems.append(
+            "Flags in README.md Command reference Arguments cell not present in crm.COMMANDS: "
+            + ", ".join(extra_flags)
+            + ". Remove stale flags or add matching FlagSpec entries in crm."
+        )
 
     exit_groups = _extract_exit_code_groups(readme_text)
     expected_exit_nums = set(error_exit_codes.values())
@@ -331,12 +521,17 @@ def _check_readme_contract(
     else:
         missing_in_group: List[str] = []
         wrong_group: List[str] = []
+        unknown_codes: List[str] = []
         for code, expected_exit in error_exit_codes.items():
             if code not in exit_groups.get(expected_exit, set()):
                 missing_in_group.append(f"{code} (expected exit {expected_exit})")
             for other_exit, tokens in exit_groups.items():
                 if other_exit != expected_exit and code in tokens:
                     wrong_group.append(f"{code} listed under exit {other_exit} (crm uses {expected_exit})")
+        for exit_num, tokens in sorted(exit_groups.items()):
+            for token in sorted(tokens):
+                if SNAKE_CASE_RE.match(token) and token not in error_exit_codes:
+                    unknown_codes.append(f"{token} (under exit {exit_num})")
         if missing_in_group:
             problems.append(
                 "Error codes missing from their README.md exit-code bullet: "
@@ -346,6 +541,12 @@ def _check_readme_contract(
             problems.append(
                 "Error codes listed under the wrong README.md exit-code bullet: "
                 + ", ".join(wrong_group)
+            )
+        if unknown_codes:
+            problems.append(
+                "Backticked snake_case tokens in README.md exit-code bullets not in crm.ERROR_EXIT_CODES: "
+                + ", ".join(unknown_codes)
+                + ". Remove stale error codes or rewrite non-error-code identifiers in prose."
             )
 
     return problems
@@ -421,7 +622,7 @@ def _iter_live_nodes(node: ast.AST) -> Iterator[ast.AST]:
             yield from _iter_live_nodes(node.body)
             yield from _iter_live_nodes(node.orelse)
         return
-    if isinstance(node, ast.Try):
+    if isinstance(node, ast.Try) or (hasattr(ast, "TryStar") and isinstance(node, getattr(ast, "TryStar"))):
         for stmt in node.body:
             yield from _iter_live_nodes(stmt)
         for stmt in node.orelse:
@@ -447,7 +648,140 @@ def _assigns_name(stmt: ast.stmt, target_name: str) -> bool:
     return False
 
 
-def _extract_verify_loop_invoked_args_from_source(source: str, filename: str = "<verify-loop>") -> List[Tuple[str, ...]]:
+def _seq_node_to_argv_tuple(seq_node: ast.AST) -> Optional[Tuple[Optional[str], ...]]:
+    if not isinstance(seq_node, (ast.List, ast.Tuple)):
+        return None
+    tokens: List[Optional[str]] = []
+    for elt in seq_node.elts:
+        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
+            tokens.append(elt.value)
+        else:
+            tokens.append(None)
+    if not tokens or tokens[0] is None:
+        return None
+    return tuple(tokens)
+
+
+def _extract_run_crm_invocations_from_expr(
+    expr: Optional[ast.AST],
+    list_bindings: Dict[str, ast.AST],
+    loop_var_bindings: Dict[str, List[ast.AST]],
+    out: List[Tuple[Optional[str], ...]],
+) -> None:
+    if expr is None:
+        return
+    for node in _iter_live_nodes(expr):
+        if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "run_crm":
+            argv_node = None
+            if len(node.args) >= 3:
+                argv_node = node.args[2]
+            else:
+                for kw in node.keywords:
+                    if kw.arg == "argv":
+                        argv_node = kw.value
+                        break
+            if argv_node is None:
+                continue
+            direct = _seq_node_to_argv_tuple(argv_node)
+            if direct is not None:
+                out.append(direct)
+            elif isinstance(argv_node, ast.Name):
+                if argv_node.id in loop_var_bindings:
+                    for cand in loop_var_bindings[argv_node.id]:
+                        parsed = _seq_node_to_argv_tuple(cand)
+                        if parsed is not None:
+                            out.append(parsed)
+                elif argv_node.id in list_bindings:
+                    parsed = _seq_node_to_argv_tuple(list_bindings[argv_node.id])
+                    if parsed is not None:
+                        out.append(parsed)
+
+
+def _collect_live_invocations(
+    stmts: Sequence[ast.stmt],
+    list_bindings: Dict[str, ast.AST],
+    loop_var_bindings: Dict[str, List[ast.AST]],
+    out: List[Tuple[Optional[str], ...]],
+) -> None:
+    for stmt in stmts:
+        if isinstance(stmt, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
+            continue
+        if isinstance(stmt, ast.Assign):
+            _extract_run_crm_invocations_from_expr(stmt.value, list_bindings, loop_var_bindings, out)
+            for target in stmt.targets:
+                if isinstance(target, ast.Name):
+                    if isinstance(stmt.value, (ast.List, ast.Tuple)):
+                        list_bindings[target.id] = stmt.value
+                    else:
+                        list_bindings.pop(target.id, None)
+            continue
+        if isinstance(stmt, ast.AnnAssign):
+            _extract_run_crm_invocations_from_expr(stmt.value, list_bindings, loop_var_bindings, out)
+            if isinstance(stmt.target, ast.Name):
+                if isinstance(stmt.value, (ast.List, ast.Tuple)):
+                    list_bindings[stmt.target.id] = stmt.value
+                else:
+                    list_bindings.pop(stmt.target.id, None)
+            continue
+        if isinstance(stmt, ast.If):
+            _extract_run_crm_invocations_from_expr(stmt.test, list_bindings, loop_var_bindings, out)
+            truth = _const_truthiness(stmt.test)
+            if truth is True:
+                _collect_live_invocations(stmt.body, list_bindings, loop_var_bindings, out)
+            elif truth is False:
+                _collect_live_invocations(stmt.orelse, list_bindings, loop_var_bindings, out)
+            else:
+                _collect_live_invocations(stmt.body, dict(list_bindings), loop_var_bindings, out)
+                _collect_live_invocations(stmt.orelse, dict(list_bindings), loop_var_bindings, out)
+            continue
+        if isinstance(stmt, ast.While):
+            _extract_run_crm_invocations_from_expr(stmt.test, list_bindings, loop_var_bindings, out)
+            truth = _const_truthiness(stmt.test)
+            if truth is False:
+                _collect_live_invocations(stmt.orelse, list_bindings, loop_var_bindings, out)
+            else:
+                _collect_live_invocations(stmt.body, dict(list_bindings), loop_var_bindings, out)
+                _collect_live_invocations(stmt.orelse, dict(list_bindings), loop_var_bindings, out)
+            continue
+        if isinstance(stmt, ast.For):
+            _extract_run_crm_invocations_from_expr(stmt.iter, list_bindings, loop_var_bindings, out)
+            iter_node: ast.AST = stmt.iter
+            if isinstance(iter_node, ast.Name) and iter_node.id in list_bindings:
+                iter_node = list_bindings[iter_node.id]
+            child_loop_vars = dict(loop_var_bindings)
+            if isinstance(iter_node, (ast.List, ast.Tuple)):
+                if isinstance(stmt.target, ast.Name):
+                    child_loop_vars[stmt.target.id] = list(iter_node.elts)
+                elif isinstance(stmt.target, (ast.Tuple, ast.List)) and all(
+                    isinstance(t, ast.Name) for t in stmt.target.elts
+                ):
+                    arity = len(stmt.target.elts)
+                    for idx, target_name in enumerate(stmt.target.elts):
+                        assert isinstance(target_name, ast.Name)
+                        vals: List[ast.AST] = []
+                        for elt in iter_node.elts:
+                            if isinstance(elt, (ast.Tuple, ast.List)) and len(elt.elts) == arity:
+                                vals.append(elt.elts[idx])
+                        child_loop_vars[target_name.id] = vals
+            _collect_live_invocations(stmt.body, dict(list_bindings), child_loop_vars, out)
+            _collect_live_invocations(stmt.orelse, dict(list_bindings), loop_var_bindings, out)
+            continue
+        if isinstance(stmt, ast.Try) or (hasattr(ast, "TryStar") and isinstance(stmt, getattr(ast, "TryStar"))):
+            _collect_live_invocations(stmt.body, list_bindings, loop_var_bindings, out)
+            _collect_live_invocations(stmt.orelse, list_bindings, loop_var_bindings, out)
+            _collect_live_invocations(stmt.finalbody, list_bindings, loop_var_bindings, out)
+            continue
+        if isinstance(stmt, (ast.With, ast.AsyncWith)):
+            for item in stmt.items:
+                _extract_run_crm_invocations_from_expr(item.context_expr, list_bindings, loop_var_bindings, out)
+            _collect_live_invocations(stmt.body, list_bindings, loop_var_bindings, out)
+            continue
+        _extract_run_crm_invocations_from_expr(stmt, list_bindings, loop_var_bindings, out)
+
+
+def _extract_verify_loop_invoked_args_from_source(
+    source: str, filename: str = "<verify-loop>",
+) -> List[Tuple[Optional[str], ...]]:
     tree = ast.parse(source, filename=filename)
 
     # Locate the main top-level try block that runs the verification step flows.
@@ -477,38 +811,20 @@ def _extract_verify_loop_invoked_args_from_source(source: str, filename: str = "
     if current_segment is not None:
         segments.append(current_segment)
 
-    invocations: List[Tuple[str, ...]] = []
+    invocations: List[Tuple[Optional[str], ...]] = []
     for seg in segments:
-        live_nodes = [n for s in seg for n in _iter_live_nodes(s)]
         has_live_record_step = any(
             isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "record_step"
-            for n in live_nodes
+            for s in seg
+            for n in _iter_live_nodes(s)
         )
         if not has_live_record_step:
             continue
-        for node in live_nodes:
-            if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id == "run_crm":
-                argv_node = None
-                if len(node.args) >= 3:
-                    argv_node = node.args[2]
-                else:
-                    for kw in node.keywords:
-                        if kw.arg == "argv":
-                            argv_node = kw.value
-                            break
-                if isinstance(argv_node, (ast.List, ast.Tuple)):
-                    tokens: List[str] = []
-                    for elt in argv_node.elts:
-                        if isinstance(elt, ast.Constant) and isinstance(elt.value, str):
-                            tokens.append(elt.value)
-                        else:
-                            break
-                    if tokens:
-                        invocations.append(tuple(tokens))
+        _collect_live_invocations(seg, {}, {}, invocations)
     return invocations
 
 
-def _extract_verify_loop_invoked_args(script_path: Path) -> List[Tuple[str, ...]]:
+def _extract_verify_loop_invoked_args(script_path: Path) -> List[Tuple[Optional[str], ...]]:
     text = script_path.read_text(encoding="utf-8")
     m = re.search(r"<<'PY'\s*&\n(.*?)\nPY\n", text, re.DOTALL)
     if not m:
@@ -517,6 +833,25 @@ def _extract_verify_loop_invoked_args(script_path: Path) -> List[Tuple[str, ...]
             "update _extract_verify_loop_invoked_args in tests/test_docs.py if the script structure changed."
         )
     return _extract_verify_loop_invoked_args_from_source(m.group(1), filename=str(script_path))
+
+
+def _extract_flags_from_invocation(
+    inv: Tuple[Optional[str], ...], cmd_tokens: Tuple[str, ...], spec: Any,
+) -> Set[str]:
+    n = len(cmd_tokens)
+    if len(inv) < n or inv[:n] != cmd_tokens:
+        return set()
+    found: Set[str] = set()
+    idx = n
+    while idx < len(inv):
+        tok = inv[idx]
+        if isinstance(tok, str) and tok in spec.flags:
+            found.add(tok)
+            if spec.flags[tok].takes_value:
+                idx += 2
+                continue
+        idx += 1
+    return found
 
 
 class DocsContractTest(unittest.TestCase):
@@ -539,26 +874,43 @@ class DocsContractTest(unittest.TestCase):
         if failures:
             self.fail("Broken markdown links found:\n- " + "\n- ".join(failures))
 
-    def test_link_checker_handles_code_labels_and_reference_links(self) -> None:
+    def test_collect_doc_files_includes_root_markdown(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="test-docs-collect.") as tmp:
+            root = Path(tmp)
+            (root / "README.md").write_text("# Root\n", encoding="utf-8")
+            (root / "AGENTS.md").write_text("# Agents\n", encoding="utf-8")
+            (root / "CONTRIBUTING.md").write_text("# Contributing\n", encoding="utf-8")
+            (root / "notes.txt").write_text("ignored\n", encoding="utf-8")
+            (root / "docs").mkdir()
+            (root / "docs" / "guide.md").write_text("# Guide\n", encoding="utf-8")
+
+            collected = [p.relative_to(root).as_posix() for p in _collect_doc_files(repo_root=root)]
+            self.assertEqual(collected, ["AGENTS.md", "CONTRIBUTING.md", "README.md", "docs/guide.md"])
+
+    def test_link_checker_handles_code_labels_refs_case_nested_brackets_and_non_md_anchors(self) -> None:
         with tempfile.TemporaryDirectory(prefix="test-docs-links.") as tmp:
             root = Path(tmp)
             target = root / "SKILL.md"
             target.write_text("# Verify agent-crm\n\n## Limits\n\nBody.\n", encoding="utf-8")
+            script = root / "crm"
+            script.write_text("#!/usr/bin/env python3\n# limits\n", encoding="utf-8")
             doc = root / "README.md"
 
             good_text = (
                 "See [`SKILL.md`](SKILL.md#limits) and [`SKILL.md`][skill-ref].\n"
-                "Ignore inline code `[fake](missing.md)` and ``[`fake2`](missing2.md)``.\n"
+                "Nested label [a [b] c](SKILL.md#limits) and script [crm](crm).\n"
+                "Ignore inline code `[fake](missing.md)` and ``[`fake2`](missing2.md)`` and `[x][nope]`.\n"
                 "```md\n"
                 "[`fenced`](missing3.md#bad)\n"
                 "[fenced-ref]: missing4.md\n"
+                "[x][fenced-undef]\n"
                 "```\n\n"
                 "[skill-ref]: SKILL.md#limits\n"
             )
             self.assertEqual(
                 _find_broken_links_in_text(doc, good_text, repo_root=root),
                 [],
-                "Good code-label and reference-style links should pass",
+                "Good code-label, nested-bracket, non-anchor script, and reference-style links should pass",
             )
 
             bad_path_text = "See [`SKILL.md`](does-not-exist.md) for details.\n"
@@ -566,10 +918,31 @@ class DocsContractTest(unittest.TestCase):
             self.assertEqual(len(bad_path_failures), 1, f"Expected 1 failure, got {bad_path_failures}")
             self.assertIn("does-not-exist.md", bad_path_failures[0])
 
+            bad_case_text = "See [skill](skill.md) for details.\n"
+            bad_case_failures = _find_broken_links_in_text(doc, bad_case_text, repo_root=root)
+            self.assertEqual(len(bad_case_failures), 1, f"Expected 1 case failure, got {bad_case_failures}")
+            self.assertIn("skill.md", bad_case_failures[0])
+
             bad_anchor_text = "See [`SKILL.md`](SKILL.md#does-not-guarantee) for details.\n"
             bad_anchor_failures = _find_broken_links_in_text(doc, bad_anchor_text, repo_root=root)
             self.assertEqual(len(bad_anchor_failures), 1, f"Expected 1 failure, got {bad_anchor_failures}")
             self.assertIn("#does-not-guarantee", bad_anchor_failures[0])
+
+            bad_non_md_anchor = "See [crm](crm#limits) for details.\n"
+            bad_non_md_failures = _find_broken_links_in_text(doc, bad_non_md_anchor, repo_root=root)
+            self.assertEqual(len(bad_non_md_failures), 1, f"Expected 1 non-md anchor failure, got {bad_non_md_failures}")
+            self.assertIn("non-markdown", bad_non_md_failures[0])
+
+            bad_nested_text = "See [a [b] c](missing.md) for details.\n"
+            bad_nested_failures = _find_broken_links_in_text(doc, bad_nested_text, repo_root=root)
+            self.assertEqual(len(bad_nested_failures), 1, f"Expected 1 nested-bracket failure, got {bad_nested_failures}")
+            self.assertIn("missing.md", bad_nested_failures[0])
+
+            bad_undef_ref = "See [x][nope] and [y][].\n"
+            bad_undef_failures = _find_broken_links_in_text(doc, bad_undef_ref, repo_root=root)
+            self.assertEqual(len(bad_undef_failures), 2, f"Expected 2 undefined-ref failures, got {bad_undef_failures}")
+            self.assertTrue(any("[nope]" in f for f in bad_undef_failures))
+            self.assertTrue(any("[y]" in f for f in bad_undef_failures))
 
             bad_ref_text = (
                 "See [x][bad-path] and [`y`][bad-anchor].\n\n"
@@ -588,6 +961,35 @@ class DocsContractTest(unittest.TestCase):
         if problems:
             self.fail("\n".join(problems))
 
+    def test_readme_contract_rejects_stale_flags_and_unknown_error_codes(self) -> None:
+        crm = _load_crm_module()
+        readme_text = README_PATH.read_text(encoding="utf-8")
+
+        bogus_flag_readme = readme_text.replace(
+            "| `status` | None |",
+            "| `status` | `--bogus-flag` |",
+            1,
+        )
+        self.assertNotEqual(bogus_flag_readme, readme_text)
+        flag_problems = _check_readme_contract(bogus_flag_readme, crm.COMMANDS, crm.ERROR_EXIT_CODES)
+        self.assertTrue(
+            any("status --bogus-flag" in p for p in flag_problems),
+            f"Expected stale flag failure, got {flag_problems}",
+        )
+
+        exit_bullet_marker = "- Exit code `2` returns `invalid_args`"
+        bogus_code_readme = readme_text.replace(
+            exit_bullet_marker,
+            "- Exit code `2` returns `invalid_args`, `ghost_code`",
+            1,
+        )
+        self.assertNotEqual(bogus_code_readme, readme_text)
+        code_problems = _check_readme_contract(bogus_code_readme, crm.COMMANDS, crm.ERROR_EXIT_CODES)
+        self.assertTrue(
+            any("ghost_code" in p for p in code_problems),
+            f"Expected unknown error-code failure, got {code_problems}",
+        )
+
     def test_verify_loop_drives_every_command(self) -> None:
         crm = _load_crm_module()
         invocations = _extract_verify_loop_invoked_args(VERIFY_LOOP_PATH)
@@ -597,39 +999,62 @@ class DocsContractTest(unittest.TestCase):
             "Check that verify-loop.sh invokes commands via run_crm.",
         )
 
-        missing: List[str] = []
-        for cmd_tokens in crm.COMMANDS:
+        missing_commands: List[str] = []
+        missing_flags: List[str] = []
+        for cmd_tokens, spec in crm.COMMANDS.items():
             n = len(cmd_tokens)
-            driven = any(len(inv) >= n and inv[:n] == cmd_tokens for inv in invocations)
-            if not driven:
-                missing.append(" ".join(cmd_tokens))
+            cmd_invocations = [inv for inv in invocations if len(inv) >= n and inv[:n] == cmd_tokens]
+            if not cmd_invocations:
+                missing_commands.append(" ".join(cmd_tokens))
+                continue
+            driven_flags: Set[str] = set()
+            for inv in cmd_invocations:
+                driven_flags.update(_extract_flags_from_invocation(inv, cmd_tokens, spec))
+            for flag_name in spec.flags:
+                if flag_name not in driven_flags:
+                    missing_flags.append(f"{' '.join(cmd_tokens)} {flag_name}")
 
-        if missing:
+        if missing_commands or missing_flags:
             display_path = (
                 VERIFY_LOOP_PATH.relative_to(REPO_ROOT)
                 if REPO_ROOT in VERIFY_LOOP_PATH.parents or VERIFY_LOOP_PATH == REPO_ROOT
                 else VERIFY_LOOP_PATH
             )
-            self.fail(
-                "Commands in crm.COMMANDS not driven via run_crm(...) in "
-                f"{display_path}: {', '.join(missing)}. "
-                "Add verification step(s) invoking each command in verify-loop.sh."
-            )
+            parts: List[str] = []
+            if missing_commands:
+                parts.append(
+                    f"Commands in crm.COMMANDS not driven via run_crm(...) in {display_path}: "
+                    + ", ".join(missing_commands)
+                )
+            if missing_flags:
+                parts.append(
+                    f"Flags in crm.COMMANDS not driven via run_crm(...) in {display_path}: "
+                    + ", ".join(missing_flags)
+                )
+            self.fail("\n".join(parts))
 
-    def test_verify_loop_extractor_handles_argv_keyword_and_ignores_dead_branches(self) -> None:
+    def test_verify_loop_extractor_handles_argv_keyword_loops_and_ignores_dead_branches(self) -> None:
         sample = (
             "run_crm('outside', 'f', ['outside'])\n"
             "try:\n"
             "    def unused():\n"
             "        run_crm('unused', 'f', ['unused'])\n"
             "    current_step, current_feature, current_entry = 's1', 'f1', './crm init'\n"
-            "    run_crm(current_step, current_feature, argv=['init'])\n"
+            "    run_crm(current_step, current_feature, argv=['init', '--mode', 'real'])\n"
+            "    run_crm(current_step, current_feature, ['verify-audit', '--anchor-file', str(p), '--anchor-new'])\n"
+            "    cmds = [\n"
+            "        (['note', 'add', '--contact', str(cid), '--body', 'X', '--actor', 'ops'], 'note.add'),\n"
+            "    ]\n"
+            "    for argv_c, expected_cmd in cmds:\n"
+            "        run_crm(current_step, current_feature, argv_c)\n"
             "    if False:\n"
-            "        run_crm('dead1', 'f1', ['backup'])\n"
+            "        run_crm('dead1', 'f1', ['backup', '--out', 'x'])\n"
+            "        for dead_argv in (['reset', '--yes'],):\n"
+            "            run_crm('dead_loop', 'f1', dead_argv)\n"
             "    if 0:\n"
             "        run_crm('dead2', 'f1', ['status'])\n"
             "    if True:\n"
-            "        run_crm(current_step, current_feature, ['audit'])\n"
+            "        run_crm(current_step, current_feature, ['audit', '--limit', '2'])\n"
             "    else:\n"
             "        run_crm('dead3', 'f1', ['reset'])\n"
             "    record_step(current_step, current_feature, current_entry, True, 'ok')\n"
@@ -639,7 +1064,15 @@ class DocsContractTest(unittest.TestCase):
             "    run_crm('err', 'f', ['contact', 'list'])\n"
         )
         invocations = _extract_verify_loop_invoked_args_from_source(sample)
-        self.assertEqual(invocations, [("init",), ("audit",)])
+        self.assertEqual(
+            invocations,
+            [
+                ("init", "--mode", "real"),
+                ("verify-audit", "--anchor-file", None, "--anchor-new"),
+                ("note", "add", "--contact", None, "--body", "X", "--actor", "ops"),
+                ("audit", "--limit", "2"),
+            ],
+        )
 
     def test_no_hardcoded_counts_in_agent_markdown(self) -> None:
         md_files = _collect_doc_files(include_all_agents=True)
@@ -660,6 +1093,12 @@ class DocsContractTest(unittest.TestCase):
             "102/102 caught",
             "65 loop steps",
             "78 tests",
+            "Passing 102/102 shows targeted detection",
+            "102 targeted, contract-breaking mutants",
+            "22 round-1 + 21 round-2",
+            "65 steps",
+            "412 unit tests",
+            "65-step loop",
         ]
         for phrase in positive_cases:
             matches = _find_hardcoded_counts(f"Prose with {phrase} here.\n", "<positive>")
@@ -667,7 +1106,12 @@ class DocsContractTest(unittest.TestCase):
 
         negative_cases = [
             "Follow these 6 steps to configure your environment.\n",
-            "```sh\nRan 412 tests in 1.234s\n```\n",
+            "Python 3 tests pass cleanly.\n",
+            "See 5 tests/test_crm.py for examples.\n",
+            "See https://example.com/runs/102/102 for details.\n",
+            "Updated on 2026/12/08 and 12/08/2026 (2026/12).\n",
+            "Uses 200x concurrent-write consistency stress test.\n",
+            "```sh\nRan 412 tests in 1.234s\n102/102\n```\n",
             "~~~\n102 targeted mutants\n~~~\n",
         ]
         for text in negative_cases:
