@@ -39,6 +39,6 @@ Preconditions:
 - There is no `restore` command. Restoring always copies the `0400` backup to a new path, sets `chmod 600`, points `AGENT_CRM_DB` at the copy, and starts a new anchor file (`--anchor-new`) while keeping the old anchor file.
 - `db_id` is preserved across backups and restores because `db_id` names a database lineage rather than a single file.
 - `backup` is a read command: it rejects `--actor` with `invalid_args` (exit `2`) and ignores `AGENT_CRM_ACTOR`.
-- `backup` does not create missing parent directories for `--out`; a missing parent directory fails with `db_error` (`"Backup directory does not exist: <dir>"`, exit `1`) without creating anything.
-- `backup` bounds the online copy to the 5-second SQLite busy timeout and unlinks any partial file on timeout or error (covered in `tests/test_crm.py`).
+- `backup` does not create missing parent directories for `--out`; a missing, non-directory, or unwritable parent directory fails with `db_error` (`"Backup directory does not exist: <dir>"`, `"Backup directory is not a directory: <dir>"`, or `"Permission denied creating backup: <path>"`, exit `1`) without creating anything.
+- `backup` waits about 5 seconds to open plus about 5 seconds for the online copy and unlinks any partial file on timeout or error (covered in `tests/test_crm.py`).
 - `backup.demo` verifies SQLite online backup API visibility against uncheckpointed WAL writes (`backup_raw_file_copy` mutant), while the 200x concurrent-write consistency stress test lives in `tests/test_crm.py` (also deterministic via WAL + `wal_autocheckpoint=0`).
