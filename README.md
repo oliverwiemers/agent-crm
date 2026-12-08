@@ -18,7 +18,7 @@ cd agent-crm
 
 ## Run the CRM loop
 
-Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `audit`, `verify-audit`, and `status`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
+Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `audit`, `verify-audit`, `status`, and `backup`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
 
 Run these commands top to bottom after `./crm init`:
 
@@ -63,10 +63,11 @@ Pass `--actor` after the subcommand on write commands, not before the subcommand
 | `followup close <id>` | Positional `<id>` (required), `--actor` | Fails with `not_found` if absent or `already_closed` if closed. |
 | `audit` | `--by <actor>` (optional exact match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns entries newest first (`id` descending). No pagination in v1. |
 | `verify-audit` | `--anchor-file <path>` (optional), `--anchor-new` (optional, requires `--anchor-file`) | Verifies the full audit hash chain from genesis and continues past breaks. Reads the DB and writes only the anchor file. For a `real` database, `--anchor-file` must also be outside the repository (`refused` otherwise). Fails with `audit_broken` (with `error.details`) on chain or anchor errors, or `refused` on a foreign anchor `db_id` or in-repo real anchor path. |
+| `backup` | `--out <path>` (required) | Claims `--out` with `O_CREAT\|O_EXCL` (refusing any existing file, directory, or symlink, including dangling symlinks), copies with SQLite's online backup API, sets the backup file read-only (`0400`), and removes any partial file on failure. For a `real` database, `--out` must be outside the repository (`refused` otherwise). Reads `mode`, `db_id`, counts, `head_hash`, and `chain_ok` from the destination; a broken chain is still backed up and reported with `chain_ok: false`. |
 
 Shared validation rules apply across all commands:
 
-- Passed text arguments (`--name`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, `--by`, and `--anchor-file`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
+- Passed text arguments (`--name`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, `--by`, `--anchor-file`, and `--out`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
 - All IDs (`<id>` and `--contact`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`.
 - `--limit` accepts a base-10 integer from `1` to `500`, with a default of `20`. Non-integer or out-of-range values return `invalid_args`. Both `contact list` and `audit` cap at 500 with no pagination in v1.
 - Timestamps (`--due` and `--as-of`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
@@ -117,6 +118,7 @@ Each command returns fixed keys inside `data`:
 - `followup.close` returns `followup` and `audit_id`.
 - `audit` returns `entries`.
 - `verify-audit` returns `entries`, `head_hash` (genesis hash when the chain is empty), `redacted`, `bad_count` (total, uncapped), `bad_ids` (at most 100), and `first_bad_id` (integer or `null`). With `--anchor-file`, it also returns `known_bad` (`B` of the last anchor line, or the recorded baseline `B` on a fresh `--anchor-new` file) and `new_bad_ids` (bad IDs of entries after position `N` of the last anchor line, capped at 100).
+- `backup` returns `path` (string), `mode` (`"demo"` or `"real"`), `db_id` (string), integer row counts `contacts`, `notes`, `followups`, and `audit_entries`, `head_hash` (64-char hex string — genesis hash when the chain is empty — or `null` if the head hash is undecodable), and `chain_ok` (boolean), all read from the destination file.
 
 On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message` (plus optional `details`, which appears only on `audit_broken`):
 
@@ -129,14 +131,14 @@ If the subcommand is missing, unknown, or unparseable, `command` is `null`.
 Error codes map to two non-zero exit codes:
 
 - Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, `--anchor-new` without `--anchor-file`, a missing or empty `--anchor-file` without `--anchor-new`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
-- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, `refused` when a mode rule, real-mode path rule, `AGENT_CRM_EXPECT_MODE` check, or anchor `db_id` / real anchor-path check fails (such as `reset` on a `real` database, `init --mode real` without an explicit absolute outside-repo `AGENT_CRM_DB` or on an existing zero-byte or `demo` file, any command other than `status` on a `real` database failing the path rule, `verify-audit --anchor-file` inside the repo for a `real` database, an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value, or an anchor line belonging to another database), `audit_broken` (from `verify-audit` only, with `error.details`) when chain or anchor verification fails, or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
+- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, `refused` when a mode rule, real-mode path rule, `AGENT_CRM_EXPECT_MODE` check, backup target rule, or anchor `db_id` / real anchor-path check fails (such as `reset` on a `real` database, `init --mode real` without an explicit absolute outside-repo `AGENT_CRM_DB` or on an existing zero-byte or `demo` file, any command other than `status` on a `real` database failing the path rule, `verify-audit --anchor-file` or `backup --out` inside the repo for a `real` database, `backup --out` targeting an existing file, directory, or symlink including a dangling symlink, an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value, or an anchor line belonging to another database), `audit_broken` (from `verify-audit` only, with `error.details`) when chain or anchor verification fails, or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
 
 When multiple errors apply, checks run in this order:
 
 1. Argument parsing and validation return `invalid_args`.
 2. Actor resolution returns `missing_actor`.
 3. Database, anchor-file I/O, and `demo.json` checks return `db_error`.
-4. Mode, real-mode path, `AGENT_CRM_EXPECT_MODE`, and anchor `db_id` / real anchor-path rules return `refused`.
+4. Mode, real-mode path, `AGENT_CRM_EXPECT_MODE`, backup target/path, and anchor `db_id` / real anchor-path rules return `refused`.
 5. Record lookup, state, and chain/anchor verification checks return `not_found`, `already_closed`, or `audit_broken`.
 
 ## Audit trail
@@ -197,7 +199,7 @@ Real-mode databases are created with `init --mode real` and enforce a strict pat
 - `AGENT_CRM_DB` must be explicitly set to an absolute path outside the checkout running `crm` (checking lexical, physical-parent, and resolved ancestors via `samefile`, so direct in-repo paths, case-variant paths on case-insensitive volumes, in-repo symlinks, outside symlinks pointing into the repo, and macOS `/.vol` paths into the repo are all refused) and the file must not be hardlinked (`st_nlink <= 1`). After opening a `real` database (and before any write commits), `crm` re-checks that `os.stat(path)` matches the dev/ino of an `O_RDONLY` descriptor opened right before `connect`, that `st_nlink <= 1`, and that `outside_repo(path)` still holds; otherwise it returns `refused` with nothing written.
 - `init --mode real` creates an empty schema with zero seed rows, creates new parent directories with mode `0700`, and pre-creates the database file with `O_CREAT|O_EXCL` and mode `0600`. Inside the initialization transaction, it confirms the file is still zero bytes with no SQLite objects before creating the schema (otherwise returning `refused`), and failure cleanup unlinks the path only if it is still zero bytes and matches the created dev/ino. An existing zero-byte file at the target path is `refused` with a hint to remove it (demo `init` on a zero-byte file stays unchanged). Asking an existing database for the other mode (`init --mode real` on a `demo` DB or `init --mode demo` on a `real` DB) returns `refused` with file bytes unchanged; plain `init` without `--mode` keeps an existing database's mode.
 - Any command other than `status` targeting a `real` database that fails the path rule (for example, a real DB copied into `data/`, accessed through a relative `AGENT_CRM_DB`, via an in-repo symlink or an outside symlink pointing into the repo, via a case-variant or macOS `/.vol` in-repo path, or with `st_nlink > 1`) returns `refused` (exit `1`) with file bytes unchanged.
-- For a `real` database, `verify-audit --anchor-file` also requires the anchor path to satisfy the outside-repo check (`refused` otherwise, leaving files unchanged).
+- For a `real` database, `verify-audit --anchor-file` and `backup --out` also require their target paths to satisfy the outside-repo check (`refused` otherwise, leaving files unchanged).
 - Does not guarantee: a concurrent same-user process swapping path components during the check-to-open window (TOCTOU) can still win; the guard targets mistakes, not an adversary with write access (who can edit the file anyway).
 
 Set `AGENT_CRM_EXPECT_MODE` to `demo` or `real` to require that the target database matches that mode. An empty `AGENT_CRM_EXPECT_MODE` counts as unset. On commands that create a database (`init` or `reset` on an absent file, or `reset` on a legacy v1 file), the check compares against the mode about to be created (`demo`, or `real` for `init --mode real`). A mismatch or any non-empty value other than `demo` or `real` returns `refused` (exit `1`) without modifying or creating the file. `status` is exempt from `AGENT_CRM_EXPECT_MODE` refusal and reports `expect_mode_ok` instead (`null` when `mode` is `null`).
@@ -211,6 +213,28 @@ Commands other than `init`, `reset`, and `status` require a current schema v3 `a
 ```sh
 ./crm reset --yes --actor "triage-agent"
 ```
+
+## Backup and restore
+
+Create a consistent snapshot with `./crm backup --out <path>`:
+
+```sh
+./crm backup --out /tmp/crm-backup.db
+```
+
+`backup` claims `--out` with `O_CREAT|O_EXCL` (refusing any existing file, directory, or symlink, including dangling symlinks), copies the database with SQLite's online backup API (`sqlite3.Connection.backup`), sets the backup file read-only (`0400`), and removes any partial file if the backup fails. For a `real` database, `--out` must satisfy the outside-repo path check (`refused` otherwise). `mode`, `db_id`, table counts, `head_hash`, and `chain_ok` are read from the destination file; a database with a broken audit chain is still backed up and reported with `chain_ok: false`.
+
+There is no `restore` command. To restore from a backup, copy it to a new path (outside the repository for a `real` database), make the copy writable (`chmod 600`), point `AGENT_CRM_DB` at it, verify the audit chain, and start a new anchor file while keeping the old one:
+
+```sh
+cp /tmp/crm-backup.db /tmp/crm-restored.db
+chmod 600 /tmp/crm-restored.db
+export AGENT_CRM_DB=/tmp/crm-restored.db
+./crm status
+./crm verify-audit --anchor-file /tmp/crm-restored.anchor --anchor-new
+```
+
+The restored copy keeps the source `db_id`, because `db_id` names a lineage rather than a single file. Starting a new anchor file (while keeping the old one) is required when restoring to an earlier state so earlier checkpoints from the diverged branch do not conflict with new writes.
 
 ## Verify
 
