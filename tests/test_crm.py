@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -5013,6 +5014,139 @@ class CrmCliTest(unittest.TestCase):
         code, list_res, _ = self.run_crm("contact", "list", "--name", "Active Journal Writer", db_path=str(live_db))
         self.assertEqual(code, 0, list_res)
         self.assertEqual(len(list_res["data"]["contacts"]), 1)
+
+    def test_r5_backup_long_db_name_sidecar_variant_refused(self) -> None:
+        base = Path(self.tmpdir.name)
+        long_dir = base / "long_db_sidecar"
+        long_dir.mkdir()
+        case_probe = long_dir / "case_probe"
+        case_probe.write_bytes(b"")
+        fs_case_insensitive = os.path.exists(long_dir / "CASE_PROBE") and os.path.samefile(
+            str(case_probe), str(long_dir / "CASE_PROBE")
+        )
+        case_probe.unlink()
+        if not fs_case_insensitive:
+            self.skipTest("temp filesystem is case-sensitive")
+
+        db_name = ("a" * 233) + ".db"
+        self.assertEqual(len(db_name), 236)
+        long_db = long_dir / db_name
+        self.init_db(db_path=str(long_db))
+
+        code, err, _ = self.run_crm("backup", "--out", f"{long_db}-JOURNAL", db_path=str(long_db))
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["command"], "backup")
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertIn("Cannot verify --out is not a sidecar of the source database", err["error"]["message"])
+        self.assertEqual(sorted(p.name for p in long_dir.iterdir()), [db_name])
+
+        code, st_res, _ = self.run_crm("status", db_path=str(long_db))
+        self.assertEqual(code, 0, st_res)
+        self.assertEqual(st_res["data"]["kind"], "current")
+
+        other_dir = base / "long_db_other_dir"
+        other_dir.mkdir()
+        other_bak = other_dir / "bak.db"
+        code, ok_res, _ = self.run_crm("backup", "--out", str(other_bak), db_path=str(long_db))
+        self.assertEqual(code, 0, ok_res)
+        self.assertEqual(os.stat(other_bak).st_mode & 0o777, 0o400)
+        self.assertEqual(sorted(p.name for p in long_dir.iterdir()), [db_name])
+
+    def test_r5_backup_sidecar_probe_failure_fails_closed(self) -> None:
+        crm_mod = self._load_crm_module()
+        base = Path(self.tmpdir.name)
+        probe_dir = base / "probe_fail_closed"
+        probe_dir.mkdir()
+        src_db = probe_dir / "crm.db"
+        self.init_db(db_path=str(src_db))
+        target = crm_mod.Target(path=str(src_db), explicit=True, path_ok_for_real=False)
+        out_variant = probe_dir / "crm.db-JOURNAL"
+        orig_open = os.open
+        orig_stat = os.stat
+
+        for label, exc_to_raise in (
+            ("ENAMETOOLONG", OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))),
+            ("EACCES", PermissionError(errno.EACCES, os.strerror(errno.EACCES))),
+        ):
+            def fail_probe_open(
+                path: object, flags: int, *args: object, _exc: OSError = exc_to_raise, **kwargs: object
+            ) -> int:
+                path_str = os.fspath(path)
+                if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
+                    raise _exc
+                return orig_open(path_str, flags, *args, **kwargs)
+
+            with mock.patch.object(crm_mod.os, "open", side_effect=fail_probe_open):
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    crm_mod.handle_backup({"out": str(out_variant)}, None, target)
+            self.assertEqual(ctx.exception.code, "refused", f"{label}: {ctx.exception}")
+            self.assertIn(
+                "Cannot verify --out is not a sidecar of the source database",
+                ctx.exception.message,
+                f"{label}: {ctx.exception}",
+            )
+            self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"], label)
+
+        def fail_probe_stat(path: object, *args: object, **kwargs: object):
+            path_str = os.fspath(path)
+            if os.path.basename(path_str).startswith("crm.db-JOURNAL."):
+                raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))
+            return orig_stat(path_str, *args, **kwargs)
+
+        with mock.patch.object(crm_mod.os, "stat", side_effect=fail_probe_stat):
+            with self.assertRaises(crm_mod.CrmError) as stat_ctx:
+                crm_mod.handle_backup({"out": str(out_variant)}, None, target)
+        self.assertEqual(stat_ctx.exception.code, "refused")
+        self.assertIn("Cannot verify --out is not a sidecar of the source database", stat_ctx.exception.message)
+        self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"])
+
+        attempts = [0]
+
+        def always_collide(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            path_str = os.fspath(path)
+            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
+                attempts[0] += 1
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), path_str)
+            return orig_open(path_str, flags, *args, **kwargs)
+
+        with mock.patch.object(crm_mod.os, "open", side_effect=always_collide):
+            with self.assertRaises(crm_mod.CrmError) as col_ctx:
+                crm_mod.handle_backup({"out": str(out_variant)}, None, target)
+        self.assertEqual(col_ctx.exception.code, "refused")
+        self.assertEqual(attempts[0], 5)
+        self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"])
+
+        transient = [0]
+        same_dir_bak = probe_dir / "same_dir_retry.db"
+
+        def collide_twice_then_succeed(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            path_str = os.fspath(path)
+            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal.") and transient[0] < 2:
+                transient[0] += 1
+                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), path_str)
+            return orig_open(path_str, flags, *args, **kwargs)
+
+        with mock.patch.object(crm_mod.os, "open", side_effect=collide_twice_then_succeed):
+            mode, data = crm_mod.handle_backup({"out": str(same_dir_bak)}, None, target)
+        self.assertEqual(mode, "demo")
+        self.assertEqual(transient[0], 2)
+        self.assertEqual(data["path"], os.path.abspath(str(same_dir_bak)))
+        self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db", "same_dir_retry.db"])
+
+        other_dir = base / "probe_other_dir"
+        other_dir.mkdir()
+        other_bak = other_dir / "bak.db"
+
+        def forbid_any_probe(path: object, flags: int, *args: object, **kwargs: object) -> int:
+            path_str = os.fspath(path)
+            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-"):
+                raise AssertionError(f"unexpected probe outside source directory: {path_str}")
+            return orig_open(path_str, flags, *args, **kwargs)
+
+        with mock.patch.object(crm_mod.os, "open", side_effect=forbid_any_probe):
+            mode, data = crm_mod.handle_backup({"out": str(other_bak)}, None, target)
+        self.assertEqual(mode, "demo")
+        self.assertEqual(data["path"], os.path.abspath(str(other_bak)))
 
     def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
         self.init_db()

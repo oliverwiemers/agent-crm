@@ -511,25 +511,42 @@ def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out
             fd = os.open(probe_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
         except FileExistsError:
             continue
-        except OSError:
-            return False
+        except OSError as exc:
+            raise CrmError(
+                "refused",
+                f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
+            ) from None
         probe_key: Optional[Tuple[int, int]] = None
         try:
-            st = os.fstat(fd)
+            try:
+                st = os.fstat(fd)
+            except OSError as exc:
+                raise CrmError(
+                    "refused",
+                    f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
+                ) from None
             probe_key = (st.st_dev, st.st_ino)
             os.close(fd)
             fd = -1
             try:
                 out_st = os.stat(os.path.join(out_dir, f"{out_base}.{token}"))
-            except OSError:
+            except FileNotFoundError:
                 return False
+            except OSError as exc:
+                raise CrmError(
+                    "refused",
+                    f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
+                ) from None
             return (out_st.st_dev, out_st.st_ino) == probe_key
         finally:
             if fd >= 0:
                 os.close(fd)
             if probe_key is not None:
                 _unlink_if_same_file(probe_path, probe_key)
-    return False
+    raise CrmError(
+        "refused",
+        "Cannot verify --out is not a sidecar of the source database: probe name collision",
+    )
 
 
 def _is_source_sidecar_path(out_path: str, source_path: str) -> bool:
