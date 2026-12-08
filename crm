@@ -2043,6 +2043,13 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
                 "refused",
                 f"Backup must be written to a different directory than the source database: {os.path.dirname(out_path)}",
             )
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar_path = out_path + suffix
+            if os.path.lexists(sidecar_path):
+                raise CrmError(
+                    "refused",
+                    f"Refusing to back up over an existing SQLite sidecar: {sidecar_path}",
+                )
         claim_fd, created_key = _claim_backup_file(out_path)
         dst_conn: Optional[sqlite3.Connection] = None
         verify_conn: Optional[sqlite3.Connection] = None

@@ -4808,34 +4808,7 @@ class CrmCliTest(unittest.TestCase):
         )
         self.assertEqual(code, 0, add_res)
 
-        # (b) Finding 1 mirror: source D/bak.db-journal and D/bak.db-wal with --out D/bak.db ->
-        #     refused, source still present and usable.
-        for suffix in ("-journal", "-wal"):
-            mirror_dir = base / f"mirror_{suffix.lstrip('-')}"
-            mirror_dir.mkdir()
-            mirror_src = mirror_dir / f"bak.db{suffix}"
-            mirror_out = mirror_dir / "bak.db"
-            self.init_db(db_path=str(mirror_src))
-            mirror_bytes = mirror_src.read_bytes()
-
-            code, err, _ = self.run_crm("backup", "--out", str(mirror_out), db_path=str(mirror_src))
-            self.assertEqual(code, 1, f"mirror {suffix}: expected exit 1, got {code}: {err}")
-            self.assertEqual(err["command"], "backup", f"mirror {suffix}: {err}")
-            self.assertEqual(err["error"]["code"], "refused", f"mirror {suffix}: {err}")
-            self.assertTrue(mirror_src.exists(), f"mirror {suffix}: source DB was deleted")
-            self.assertFalse(mirror_out.exists(), f"mirror {suffix}: backup file was created")
-            self.assertEqual(mirror_src.read_bytes(), mirror_bytes)
-
-            code, st_res, _ = self.run_crm("status", db_path=str(mirror_src))
-            self.assertEqual(code, 0, st_res)
-            self.assertEqual(st_res["data"]["kind"], "current")
-            code, m_add, _ = self.run_crm(
-                "contact", "add", "--kind", "person", "--name", f"Mirror {suffix}", "--actor", "ops",
-                db_path=str(mirror_src),
-            )
-            self.assertEqual(code, 0, m_add)
-
-        # (c) Source reached via a symlink in dir A pointing to a file in dir B:
+        # (b) Source reached via a symlink in dir A pointing to a file in dir B:
         #     --out in A refused and --out in B refused.
         dir_a = base / "symlink_src_a"
         dir_b = base / "symlink_src_b"
@@ -4856,7 +4829,7 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
             self.assertFalse(bad_out.exists(), f"{label}: created {bad_out}")
 
-        # (d) --out in a different directory (including a subdirectory of the source dir) succeeds.
+        # (c) --out in a different directory (including a subdirectory of the source dir) succeeds.
         sub_dir = src_dir / "backups"
         sub_dir.mkdir()
         sub_bak = sub_dir / "in_subdir.db"
@@ -4926,6 +4899,92 @@ class CrmCliTest(unittest.TestCase):
         code, list_res, _ = self.run_crm("contact", "list", "--name", "Active Journal Writer", db_path=str(live_db))
         self.assertEqual(code, 0, list_res)
         self.assertEqual(len(list_res["data"]["contacts"]), 1)
+
+    def test_r5_backup_refuses_sidecar_named_source_mirror(self) -> None:
+        base = Path(self.tmpdir.name)
+        for suffix in ("-journal", "-wal"):
+            mirror_dir = base / f"mirror_{suffix.lstrip('-')}"
+            mirror_dir.mkdir()
+            mirror_src = mirror_dir / f"bak.db{suffix}"
+            mirror_out = mirror_dir / "bak.db"
+            self.init_db(db_path=str(mirror_src))
+            mirror_bytes = mirror_src.read_bytes()
+
+            code, err, _ = self.run_crm("backup", "--out", str(mirror_out), db_path=str(mirror_src))
+            self.assertEqual(code, 1, f"mirror {suffix}: expected exit 1, got {code}: {err}")
+            self.assertEqual(err["command"], "backup", f"mirror {suffix}: {err}")
+            self.assertEqual(err["error"]["code"], "refused", f"mirror {suffix}: {err}")
+            self.assertTrue(mirror_src.exists(), f"mirror {suffix}: source DB was deleted")
+            self.assertFalse(mirror_out.exists(), f"mirror {suffix}: backup file was created")
+            self.assertEqual(mirror_src.read_bytes(), mirror_bytes)
+
+            code, st_res, _ = self.run_crm("status", db_path=str(mirror_src))
+            self.assertEqual(code, 0, st_res)
+            self.assertEqual(st_res["data"]["kind"], "current")
+            code, m_add, _ = self.run_crm(
+                "contact", "add", "--kind", "person", "--name", f"Mirror {suffix}", "--actor", "ops",
+                db_path=str(mirror_src),
+            )
+            self.assertEqual(code, 0, m_add)
+
+    def test_r5_backup_refuses_existing_destination_sidecar(self) -> None:
+        base = Path(self.tmpdir.name)
+        src_dir = base / "dest_sidecar_src"
+        src_dir.mkdir()
+        src_db = src_dir / "source.db"
+        self.init_db(db_path=str(src_db))
+
+        for journal_mode in ("delete", "wal"):
+            conn = sqlite3.connect(str(src_db), isolation_level=None)
+            try:
+                self.assertEqual(
+                    conn.execute(f"PRAGMA journal_mode={journal_mode.upper()}").fetchone()[0].lower(),
+                    journal_mode,
+                )
+            finally:
+                conn.close()
+
+            for suffix in ("-journal", "-wal", "-shm"):
+                tag = f"{journal_mode}_{suffix.lstrip('-')}"
+
+                # Third CRM DB at <out><suffix> in a separate backup directory.
+                crm_dst_dir = base / f"dst_crm_{tag}"
+                crm_dst_dir.mkdir()
+                out_path = crm_dst_dir / "bak.db"
+                third_db = crm_dst_dir / f"bak.db{suffix}"
+                self.init_db(db_path=str(third_db))
+                third_bytes = third_db.read_bytes()
+                third_mode = os.stat(third_db).st_mode & 0o777
+
+                code, err, _ = self.run_crm("backup", "--out", str(out_path), db_path=str(src_db))
+                self.assertEqual(code, 1, f"crm {tag}: expected exit 1, got {code}: {err}")
+                self.assertEqual(err["command"], "backup", f"crm {tag}: {err}")
+                self.assertEqual(err["error"]["code"], "refused", f"crm {tag}: {err}")
+                self.assertFalse(out_path.exists(), f"crm {tag}: backup file was created")
+                self.assertEqual(sorted(p.name for p in crm_dst_dir.iterdir()), [third_db.name], f"crm {tag}")
+                self.assertEqual(third_db.read_bytes(), third_bytes, f"crm {tag}: third CRM DB bytes changed")
+                self.assertEqual(os.stat(third_db).st_mode & 0o777, third_mode, f"crm {tag}: third CRM DB mode changed")
+                code, st_res, _ = self.run_crm("status", db_path=str(third_db))
+                self.assertEqual(code, 0, st_res)
+                self.assertEqual(st_res["data"]["kind"], "current")
+
+                # Plain 0400 text file at <out><suffix> in a separate backup directory.
+                txt_dst_dir = base / f"dst_txt_{tag}"
+                txt_dst_dir.mkdir()
+                txt_out = txt_dst_dir / "bak.db"
+                third_txt = txt_dst_dir / f"bak.db{suffix}"
+                sentinel = f"keep-me-{tag}\n".encode("utf-8")
+                third_txt.write_bytes(sentinel)
+                os.chmod(third_txt, 0o400)
+
+                code, err, _ = self.run_crm("backup", "--out", str(txt_out), db_path=str(src_db))
+                self.assertEqual(code, 1, f"txt {tag}: expected exit 1, got {code}: {err}")
+                self.assertEqual(err["command"], "backup", f"txt {tag}: {err}")
+                self.assertEqual(err["error"]["code"], "refused", f"txt {tag}: {err}")
+                self.assertFalse(txt_out.exists(), f"txt {tag}: backup file was created")
+                self.assertEqual(sorted(p.name for p in txt_dst_dir.iterdir()), [third_txt.name], f"txt {tag}")
+                self.assertEqual(third_txt.read_bytes(), sentinel, f"txt {tag}: plain file bytes changed")
+                self.assertEqual(os.stat(third_txt).st_mode & 0o777, 0o400, f"txt {tag}: plain file mode changed")
 
     def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
         self.init_db()
