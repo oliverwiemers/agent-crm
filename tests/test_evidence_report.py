@@ -647,6 +647,319 @@ class EvidenceReportTest(unittest.TestCase):
         self.assertIn("FAIL: evidence_report.py:", proc_corrupt.stderr)
         self.assertFalse((self.evidence_dir / "evidence.md").exists())
 
+    def test_claim_check_fails_on_wrong_variant_demo_init_for_mode_real(self) -> None:
+        self._write_feature(
+            "modes",
+            [
+                (
+                    "modes.init_real",
+                    "initialize an empty real database",
+                    "./crm init --mode real",
+                    'exit 0; `ok: true`, `command: "init"`, `mode: "real"`, `data{db_path,created:true,contacts:0}`',
+                    "`init.idempotent`",
+                )
+            ],
+        )
+        transcript = (
+            "## init.idempotent [feature=init] [entry=./crm init]\n"
+            "$ ./crm init\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "init", "mode": "demo", "data": {"db_path": "/tmp/a.db", "created": false, "contacts": 5}}\n'
+            "result=PASS: idempotent\n\n"
+            "overall=PASS\n"
+        )
+        self._write_run(
+            "PASS",
+            [{"step": "init.idempotent", "passed": True, "detail": "idempotent"}],
+            transcript,
+        )
+
+        proc = self._run_report()
+        self.assertEqual(proc.returncode, 1)
+        self.assertIn("--mode", proc.stderr)
+        ev_json = json.loads((self.evidence_dir / "evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(ev_json["overall_status"], "FAIL")
+        self.assertEqual(ev_json["tasks"][0]["status"], "FAIL")
+        self.assertFalse(ev_json["tasks"][0]["claim_check"]["passed"])
+        self.assertIn("--mode", ev_json["tasks"][0]["claim_check"]["problem"])
+
+    def test_claim_check_fails_on_missing_required_flag_and_enforces_token_boundary(self) -> None:
+        self._write_feature(
+            "audit",
+            [
+                (
+                    "audit.filter_by_actor",
+                    "filter audit entries by exact actor",
+                    "./crm audit --by <actor>",
+                    'exit 0; `ok: true`, `command: "audit"`, `mode`, `data.entries[]`',
+                    "`audit.all`",
+                )
+            ],
+        )
+        for label, recorded_cmd in (
+            ("missing_flag", "./crm audit"),
+            ("prefix_only_flag", "./crm audit --by-other triage-agent"),
+        ):
+            with self.subTest(label=label):
+                transcript = (
+                    "## audit.all [feature=audit] [entry=./crm audit]\n"
+                    f"$ {recorded_cmd}\n"
+                    "exit_code=0\n"
+                    'stdout={"ok": true, "command": "audit", "mode": "demo", "data": {"entries": []}}\n'
+                    "result=PASS: audit ok\n\n"
+                    "overall=PASS\n"
+                )
+                self._write_run(
+                    "PASS",
+                    [{"step": "audit.all", "passed": True, "detail": "audit ok"}],
+                    transcript,
+                )
+                proc = self._run_report()
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn("--by", proc.stderr)
+                ev_json = json.loads((self.evidence_dir / "evidence.json").read_text(encoding="utf-8"))
+                self.assertEqual(ev_json["overall_status"], "FAIL")
+                self.assertEqual(ev_json["tasks"][0]["status"], "FAIL")
+                self.assertFalse(ev_json["tasks"][0]["claim_check"]["passed"])
+
+    def test_claim_check_fails_on_literal_pair_mismatch_missing_key_and_type_mismatch(self) -> None:
+        cases = [
+            (
+                "mode_demo_vs_real",
+                "./crm init --mode real",
+                'exit 0; `ok: true`, `command: "init"`, `mode: "real"`, `data{created:true}`',
+                "./crm init --mode real",
+                '{"ok": true, "command": "init", "mode": "demo", "data": {"created": true}}',
+                'mode="real"',
+                'mode="demo"',
+            ),
+            (
+                "nested_bool_mismatch",
+                "./crm status",
+                'exit 0; `ok: true`, `command: "status"`, `data{path_ok:false}`',
+                "./crm status",
+                '{"ok": true, "command": "status", "mode": "real", "data": {"path_ok": true}}',
+                "path_ok=false",
+                "path_ok=true",
+            ),
+            (
+                "missing_key_mismatch",
+                "./crm note add --contact <id> --channel email --body <text> --actor <agent>",
+                'exit 0; `ok: true`, `command: "note.add"`, `data.note{channel:"email"}`',
+                "AGENT_CRM_ACTOR=ops ./crm note add --contact 5 --channel email --body Hi",
+                '{"ok": true, "command": "note.add", "mode": "demo", "data": {"note": {"id": 1}}}',
+                'channel="email"',
+                "channel=<missing>",
+            ),
+            (
+                "bool_false_does_not_match_int_zero",
+                "./crm init --mode real",
+                'exit 0; `ok: true`, `command: "init"`, `data{contacts:0}`',
+                "./crm init --mode real",
+                '{"ok": true, "command": "init", "mode": "real", "data": {"contacts": false}}',
+                "contacts=0",
+                "contacts=false",
+            ),
+            (
+                "int_one_does_not_match_bool_true",
+                "./crm init --mode real",
+                'exit 0; `ok: true`, `command: "init"`, `data{created:true}`',
+                "./crm init --mode real",
+                '{"ok": true, "command": "init", "mode": "real", "data": {"created": 1}}',
+                "created=true",
+                "created=1",
+            ),
+        ]
+        for label, cmd_cell, env_cell, recorded_cmd, stdout_json, exp_hint, obs_hint in cases:
+            with self.subTest(label=label):
+                self._write_feature(
+                    "lit",
+                    [("lit.case", label, cmd_cell, env_cell, "`step.one`")],
+                )
+                transcript = (
+                    "## step.one [feature=lit] [entry=./crm]\n"
+                    f"$ {recorded_cmd}\n"
+                    "exit_code=0\n"
+                    f"stdout={stdout_json}\n"
+                    "result=PASS: ran\n\n"
+                    "overall=PASS\n"
+                )
+                self._write_run(
+                    "PASS",
+                    [{"step": "step.one", "passed": True, "detail": "ran"}],
+                    transcript,
+                )
+                proc = self._run_report()
+                self.assertEqual(proc.returncode, 1)
+                self.assertIn(exp_hint, proc.stderr)
+                self.assertIn(obs_hint, proc.stderr)
+                ev_json = json.loads((self.evidence_dir / "evidence.json").read_text(encoding="utf-8"))
+                self.assertEqual(ev_json["overall_status"], "FAIL")
+                self.assertEqual(ev_json["tasks"][0]["status"], "FAIL")
+                self.assertFalse(ev_json["tasks"][0]["claim_check"]["passed"])
+
+    def test_claim_check_optional_bracketed_flags_actor_and_equals_form(self) -> None:
+        self._write_feature(
+            "flags",
+            [
+                (
+                    "flags.optional_limit",
+                    "optional bracketed flag is not required",
+                    "./crm audit [--limit <n>]",
+                    'exit 0; `ok: true`, `command: "audit"`',
+                    "`audit.all`",
+                ),
+                (
+                    "flags.actor_and_optional_email",
+                    "--actor and bracketed --email are not required on CLI",
+                    "./crm contact add --kind person --name <name> [--email <email>] --actor <agent>",
+                    'exit 0; `ok: true`, `command: "contact.add"`, `data.contact{id,kind:"person",email:null}`',
+                    "`contact.add`",
+                ),
+                (
+                    "flags.equals_form_accepted",
+                    "--flag=value satisfies required flag while bracketed flag is omitted",
+                    "./crm verify-audit --anchor-file <path> [--anchor-new]",
+                    'exit 0; `ok: true`, `command: "verify-audit"`, `data{entries:3}`',
+                    "`audit.anchor`",
+                ),
+                (
+                    "flags.skip_unaffected",
+                    "SKIP task is unaffected by flag or literal checks",
+                    "./crm init --mode real",
+                    'exit 0; `ok: true`, `mode: "real"`, `data{created:true}`',
+                    "`real.skipped`",
+                ),
+            ],
+        )
+        transcript = (
+            "## audit.all [feature=audit] [entry=./crm audit]\n"
+            "$ ./crm audit\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "audit", "mode": "demo", "data": {"entries": []}}\n'
+            "result=PASS: ok\n\n"
+            "## contact.add [feature=contact] [entry=./crm contact add]\n"
+            "$ AGENT_CRM_ACTOR=ops ./crm contact add --kind person --name Ada\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "contact.add", "mode": "demo", "data": {"contact": {"id": 5, "kind": "person", "name": "Ada", "email": null}}}\n'
+            "result=PASS: ok\n\n"
+            "## audit.anchor [feature=audit] [entry=./crm verify-audit]\n"
+            "$ ./crm verify-audit --anchor-file=/tmp/a.anchor\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "verify-audit", "mode": "demo", "data": {"entries": 3}}\n'
+            "result=PASS: ok\n\n"
+            "result=SKIP: skipped on platform\n\n"
+            "overall=PASS\n"
+        )
+        steps = [
+            {"step": "audit.all", "passed": True, "detail": "ok"},
+            {"step": "contact.add", "passed": True, "detail": "ok"},
+            {"step": "audit.anchor", "passed": True, "detail": "ok"},
+            {"step": "real.skipped", "passed": True, "skipped": True, "detail": "skipped"},
+        ]
+        self._write_run("PASS", steps, transcript)
+
+        proc = self._run_report()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        ev_json = json.loads((self.evidence_dir / "evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(ev_json["overall_status"], "PASS")
+        self.assertEqual(ev_json["counts"]["pass"], 3)
+        self.assertEqual(ev_json["counts"]["skip"], 1)
+
+    def test_claim_check_arrays_alternatives_non_literals_and_multi_command_flags(self) -> None:
+        self._write_feature(
+            "complex",
+            [
+                (
+                    "complex.array_and_placeholders",
+                    "matches literal inside array element and ignores placeholders/non-literals",
+                    "./crm contact show <id>",
+                    'exit 0; `ok: true`, `command: "contact.show"`, `data.notes[]{id,channel:"email",body:<text>,ts:2025-03-15}`',
+                    "`contact.show`",
+                ),
+                (
+                    "complex.alternatives",
+                    "supports literal alternation with pipe",
+                    "./crm status",
+                    'exit 0; `ok: true`, `command: "status"`, `data{kind:"damaged"\\|"foreign",mode:null}`',
+                    "`status.foreign`",
+                ),
+                (
+                    "complex.multi_cmd_flags",
+                    "checks required flags per command in multi-command cell",
+                    "run `./crm verify-audit --anchor-file <path>`, `./crm status`",
+                    "exit 0; `ok: true`",
+                    "`multi.ok`",
+                ),
+            ],
+        )
+        transcript = (
+            "## contact.show [feature=contact] [entry=./crm contact show]\n"
+            "$ ./crm contact show 5\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "contact.show", "mode": "demo", "data": {"contact": {"id": 5}, "notes": [{"id": 1, "channel": "note"}, {"id": 2, "channel": "email"}]}}\n'
+            "result=PASS: ok\n\n"
+            "## status.foreign [feature=status] [entry=./crm status]\n"
+            "$ ./crm status\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "status", "mode": null, "data": {"kind": "foreign", "mode": null}}\n'
+            "result=PASS: ok\n\n"
+            "## multi.ok [feature=multi] [entry=./crm]\n"
+            "$ ./crm verify-audit --anchor-file /tmp/a.anchor\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "verify-audit", "mode": "demo", "data": {}}\n'
+            "## multi.ok [feature=multi] [entry=./crm]\n"
+            "$ ./crm status\n"
+            "exit_code=0\n"
+            'stdout={"ok": true, "command": "status", "mode": "demo", "data": {}}\n'
+            "result=PASS: ok\n\n"
+            "overall=PASS\n"
+        )
+        steps = [
+            {"step": "contact.show", "passed": True, "detail": "ok"},
+            {"step": "status.foreign", "passed": True, "detail": "ok"},
+            {"step": "multi.ok", "passed": True, "detail": "ok"},
+        ]
+        self._write_run("PASS", steps, transcript)
+
+        proc = self._run_report()
+        self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+        ev_json = json.loads((self.evidence_dir / "evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(ev_json["overall_status"], "PASS")
+        self.assertEqual(ev_json["counts"]["pass"], 3)
+
+        # Now drop --anchor-file from verify-audit in multi.ok and confirm per-command flag check fails.
+        transcript_missing = transcript.replace("--anchor-file /tmp/a.anchor", "")
+        self._write_run("PASS", steps, transcript_missing)
+        proc2 = self._run_report()
+        self.assertEqual(proc2.returncode, 1)
+        self.assertIn("--anchor-file", proc2.stderr)
+        ev_json2 = json.loads((self.evidence_dir / "evidence.json").read_text(encoding="utf-8"))
+        self.assertEqual(ev_json2["tasks"][2]["status"], "FAIL")
+        self.assertIn("--anchor-file", ev_json2["tasks"][2]["claim_check"]["problem"])
+
+    def test_parsers_handle_quoted_flags_nested_brackets_and_non_literal_envelope_values(self) -> None:
+        mod = self._load_report_module()
+        specs = mod.parse_command_flag_claims(
+            './crm note add --contact <id> --body "--not-a-flag" [--channel <ch> [--extra]] --actor <agent> -- --positional'
+        )
+        self.assertEqual(specs, [(("note", "add"), ("--contact", "--body"))])
+
+        lits = mod.parse_literal_envelope_pairs(
+            'exit 0; `ok: true`, `command: "init"`, `error.code: "refused"`, '
+            '`mode: "real"`, `data{mode:"real",created:true,contacts:0,label:"a: b",placeholder:"<val>",shape,other:<x>,bad:"a"|<y>}`, '
+            'prose outside: true, `Usage:`'
+        )
+        self.assertEqual(
+            lits,
+            [
+                ("mode", ("real",)),
+                ("created", (True,)),
+                ("contacts", (0,)),
+                ("label", ("a: b",)),
+            ],
+        )
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -25,6 +25,7 @@ RESULT_LINE_RE = re.compile(r"^result=(PASS|FAIL|SKIP):\s*(.*)$")
 SINGLE_WORD_COMMANDS = frozenset({"init", "status", "reset", "audit", "verify-audit", "backup"})
 SUBCMD_TOKEN_RE = re.compile(r"^[A-Za-z][A-Za-z0-9_-]*$")
 ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=.*$")
+FLAG_TOKEN_RE = re.compile(r"^(--[A-Za-z0-9][A-Za-z0-9_-]*)(?:=.*)?$")
 CRM_CLAIM_START_RE = re.compile(r"(?:^|(?<=[\s,;(`]))\./crm(?=$|[\s,;)`])")
 NEXT_CRM_BOUNDARY_RE = re.compile(r"\s+(?:(?:and|or)\s+)?`?\./crm(?=$|[\s,;)`])")
 EXIT_GROUP_RE = re.compile(
@@ -38,6 +39,12 @@ ERROR_CODE_RE = re.compile(
     r'\berror\.code\s*:\s*("[^"]*"(?:\s*`?\s*\|\s*`?\s*"[^"]*")*)',
 )
 OK_FIELD_RE = re.compile(r"(?<![A-Za-z0-9_.])ok\s*:\s*(true|false)\b")
+BACKTICK_SPAN_RE = re.compile(r"`([^`]+)`")
+KEY_COLON_RE = re.compile(r"([A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*)\s*:")
+JSON_STRING_RE = re.compile(r'"(?:[^"\\]|\\.)*"')
+JSON_NUMBER_RE = re.compile(r"-?(?:0|[1-9]\d*)(?:\.\d+)?(?:[eE][+-]?\d+)?")
+LITERAL_END_CHARS = frozenset(",}]);|")
+HANDLED_ENVELOPE_KEYS = frozenset({"ok", "command", "error.code"})
 
 
 def _strip_backticks(value: str) -> str:
@@ -258,29 +265,127 @@ def _slice_command_chunk(text: str, start: int) -> str:
     return text[start:i].strip()
 
 
-def parse_command_claims(command_cell: str) -> List[Tuple[str, ...]]:
-    """Extract all `./crm <group> [<sub>]` command claims from a task's Command cell.
+def _tokenize_outside_brackets(text: str) -> List[Tuple[str, bool]]:
+    """Split text into (token, was_quoted) pairs, ignoring content inside [...] outside quotes."""
+    tokens: List[Tuple[str, bool]] = []
+    buf: List[str] = []
+    token_started = False
+    token_quoted = False
+    depth = 0
+    in_quote: Optional[str] = None
+    i = 0
+    n = len(text)
+
+    def flush() -> None:
+        nonlocal buf, token_started, token_quoted
+        if token_started:
+            tokens.append(("".join(buf), token_quoted))
+            buf = []
+            token_started = False
+            token_quoted = False
+
+    while i < n:
+        ch = text[i]
+        if in_quote is not None:
+            if ch == in_quote:
+                in_quote = None
+            elif ch == "\\" and in_quote == '"' and i + 1 < n:
+                i += 1
+                if depth == 0:
+                    buf.append(text[i])
+            else:
+                if depth == 0:
+                    buf.append(ch)
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            in_quote = ch
+            if depth == 0 and not token_started:
+                token_started = True
+                token_quoted = True
+            i += 1
+            continue
+        if ch == "[":
+            if depth == 0:
+                flush()
+            depth += 1
+            i += 1
+            continue
+        if ch == "]":
+            if depth > 0:
+                depth -= 1
+            i += 1
+            continue
+        if depth > 0:
+            i += 1
+            continue
+        if ch.isspace():
+            flush()
+            i += 1
+            continue
+        token_started = True
+        buf.append(ch)
+        i += 1
+
+    flush()
+    return tokens
+
+
+def _extract_required_flags(tokenized_argv: Sequence[Tuple[str, bool]]) -> Tuple[str, ...]:
+    """Extract required `--flag` names from unbracketed, unquoted argv tokens (excluding `--actor`)."""
+    flags: List[str] = []
+    for tok, was_quoted in tokenized_argv:
+        if was_quoted:
+            continue
+        if tok == "--":
+            break
+        match = FLAG_TOKEN_RE.match(tok)
+        if not match:
+            continue
+        flag_name = match.group(1)
+        if flag_name == "--actor":
+            continue
+        if flag_name not in flags:
+            flags.append(flag_name)
+    return tuple(flags)
+
+
+def parse_command_flag_claims(command_cell: str) -> List[Tuple[Tuple[str, ...], Tuple[str, ...]]]:
+    """Extract all `(cmd_tokens, required_flags)` claims from a task's Command cell.
 
     Policy: if a Command cell lists multiple `./crm ...` invocations (whether in
     separate backticked spans or separated by commas / `and` / `;` / `&&`),
-    ALL of them are extracted in order (deduplicated) and every claimed command
-    must have a matching invocation in the task's proof steps. If the Command
-    cell contains no `./crm` token, returns [] ("no CLI command claimed").
+    ALL of them are extracted in order (deduplicated by `(cmd_tokens, required_flags)`)
+    and every claimed command must have a matching invocation with all its required
+    flags. Non-bracketed `--flag` tokens are required except `--actor`.
+    If the Command cell contains no `./crm` token, returns [].
     """
-    claims: List[Tuple[str, ...]] = []
+    claims: List[Tuple[Tuple[str, ...], Tuple[str, ...]]] = []
     for match in CRM_CLAIM_START_RE.finditer(command_cell):
         chunk = _slice_command_chunk(command_cell, match.start())
-        tokens = _safe_shlex_split(chunk)
-        if not tokens or tokens[0] != "./crm":
+        tokenized = _tokenize_outside_brackets(chunk)
+        if not tokenized or tokenized[0][0] != "./crm":
             continue
-        cmd_tokens = _extract_command_tokens(tokens[1:])
+        argv = [tok for tok, _ in tokenized[1:]]
+        cmd_tokens = _extract_command_tokens(argv)
+        req_flags = _extract_required_flags(tokenized[1:])
+        pair = (cmd_tokens, req_flags)
+        if pair not in claims:
+            claims.append(pair)
+    return claims
+
+
+def parse_command_claims(command_cell: str) -> List[Tuple[str, ...]]:
+    """Extract all `./crm <group> [<sub>]` command claims from a task's Command cell."""
+    claims: List[Tuple[str, ...]] = []
+    for cmd_tokens, _req_flags in parse_command_flag_claims(command_cell):
         if cmd_tokens not in claims:
             claims.append(cmd_tokens)
     return claims
 
 
-def normalize_recorded_command(raw_command: str) -> Optional[Tuple[str, ...]]:
-    """Normalize a transcript command line to `./crm` group/subcommand tokens.
+def _extract_recorded_crm_argv(raw_command: str) -> Optional[List[str]]:
+    """Extract argv tokens after the `crm` binary from a recorded transcript command line.
 
     Strips `(cd ... && ...)` wrappers, leading env assignments (`VAR=...`) or
     `env [-u VAR]`, absolute paths to a `crm` copy, and trailing `)`.
@@ -320,11 +425,162 @@ def normalize_recorded_command(raw_command: str) -> Optional[Tuple[str, ...]]:
         tokens = tokens[1:]
     if not _is_crm_binary(tokens[0]):
         return None
-    return _extract_command_tokens(tokens[1:])
+    return tokens[1:]
+
+
+def _extract_recorded_flags(argv: Sequence[str]) -> Set[str]:
+    """Extract all `--flag` names present as whole tokens (or `--flag=value`) in recorded argv."""
+    flags: Set[str] = set()
+    for tok in argv:
+        if tok == "--":
+            break
+        match = FLAG_TOKEN_RE.match(tok)
+        if match:
+            flags.add(match.group(1))
+    return flags
+
+
+def normalize_recorded_command(raw_command: str) -> Optional[Tuple[str, ...]]:
+    """Normalize a transcript command line to `./crm` group/subcommand tokens."""
+    argv = _extract_recorded_crm_argv(raw_command)
+    if argv is None:
+        return None
+    return _extract_command_tokens(argv)
+
+
+def _json_value_key(val: Any) -> Tuple[str, Any]:
+    if isinstance(val, bool):
+        return ("bool", val)
+    if val is None:
+        return ("null", None)
+    if isinstance(val, (int, float)):
+        return ("num", float(val))
+    return ("str", val)
+
+
+def _json_values_equal(actual: Any, expected: Any) -> bool:
+    if isinstance(expected, bool) or isinstance(actual, bool):
+        return type(actual) is type(expected) and actual == expected
+    if expected is None or actual is None:
+        return actual is None and expected is None
+    if isinstance(expected, (int, float)) and isinstance(actual, (int, float)):
+        return actual == expected
+    return type(actual) is type(expected) and actual == expected
+
+
+def _parse_one_literal(span: str, pos: int) -> Tuple[bool, Any, int]:
+    """Parse one JSON literal (string, bool, null, number) at span[pos], rejecting placeholders."""
+    n = len(span)
+    if pos >= n:
+        return False, None, pos
+
+    if span[pos] == '"':
+        sm = JSON_STRING_RE.match(span, pos)
+        if not sm:
+            return False, None, pos
+        end = sm.end()
+        if end < n and not span[end].isspace() and span[end] not in LITERAL_END_CHARS:
+            return False, None, pos
+        try:
+            val = json.loads(sm.group(0))
+        except ValueError:
+            return False, None, pos
+        if isinstance(val, str) and len(val) >= 2 and val.startswith("<") and val.endswith(">"):
+            return False, None, end
+        return True, val, end
+
+    for kw, pyval in (("true", True), ("false", False), ("null", None)):
+        if span.startswith(kw, pos):
+            end = pos + len(kw)
+            if end == n or span[end].isspace() or span[end] in LITERAL_END_CHARS:
+                return True, pyval, end
+
+    if span[pos] == "-" or span[pos].isdigit():
+        nm = JSON_NUMBER_RE.match(span, pos)
+        if nm:
+            end = nm.end()
+            if end == n or span[end].isspace() or span[end] in LITERAL_END_CHARS:
+                try:
+                    val = json.loads(nm.group(0))
+                except ValueError:
+                    return False, None, pos
+                return True, val, end
+
+    return False, None, pos
+
+
+def _parse_literal_pairs_from_span(span: str) -> List[Tuple[str, Tuple[Any, ...]]]:
+    """Scan one backticked span left-to-right for literal `key: value` pairs."""
+    pairs: List[Tuple[str, Tuple[Any, ...]]] = []
+    i = 0
+    n = len(span)
+    while i < n:
+        ch = span[i]
+        if ch == '"':
+            sm = JSON_STRING_RE.match(span, i)
+            i = sm.end() if sm else i + 1
+            continue
+        prev_is_ident = i > 0 and (span[i - 1].isalnum() or span[i - 1] in ("_", "."))
+        if not prev_is_ident and (ch.isalpha() or ch == "_"):
+            km = KEY_COLON_RE.match(span, i)
+            if km:
+                key = km.group(1)
+                j = km.end()
+                while j < n and span[j].isspace():
+                    j += 1
+                ok, first_val, pos = _parse_one_literal(span, j)
+                if ok:
+                    vals: List[Any] = [first_val]
+                    valid_chain = True
+                    while True:
+                        k = pos
+                        while k < n and span[k].isspace():
+                            k += 1
+                        if k < n and span[k] == "|":
+                            k += 1
+                            while k < n and span[k].isspace():
+                                k += 1
+                            ok2, next_val, pos2 = _parse_one_literal(span, k)
+                            if not ok2:
+                                valid_chain = False
+                                pos = pos2
+                                break
+                            vals.append(next_val)
+                            pos = pos2
+                        else:
+                            break
+                    if valid_chain and key not in HANDLED_ENVELOPE_KEYS:
+                        dedup_vals: List[Any] = []
+                        seen_keys: Set[Tuple[str, Any]] = set()
+                        for v in vals:
+                            vk = _json_value_key(v)
+                            if vk not in seen_keys:
+                                seen_keys.add(vk)
+                                dedup_vals.append(v)
+                        pairs.append((key, tuple(dedup_vals)))
+                    i = pos
+                    continue
+                i = j
+                continue
+        i += 1
+    return pairs
+
+
+def parse_literal_envelope_pairs(expected_envelope: str) -> List[Tuple[str, Tuple[Any, ...]]]:
+    """Extract deduplicated literal `(key, allowed_values)` pairs from backticks in Expected envelope."""
+    pairs: List[Tuple[str, Tuple[Any, ...]]] = []
+    seen: Set[Tuple[str, Tuple[Tuple[str, Any], ...]]] = set()
+    for match in BACKTICK_SPAN_RE.finditer(expected_envelope):
+        for key, vals in _parse_literal_pairs_from_span(match.group(1)):
+            sig = (key, tuple(_json_value_key(v) for v in vals))
+            if sig not in seen:
+                seen.add(sig)
+                pairs.append((key, vals))
+    return pairs
 
 
 def parse_envelope_claims(expected_envelope: str) -> Dict[str, Any]:
-    """Parse exit code, ok, command, and error.code claims from Expected envelope."""
+    """Parse exit code, ok, command, error.code, and literal pair claims from Expected envelope."""
     exits: Set[int] = set()
     for match in EXIT_GROUP_RE.finditer(expected_envelope):
         exits.add(int(match.group(1)))
@@ -351,12 +607,65 @@ def parse_envelope_claims(expected_envelope: str) -> Dict[str, Any]:
         for code in re.findall(r'"([^"]*)"', match.group(1)):
             error_codes.add(code)
 
+    literal_pairs = parse_literal_envelope_pairs(expected_envelope)
+
     return {
         "exit_codes": exits if exits else None,
         "ok": ok_vals if ok_vals else None,
         "commands": commands if has_command else None,
         "error_codes": error_codes if error_codes else None,
+        "literal_pairs": literal_pairs if literal_pairs else None,
     }
+
+
+def _resolve_key_path(node: Any, parts: Sequence[str]) -> List[Any]:
+    if not parts:
+        return [node]
+    if isinstance(node, dict):
+        if parts[0] in node:
+            return _resolve_key_path(node[parts[0]], parts[1:])
+        return []
+    if isinstance(node, list):
+        out: List[Any] = []
+        for item in node:
+            out.extend(_resolve_key_path(item, parts))
+        return out
+    return []
+
+
+def _find_key_values_recursive(obj: Any, key: str) -> List[Any]:
+    """Recursively collect all values for `key` (or dotted path) across nested dicts and lists."""
+    parts = key.split(".")
+    first = parts[0]
+    rest = parts[1:]
+    found: List[Any] = []
+
+    def walk(node: Any) -> None:
+        if isinstance(node, dict):
+            if first in node:
+                if not rest:
+                    found.append(node[first])
+                else:
+                    found.extend(_resolve_key_path(node[first], rest))
+            for val in node.values():
+                walk(val)
+        elif isinstance(node, list):
+            for item in node:
+                walk(item)
+
+    walk(obj)
+    return found
+
+
+def _literal_pair_matches(payload: Dict[str, Any], key: str, allowed_values: Sequence[Any]) -> bool:
+    found = _find_key_values_recursive(payload, key)
+    if not found:
+        return False
+    return any(
+        _json_values_equal(actual, expected)
+        for actual in found
+        for expected in allowed_values
+    )
 
 
 def _parse_json_object(stdout: str) -> Optional[Dict[str, Any]]:
@@ -387,6 +696,7 @@ def _invocation_matches_envelope(inv: Dict[str, Any], env_claims: Dict[str, Any]
         env_claims["ok"] is not None
         or env_claims["commands"] is not None
         or env_claims["error_codes"] is not None
+        or env_claims["literal_pairs"] is not None
     )
     if not needs_json:
         return True
@@ -409,6 +719,11 @@ def _invocation_matches_envelope(inv: Dict[str, Any], env_claims: Dict[str, Any]
         if not isinstance(err, dict) or err.get("code") not in env_claims["error_codes"]:
             return False
 
+    if env_claims["literal_pairs"] is not None:
+        for key, allowed_values in env_claims["literal_pairs"]:
+            if not _literal_pair_matches(payload, key, allowed_values):
+                return False
+
     return True
 
 
@@ -418,11 +733,20 @@ def _serialize_expected_claims(env_claims: Dict[str, Any]) -> Dict[str, Any]:
         serialized_cmds: Optional[List[Optional[str]]] = None
     else:
         serialized_cmds = sorted(cmds, key=lambda v: (v is not None, "" if v is None else v))
+    lit_pairs = env_claims["literal_pairs"]
+    if lit_pairs is None:
+        serialized_literals: Optional[List[Dict[str, Any]]] = None
+    else:
+        serialized_literals = [
+            {"key": key, "values": list(values)}
+            for key, values in lit_pairs
+        ]
     return {
         "exit_codes": sorted(env_claims["exit_codes"]) if env_claims["exit_codes"] is not None else None,
         "ok": sorted(env_claims["ok"]) if env_claims["ok"] is not None else None,
         "commands": serialized_cmds,
         "error_codes": sorted(env_claims["error_codes"]) if env_claims["error_codes"] is not None else None,
+        "literal_pairs": serialized_literals,
     }
 
 
@@ -441,12 +765,33 @@ def _format_expected_claims(env_claims: Dict[str, Any]) -> str:
     if env_claims["error_codes"] is not None:
         codes = "|".join(json.dumps(x) for x in sorted(env_claims["error_codes"]))
         parts.append(f"error.code={codes}")
+    if env_claims["literal_pairs"] is not None:
+        for key, allowed_values in env_claims["literal_pairs"]:
+            vals = "|".join(json.dumps(x) for x in allowed_values)
+            parts.append(f"{key}={vals}")
     return ", ".join(parts) if parts else "no envelope claims"
 
 
-def _summarize_observed_invocations(candidates: Sequence[Dict[str, Any]], limit: int = 3) -> str:
+def _summarize_observed_commands(candidates: Sequence[Dict[str, Any]], limit: int = 3) -> str:
     if not candidates:
         return "none"
+    summaries: List[str] = []
+    for item in candidates[:limit]:
+        cmd = item["inv"].get("command", "")
+        summaries.append(f"(step={item['step']}, cmd=`{cmd}`)")
+    if len(candidates) > limit:
+        summaries.append(f"... +{len(candidates) - limit} more")
+    return "; ".join(summaries)
+
+
+def _summarize_observed_invocations(
+    candidates: Sequence[Dict[str, Any]],
+    env_claims: Optional[Dict[str, Any]] = None,
+    limit: int = 3,
+) -> str:
+    if not candidates:
+        return "none"
+    lit_pairs = env_claims.get("literal_pairs") if env_claims is not None else None
     summaries: List[str] = []
     for item in candidates[:limit]:
         inv = item["inv"]
@@ -462,6 +807,19 @@ def _summarize_observed_invocations(candidates: Sequence[Dict[str, Any]], limit:
             err = payload.get("error")
             if isinstance(err, dict) and "code" in err:
                 bits.append(f"error.code={json.dumps(err['code'])}")
+            if lit_pairs:
+                for key, allowed_values in lit_pairs:
+                    if not _literal_pair_matches(payload, key, allowed_values):
+                        found = _find_key_values_recursive(payload, key)
+                        if not found:
+                            bits.append(f"{key}=<missing>")
+                        else:
+                            seen_vals: List[str] = []
+                            for v in found[:2]:
+                                s = json.dumps(v)
+                                if s not in seen_vals:
+                                    seen_vals.append(s)
+                            bits.append(f"{key}=" + "|".join(seen_vals))
         summaries.append("(" + ", ".join(bits) + ")")
     if len(candidates) > limit:
         summaries.append(f"... +{len(candidates) - limit} more")
@@ -474,10 +832,14 @@ def evaluate_task_claims(
     step_statuses_by_name: Dict[str, str],
     raw_invocations_by_step: Dict[str, List[Dict[str, Any]]],
 ) -> Dict[str, Any]:
-    """Check that a PASS task's proof steps actually ran its claimed command and envelope."""
-    claimed_cmds = parse_command_claims(task["command"])
+    """Check that a PASS task's proof steps actually ran its claimed command, flags, and envelope."""
+    claimed_specs = parse_command_flag_claims(task["command"])
     env_claims = parse_envelope_claims(task["expected_envelope"])
-    claimed_cmd_strs = [_format_command_tokens(c) for c in claimed_cmds]
+    claimed_cmd_strs = [_format_command_tokens(cc) for cc, _ in claimed_specs]
+    claimed_cmd_flags = [
+        {"command": _format_command_tokens(cc), "required_flags": list(rf)}
+        for cc, rf in claimed_specs
+    ]
     expected_serialized = _serialize_expected_claims(env_claims)
 
     if task_status == "SKIP":
@@ -485,6 +847,7 @@ def evaluate_task_claims(
             "status": "SKIP",
             "passed": None,
             "claimed_commands": claimed_cmd_strs,
+            "claimed_command_flags": claimed_cmd_flags,
             "expected": expected_serialized,
             "matched": [],
             "detail": "skipped (task status is SKIP)",
@@ -496,6 +859,7 @@ def evaluate_task_claims(
             "status": "SKIP",
             "passed": None,
             "claimed_commands": claimed_cmd_strs,
+            "claimed_command_flags": claimed_cmd_flags,
             "expected": expected_serialized,
             "matched": [],
             "detail": f"not evaluated (task status is {task_status})",
@@ -507,23 +871,26 @@ def evaluate_task_claims(
         if step_statuses_by_name.get(step_name) == "SKIP":
             continue
         for inv in raw_invocations_by_step.get(step_name, []):
+            argv = _extract_recorded_crm_argv(inv.get("command", ""))
             candidates.append(
                 {
                     "step": step_name,
                     "inv": inv,
-                    "norm_cmd": normalize_recorded_command(inv.get("command", "")),
+                    "norm_cmd": _extract_command_tokens(argv) if argv is not None else None,
+                    "flags": _extract_recorded_flags(argv) if argv is not None else set(),
                 }
             )
 
     steps_label = ", ".join(task["proof_steps"])
     has_env_claims = any(v is not None for v in env_claims.values())
 
-    if not claimed_cmds:
+    if not claimed_specs:
         if not has_env_claims:
             return {
                 "status": "PASS",
                 "passed": True,
                 "claimed_commands": [],
+                "claimed_command_flags": [],
                 "expected": expected_serialized,
                 "matched": [],
                 "detail": "no CLI command or envelope claims (stat-only / non-CLI check)",
@@ -534,6 +901,7 @@ def evaluate_task_claims(
                 inv = item["inv"]
                 matched_entry = {
                     "claimed_command": None,
+                    "required_flags": [],
                     "step": item["step"],
                     "command": inv["command"],
                     "exit_code": inv["exit_code"],
@@ -542,6 +910,7 @@ def evaluate_task_claims(
                     "status": "PASS",
                     "passed": True,
                     "claimed_commands": [],
+                    "claimed_command_flags": [],
                     "expected": expected_serialized,
                     "matched": [matched_entry],
                     "detail": (
@@ -552,12 +921,13 @@ def evaluate_task_claims(
                 }
         problem = (
             f"no recorded invocation in proof steps [{steps_label}] matched expected envelope "
-            f"({_format_expected_claims(env_claims)}; observed: {_summarize_observed_invocations(candidates)})"
+            f"({_format_expected_claims(env_claims)}; observed: {_summarize_observed_invocations(candidates, env_claims)})"
         )
         return {
             "status": "FAIL",
             "passed": False,
             "claimed_commands": [],
+            "claimed_command_flags": [],
             "expected": expected_serialized,
             "matched": [],
             "detail": f"FAIL — {problem}",
@@ -566,27 +936,42 @@ def evaluate_task_claims(
 
     matched: List[Dict[str, Any]] = []
     failures: List[str] = []
-    for cc in claimed_cmds:
+    for cc, req_flags in claimed_specs:
         cc_str = _format_command_tokens(cc)
         cmd_candidates = [c for c in candidates if c["norm_cmd"] == cc]
         if not cmd_candidates:
             failures.append(f"no recorded invocation of `{cc_str}` in proof steps [{steps_label}]")
             continue
+        flag_candidates = [c for c in cmd_candidates if all(f in c["flags"] for f in req_flags)]
+        display_flags = [f for f in req_flags if f not in cc]
+        if not flag_candidates:
+            flags_label = ", ".join(f"`{f}`" for f in (display_flags or list(req_flags)))
+            failures.append(
+                f"no invocation of `{cc_str}` in proof steps [{steps_label}] included required flags "
+                f"[{flags_label}] (observed: {_summarize_observed_commands(cmd_candidates)})"
+            )
+            continue
         hit: Optional[Dict[str, Any]] = None
-        for item in cmd_candidates:
+        for item in flag_candidates:
             if _invocation_matches_envelope(item["inv"], env_claims):
                 hit = item
                 break
         if hit is None:
+            flag_note = (
+                f" with required flags [{', '.join(f'`{f}`' for f in display_flags)}]"
+                if display_flags
+                else ""
+            )
             failures.append(
-                f"no invocation of `{cc_str}` in proof steps [{steps_label}] matched expected envelope "
-                f"({_format_expected_claims(env_claims)}; observed: {_summarize_observed_invocations(cmd_candidates)})"
+                f"no invocation of `{cc_str}`{flag_note} in proof steps [{steps_label}] matched expected envelope "
+                f"({_format_expected_claims(env_claims)}; observed: {_summarize_observed_invocations(flag_candidates, env_claims)})"
             )
             continue
         inv = hit["inv"]
         matched.append(
             {
                 "claimed_command": cc_str,
+                "required_flags": list(req_flags),
                 "step": hit["step"],
                 "command": inv["command"],
                 "exit_code": inv["exit_code"],
@@ -599,6 +984,7 @@ def evaluate_task_claims(
             "status": "FAIL",
             "passed": False,
             "claimed_commands": claimed_cmd_strs,
+            "claimed_command_flags": claimed_cmd_flags,
             "expected": expected_serialized,
             "matched": matched,
             "detail": f"FAIL — {problem}",
@@ -618,6 +1004,7 @@ def evaluate_task_claims(
         "status": "PASS",
         "passed": True,
         "claimed_commands": claimed_cmd_strs,
+        "claimed_command_flags": claimed_cmd_flags,
         "expected": expected_serialized,
         "matched": matched,
         "detail": detail,
