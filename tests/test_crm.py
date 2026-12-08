@@ -4778,6 +4778,70 @@ class CrmCliTest(unittest.TestCase):
         code, add_res, _ = self.run_crm("contact", "add", "--kind", "person", "--name", "Post Sidecar Check", "--actor", "ops")
         self.assertEqual(code, 0, add_res)
 
+        # Digits-only DB name with case-variant sidecars (-JOURNAL, -Wal, -SHM).
+        digits_dir = base / "digits_sidecar"
+        digits_dir.mkdir()
+        digits_db = digits_dir / "1234"
+        self.init_db(db_path=str(digits_db))
+        case_probe = digits_dir / "case_probe"
+        case_probe.write_bytes(b"")
+        fs_case_insensitive = os.path.exists(digits_dir / "CASE_PROBE") and os.path.samefile(
+            str(case_probe), str(digits_dir / "CASE_PROBE")
+        )
+        case_probe.unlink()
+        digits_sidecars = [
+            ("digits_journal", digits_dir / "1234-journal"),
+            ("digits_wal", digits_dir / "1234-wal"),
+            ("digits_shm", digits_dir / "1234-shm"),
+        ]
+        if fs_case_insensitive:
+            digits_sidecars.extend([
+                ("digits_JOURNAL", digits_dir / "1234-JOURNAL"),
+                ("digits_Wal", digits_dir / "1234-Wal"),
+                ("digits_SHM", digits_dir / "1234-SHM"),
+            ])
+        for label, sc_path in digits_sidecars:
+            code, err, _ = self.run_crm("backup", "--out", str(sc_path), db_path=str(digits_db))
+            self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
+            self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
+        self.assertEqual(sorted(p.name for p in digits_dir.iterdir()), ["1234"])
+        code, d_list, _ = self.run_crm("contact", "list", db_path=str(digits_db))
+        self.assertEqual(code, 0, d_list)
+        code, d_add, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Digits Usable", "--actor", "ops",
+            db_path=str(digits_db),
+        )
+        self.assertEqual(code, 0, d_add)
+
+        # NFC vs NFD Unicode-normalizing filesystem sidecar refusal ("café.db").
+        uni_dir = base / "unicode_sidecar"
+        uni_dir.mkdir()
+        nfc_probe = uni_dir / "caf\u00e9_probe"
+        nfc_probe.write_bytes(b"")
+        nfd_probe = uni_dir / "cafe\u0301_probe"
+        fs_normalizes_unicode = os.path.exists(nfd_probe) and os.path.samefile(str(nfc_probe), str(nfd_probe))
+        nfc_probe.unlink()
+        if fs_normalizes_unicode:
+            cafe_db = uni_dir / "caf\u00e9.db"
+            self.init_db(db_path=str(cafe_db))
+            for label, suffix in (
+                ("nfd_journal", "-journal"),
+                ("nfd_wal", "-wal"),
+                ("nfd_shm", "-shm"),
+            ):
+                nfd_out = uni_dir / f"cafe\u0301.db{suffix}"
+                code, err, _ = self.run_crm("backup", "--out", str(nfd_out), db_path=str(cafe_db))
+                self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
+                self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
+            self.assertEqual(len(list(uni_dir.iterdir())), 1)
+            code, c_list, _ = self.run_crm("contact", "list", db_path=str(cafe_db))
+            self.assertEqual(code, 0, c_list)
+            code, c_add, _ = self.run_crm(
+                "contact", "add", "--kind", "person", "--name", "Cafe Usable", "--actor", "ops",
+                db_path=str(cafe_db),
+            )
+            self.assertEqual(code, 0, c_add)
+
     def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
         self.init_db()
         code, add_res, _ = self.run_crm(
@@ -4898,7 +4962,35 @@ class CrmCliTest(unittest.TestCase):
         )
         self.assertFalse(missing_dir.exists())
 
-        # WAL-mode source DB produces clean 0400 backup with no -wal/-shm sidecars and restores cleanly.
+        # Parent path is a regular file -> clear NotADirectoryError db_error message, file untouched.
+        not_a_dir = base / "not_a_dir_parent"
+        not_a_dir.write_bytes(b"regular-file-sentinel")
+        code, nad_err, _ = self.run_crm("backup", "--out", str(not_a_dir / "bak.db"))
+        self.assertEqual(code, 1, nad_err)
+        self.assertEqual(nad_err["error"]["code"], "db_error")
+        self.assertEqual(
+            nad_err["error"]["message"],
+            f"Backup directory is not a directory: {os.path.abspath(str(not_a_dir))}",
+        )
+        self.assertEqual(not_a_dir.read_bytes(), b"regular-file-sentinel")
+
+        # Unwritable parent directory -> clear PermissionError db_error message, nothing created.
+        if os.geteuid() != 0:
+            ro_dir = base / "ro_backup_dir"
+            ro_dir.mkdir()
+            os.chmod(ro_dir, 0o500)
+            ro_out = ro_dir / "bak.db"
+            try:
+                code, perm_err, _ = self.run_crm("backup", "--out", str(ro_out))
+            finally:
+                os.chmod(ro_dir, 0o700)
+            self.assertEqual(code, 1, perm_err)
+            self.assertEqual(perm_err["error"]["code"], "db_error")
+            self.assertEqual(
+                perm_err["error"]["message"],
+                f"Permission denied creating backup: {os.path.abspath(str(ro_out))}",
+            )
+            self.assertEqual(list(ro_dir.iterdir()), [])
         wal_dir = base / "wal_check"
         wal_dir.mkdir()
         wal_src = wal_dir / "src.db"
@@ -5049,16 +5141,10 @@ class CrmCliTest(unittest.TestCase):
         self.assertNotEqual(st_src_after["data"]["head_hash"], initial_head)
         self.assertEqual(st_src_after["data"]["audit_entries"], 2)
 
-        # 6. Success-path TOCTOU: swapping claimed --out for a symlink to a victim DB right after claim
+        # 6. Success-path TOCTOU: swapping claimed --out for a symlink to a valid CRM victim DB right after claim
         #    must fail with db_error, leave victim DB bytes and mode untouched, and not unlink the symlink.
         victim_db = base / "victim.db"
-        vconn_init = sqlite3.connect(str(victim_db))
-        try:
-            vconn_init.execute("CREATE TABLE victim_secret(v TEXT)")
-            vconn_init.execute("INSERT INTO victim_secret VALUES ('untouched')")
-            vconn_init.commit()
-        finally:
-            vconn_init.close()
+        shutil.copy2(self.db_path, victim_db)
         os.chmod(victim_db, 0o600)
         victim_bytes = victim_db.read_bytes()
 
@@ -5075,12 +5161,14 @@ class CrmCliTest(unittest.TestCase):
             with self.assertRaises(crm_mod.CrmError) as cm_pre:
                 crm_mod.handle_backup({"out": str(toctou_before_open)}, None, target)
         self.assertEqual(cm_pre.exception.code, "db_error")
+        self.assertIn("path changed before write", str(cm_pre.exception))
         self.assertEqual(victim_db.read_bytes(), victim_bytes)
         self.assertEqual(os.stat(victim_db).st_mode & 0o777, 0o600)
         self.assertTrue(os.path.islink(toctou_before_open), "cleanup unlinked replacement symlink")
 
-        # 7. Success-path TOCTOU: swapping --out for a symlink to victim DB right after conn.backup
-        #    must still fchmod only the claimed fd, fail with db_error, leave victim untouched, and keep symlink.
+        # 7a. Post-copy identity check 1 ("changed during backup"): swapping --out for a symlink to a valid
+        #     copy of the source CRM DB right after conn.backup must fchmod only the claimed fd, fail before
+        #     verification with the "path changed" message, leave victim untouched, and keep symlink.
         toctou_after_copy = base / "toctou_after_copy.db"
 
         def fchmod_swap_to_victim_symlink(fd: int, mode: int) -> None:
@@ -5093,9 +5181,31 @@ class CrmCliTest(unittest.TestCase):
             with self.assertRaises(crm_mod.CrmError) as cm_post:
                 crm_mod.handle_backup({"out": str(toctou_after_copy)}, None, target)
         self.assertEqual(cm_post.exception.code, "db_error")
+        self.assertIn("path changed during backup", str(cm_post.exception))
         self.assertEqual(victim_db.read_bytes(), victim_bytes)
         self.assertEqual(os.stat(victim_db).st_mode & 0o777, 0o600)
         self.assertTrue(os.path.islink(toctou_after_copy), "cleanup unlinked replacement symlink")
+
+        # 7b. Post-copy identity check 2 ("changed before completion"): swapping --out for a symlink to a valid
+        #     copy of the source CRM DB during destination verification (after check 1 passed) must still fail
+        #     with db_error and the "path changed" message, leave victim untouched, and keep symlink.
+        toctou_before_done = base / "toctou_before_done.db"
+        real_verify_chain = crm_mod.verify_chain
+
+        def verify_chain_then_swap(rows, gen):
+            res = real_verify_chain(rows, gen)
+            os.unlink(str(toctou_before_done))
+            os.symlink(str(victim_db), str(toctou_before_done))
+            return res
+
+        with mock.patch.object(crm_mod, "verify_chain", side_effect=verify_chain_then_swap):
+            with self.assertRaises(crm_mod.CrmError) as cm_done:
+                crm_mod.handle_backup({"out": str(toctou_before_done)}, None, target)
+        self.assertEqual(cm_done.exception.code, "db_error")
+        self.assertIn("path changed before completion", str(cm_done.exception))
+        self.assertEqual(victim_db.read_bytes(), victim_bytes)
+        self.assertEqual(os.stat(victim_db).st_mode & 0o777, 0o600)
+        self.assertTrue(os.path.islink(toctou_before_done), "cleanup unlinked replacement symlink")
 
     def test_r5_backup_honours_busy_timeout_on_exclusive_lock(self) -> None:
         crm_mod = self._load_crm_module()
@@ -5123,33 +5233,160 @@ class CrmCliTest(unittest.TestCase):
         self.assertFalse(locked_out_cli.exists(), "file left at --out after pre-open lock timeout")
 
         # 2. Exclusive lock acquired right after _claim_backup_file (before conn.backup) ->
-        #    returns db_error within ~10s and unlinks the claimed partial file.
+        #    runs in a thread with join(15) so a missing progress timeout fails instead of hanging,
+        #    always releases the lock, returns db_error within ~10s, and unlinks the claimed file.
         locked_out_mid = base / "locked_mid.db"
         target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
         locker2 = sqlite3.connect(self.db_path, isolation_level=None)
         real_claim = crm_mod._claim_backup_file
+        claimed_event = threading.Event()
+        locked_event = threading.Event()
+        outcome: dict[str, object] = {}
 
-        def claim_then_lock_source(path: str):
+        def claim_then_wait_for_lock(path: str):
             claimed = real_claim(path)
-            locker2.execute("BEGIN EXCLUSIVE")
+            claimed_event.set()
+            if not locked_event.wait(timeout=10.0):
+                raise RuntimeError("timed out waiting for exclusive lock")
             return claimed
 
-        try:
-            with mock.patch.object(crm_mod, "_claim_backup_file", side_effect=claim_then_lock_source):
-                t1 = time.monotonic()
-                with self.assertRaises(crm_mod.CrmError) as cm:
-                    crm_mod.handle_backup({"out": str(locked_out_mid)}, None, target)
-                elapsed2 = time.monotonic() - t1
-        finally:
+        def run_locked_backup() -> None:
+            t1 = time.monotonic()
             try:
-                locker2.execute("ROLLBACK")
-            except sqlite3.Error:
-                pass
-            locker2.close()
-        self.assertEqual(cm.exception.code, "db_error")
+                outcome["result"] = crm_mod.handle_backup({"out": str(locked_out_mid)}, None, target)
+            except BaseException as exc:
+                outcome["exc"] = exc
+            finally:
+                outcome["elapsed"] = time.monotonic() - t1
+
+        still_alive = False
+        th = threading.Thread(target=run_locked_backup)
+        with mock.patch.object(crm_mod, "_claim_backup_file", side_effect=claim_then_wait_for_lock):
+            th.start()
+            try:
+                self.assertTrue(claimed_event.wait(timeout=10.0), "backup did not reach claim step")
+                locker2.execute("BEGIN EXCLUSIVE")
+                locked_event.set()
+                th.join(timeout=15.0)
+                still_alive = th.is_alive()
+            finally:
+                locked_event.set()
+                try:
+                    locker2.execute("ROLLBACK")
+                except sqlite3.Error:
+                    pass
+                locker2.close()
+                if th.is_alive():
+                    th.join(timeout=5.0)
+        self.assertFalse(still_alive, "handle_backup hung past 15s under exclusive lock")
+        exc = outcome.get("exc")
+        self.assertIsInstance(exc, crm_mod.CrmError, f"expected CrmError, got outcome={outcome!r}")
+        assert isinstance(exc, crm_mod.CrmError)
+        self.assertEqual(exc.code, "db_error")
+        elapsed2 = float(outcome["elapsed"])
         self.assertGreaterEqual(elapsed2, 4.5, f"mid-backup lock returned too early: {elapsed2:.2f}s")
         self.assertLess(elapsed2, 10.0, f"mid-backup lock exceeded timeout budget: {elapsed2:.2f}s")
         self.assertFalse(locked_out_mid.exists(), "claimed partial file left at --out after mid-backup lock timeout")
+
+    def test_r5_backup_one_pass_large_db_under_tight_rollback_writer(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.init_db()
+        code, st0, _ = self.run_crm("status")
+        self.assertEqual(code, 0, st0)
+        db_id = st0["data"]["db_id"]
+        gen = crm_mod.genesis_hash(db_id, "demo")
+
+        # Populate >256 pages (~3+ MB) in rollback-journal mode so a multi-step (pages=256)
+        # backup restarts repeatedly and times out under a no-sleep writer.
+        setup_conn = crm_mod.connect_sqlite(self.db_path)
+        ts = "2026-12-08T00:00:00Z"
+        payload = "x" * 6000
+        try:
+            self.assertEqual(setup_conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
+            setup_conn.execute("BEGIN IMMEDIATE")
+            for i in range(1, 301):
+                cur = setup_conn.execute(
+                    "INSERT INTO notes (contact_id, channel, body, created_at) VALUES (?, ?, ?, ?)",
+                    (1, "note", f"{i:04d}-{payload}", ts),
+                )
+                nid = int(cur.lastrowid)
+                note = {"id": nid, "contact_id": 1, "channel": "note", "body": f"{i:04d}-{payload}", "created_at": ts}
+                crm_mod.append_audit(setup_conn, "bulk-seed", "note.add", "note", nid, note, ts)
+            setup_conn.execute("COMMIT")
+            page_count = int(setup_conn.execute("PRAGMA page_count").fetchone()[0])
+            self.assertGreater(page_count, 512, f"expected DB > 512 pages, got {page_count}")
+        finally:
+            setup_conn.close()
+
+        target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
+        stop = threading.Event()
+        writes = [0]
+        writer_errors: list[str] = []
+
+        def tight_rollback_writer() -> None:
+            wconn = crm_mod.connect_sqlite(self.db_path)
+            try:
+                while not stop.is_set():
+                    try:
+                        wconn.execute("BEGIN IMMEDIATE")
+                        wts = crm_mod.now_utc()
+                        idx = writes[0] + 1
+                        cur = wconn.execute(
+                            "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
+                            ("person", f"Tight {idx}", None, wts),
+                        )
+                        contact = {
+                            "id": int(cur.lastrowid), "kind": "person",
+                            "name": f"Tight {idx}", "email": None, "created_at": wts,
+                        }
+                        crm_mod.append_audit(wconn, "tight-writer", "contact.add", "contact", contact["id"], contact, wts)
+                        wconn.execute("COMMIT")
+                        writes[0] += 1
+                    except Exception as exc:
+                        try:
+                            wconn.execute("ROLLBACK")
+                        except sqlite3.Error:
+                            pass
+                        writer_errors.append(f"{type(exc).__name__}: {exc}")
+            finally:
+                wconn.close()
+
+        th = threading.Thread(target=tight_rollback_writer)
+        th.start()
+        try:
+            deadline = time.monotonic() + 5.0
+            while writes[0] < 5 and time.monotonic() < deadline:
+                time.sleep(0.005)
+            self.assertGreaterEqual(writes[0], 5, "rollback writer did not start committing")
+
+            bak_dir = Path(self.tmpdir.name) / "one_pass_baks"
+            bak_dir.mkdir()
+            for i in range(3):
+                bak_path = bak_dir / f"one_pass_{i}.db"
+                mode, data = crm_mod.handle_backup({"out": str(bak_path)}, None, target)
+                self.assertEqual(mode, "demo")
+                self.assertEqual(data["db_id"], db_id)
+                self.assertTrue(data["chain_ok"], f"backup {i} had broken chain: {data}")
+                self.assertEqual(os.stat(bak_path).st_mode & 0o777, 0o400)
+
+                vconn = crm_mod.connect_sqlite_uri(str(bak_path), "ro", immutable=True)
+                try:
+                    integ = [r[0] for r in vconn.execute("PRAGMA integrity_check").fetchall()]
+                    self.assertEqual(integ, ["ok"], f"backup {i} integrity_check failed: {integ}")
+                    self.assertEqual(crm_mod.classify(vconn), "current")
+                    vchain = crm_mod.verify_chain(crm_mod.fetch_audit_chain_rows(vconn), gen)
+                    self.assertTrue(vchain.ok, f"backup {i} chain verification failed: {vchain}")
+                    self.assertEqual(vchain.head_hash, data["head_hash"])
+                    self.assertEqual(vchain.entries, data["audit_entries"])
+                finally:
+                    vconn.close()
+        finally:
+            stop.set()
+            th.join(timeout=10.0)
+            self.assertFalse(th.is_alive(), "rollback writer thread did not stop")
+
+        self.assertEqual(writer_errors, [], f"rollback writer encountered errors: {writer_errors[:5]}")
+        self.assertGreaterEqual(writes[0], 5)
 
     def test_r5_backup_concurrent_writes_200x_consistent(self) -> None:
         crm_mod = self._load_crm_module()
