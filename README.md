@@ -116,7 +116,7 @@ Each command returns fixed keys inside `data`:
 - `followup.due` returns `as_of` and `followups`.
 - `followup.close` returns `followup` and `audit_id`.
 - `audit` returns `entries`.
-- `verify-audit` returns `entries`, `head_hash` (genesis hash when the chain is empty), `redacted`, `bad_count` (total, uncapped), `bad_ids` (at most 100), and `first_bad_id` (integer or `null`). With `--anchor-file`, it also returns `known_bad` (`B` of the last anchor line, or the recorded baseline `B` on a fresh `--anchor-new` file) and `new_bad_ids` (bad IDs greater than `N` of the last anchor line, capped at 100).
+- `verify-audit` returns `entries`, `head_hash` (genesis hash when the chain is empty), `redacted`, `bad_count` (total, uncapped), `bad_ids` (at most 100), and `first_bad_id` (integer or `null`). With `--anchor-file`, it also returns `known_bad` (`B` of the last anchor line, or the recorded baseline `B` on a fresh `--anchor-new` file) and `new_bad_ids` (bad IDs of entries after position `N` of the last anchor line, capped at 100).
 
 On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message` (plus optional `details`, which appears only on `audit_broken`):
 
@@ -128,7 +128,7 @@ If the subcommand is missing, unknown, or unparseable, `command` is `null`.
 
 Error codes map to two non-zero exit codes:
 
-- Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, `--anchor-new` without `--anchor-file`, a missing `--anchor-file` without `--anchor-new`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
+- Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, `--anchor-new` without `--anchor-file`, a missing or empty `--anchor-file` without `--anchor-new`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
 - Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, `refused` when a mode rule, `AGENT_CRM_EXPECT_MODE` check, or anchor `db_id` check fails (such as `reset` on a `real` database, an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value, or an anchor line belonging to another database), `audit_broken` (from `verify-audit` only, with `error.details`) when chain or anchor verification fails, or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a SQLite busy timeout after 5 seconds, or another filesystem or SQLite I/O failure.
 
 When multiple errors apply, checks run in this order:
@@ -163,13 +163,14 @@ Verify the full chain from genesis with `./crm verify-audit`, optionally checkin
 - Chain or new-break failure: `{"reason": "hash_mismatch"|"link_mismatch"|"id_gap"|"type_error"|"new_break", "first_bad_id": <int|null>, "bad_count": <int>, "bad_ids": [<int|null>, ...]}` (plus `"known_bad"` and `"new_bad_ids"` when `--anchor-file` is passed).
 - Anchor failure: `{"reason": "anchor_mismatch"|"anchor_beyond_tail"|"anchor_malformed", "anchor_entries": <int|null>, "line": <int>}`.
 
-Anchor files store one `db_id:N:H:B:R` line per checkpoint (`db_id:0:<genesis>:0:0` for an empty chain), where `N` is the entry count, `H` is the hash at entry `N`, `B` is the bad-entry count at or before `N`, and `R` is the redacted count at or before `N`:
+Anchor files store one `db_id:N:H:B:R` line per checkpoint (`db_id:0:<genesis>:0:0` for an empty chain), where `N` is the number of entries, `H` is the hash of the `N`-th entry in id order, `B` is the bad-entry count over the first `N` entries, and `R` is the redacted count over the first `N` entries:
 
-- A missing anchor file returns `invalid_args` (exit `2`) unless `--anchor-new` is passed.
-- Per-line checks run first on every existing line in order: a malformed line returns `audit_broken` (`anchor_malformed`, with its 1-based `line` number); a line with another `db_id` returns `refused` (exit `1`); `N > entries` returns `audit_broken` (`anchor_beyond_tail`); and a mismatched hash at entry `N`, more than `B` bad IDs at or before `N`, or more than `R` redacted rows at or before `N` returns `audit_broken` (`anchor_mismatch`).
-- Only when every existing anchor line holds is `new_bad_ids` (bad IDs greater than `N` of the last anchor line, capped at 100) checked. Any non-empty `new_bad_ids` returns `audit_broken` with `reason: "new_break"` and appends nothing, so a new break is never absorbed into `B`.
-- The current anchor line is appended only when every existing line holds and there is no new break (and skipped if identical to the last line). On a fresh file with `--anchor-new`, the initial baseline line records the current `B` (which is how a known bad row, such as a garbage-hash row inserted by another client, gets `B > 0`).
+- A missing or empty (zero-byte or whitespace-only) anchor file returns `invalid_args` (exit `2`) unless `--anchor-new` is passed.
+- Per-line checks run first on every existing line in order: a malformed line (including integer fields exceeding 18 digits) returns `audit_broken` (`anchor_malformed`, with its 1-based `line` number); a line with another `db_id` returns `refused` (exit `1`); `N > entries` returns `audit_broken` (`anchor_beyond_tail`); and a mismatched hash at the `N`-th entry in id order, more than `B` bad entries in the first `N` entries, or more than `R` redacted entries in the first `N` entries returns `audit_broken` (`anchor_mismatch`).
+- Only when every existing anchor line holds is `new_bad_ids` (bad IDs of entries after position `N` of the last anchor line, capped at 100) checked. Any non-empty `new_bad_ids` returns `audit_broken` with `reason: "new_break"` and appends nothing, so a new break is never absorbed into `B`.
+- The current anchor line is appended only when every existing line holds and there is no new break (and skipped if identical to the last line). On a fresh file with `--anchor-new`, the initial baseline line records the current `B` (which is how a known bad row, such as a garbage-hash row inserted by another client, gets `B > 0`). If the current head hash is empty or contains a delimiter (`:` or newline) and cannot be anchored, appending another audit row (any write) unblocks anchoring.
 - After a legitimate redaction (tombstone) or after investigating a `new_break`, start a new anchor file with `--anchor-new` and keep the old one: earlier anchor lines fail their `R` check on redaction by design, and a `new_break` freezes the existing anchor file until a new one is started.
+- Limits: B is a count of bad ids at or before N, not the set; tampering a known-bad row, or moving a break while keeping the count, is not detected by the prefix check.
 
 `audit` decodes each row strictly as UTF-8 and JSON and reports any undecodable field (such as invalid UTF-8 bytes, a BLOB column, or corrupted/non-finite/oversized-integer JSON in `changes`) as `null` with `"undecodable": true` instead of failing the listing. `audit` has no pagination, so entries older than the latest 500 are not reachable from the CLI. Read the 20 most recent entries, or filter with `--by` and `--limit` up to 500:
 

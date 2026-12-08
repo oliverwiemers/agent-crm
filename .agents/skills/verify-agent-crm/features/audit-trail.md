@@ -10,7 +10,7 @@ Audit trail records one hash-chained, append-only attribution entry for every su
 - `audit-filter-and-limit` filters by exact `--by <actor>` match and caps output with `--limit <1..500>`.
 - `audit-append-only` confirms SQLite triggers on `audit_entries` block forged row 1 with a wrong `prev_hash` on an empty chain, `DELETE`, `UPDATE`, `INSERT OR REPLACE` over existing IDs, omitted IDs, ID gaps, and unchained `prev_hash` inserts after both `init` and `reset`.
 - `audit-verify-chain` verifies the full SHA-256 chain from genesis with `./crm verify-audit`, continues past breaks, catches edited rows, deleted middle rows, self-consistent forged rows (`prev_hash` linkage), and duplicate-key JSON rewrites (`changes_hash`), and returns `audit_broken` (exit `1`) with `error.details`.
-- `audit-verify-anchor` checks and advances `db_id:N:H:B:R` anchor files (`db_id:0:<genesis>:0:0` on empty chains), enforces per-line checks (`anchor_malformed`, foreign `db_id` `refused`, `anchor_beyond_tail`, `anchor_mismatch` including `B` and `R`) before `new_break`, refuses missing anchor files without `--anchor-new` (`invalid_args`), and appends only when every existing line holds and there is no new break.
+- `audit-verify-anchor` checks and advances `db_id:N:H:B:R` anchor files (`db_id:0:<genesis>:0:0` on empty chains) where `N` is the entry count and `H` is the hash of the `N`-th entry in id order, enforces per-line checks (`anchor_malformed`, foreign `db_id` `refused`, `anchor_beyond_tail`, `anchor_mismatch` including `B` and `R`) before `new_break`, refuses missing or empty anchor files without `--anchor-new` (`invalid_args`), baselines chains with ID gaps, and appends only when every existing line holds and there is no new break.
 
 ## How to get to it (user POV)
 
@@ -45,12 +45,13 @@ Preconditions:
   - Rewriting row `1` with a self-consistent hash returns `reason: "link_mismatch"`, `first_bad_id: 2`.
   - Rewriting row `1` `changes` with a duplicate JSON key preserving the parsed object returns `reason: "hash_mismatch"`, `first_bad_id: 1`.
 - **Verify anchor guards and failure modes.** Confirm:
-  - Missing anchor file without `--anchor-new` (or `--anchor-new` without `--anchor-file`) exits `2` with `invalid_args`.
+  - Missing or empty anchor file without `--anchor-new` (or `--anchor-new` without `--anchor-file`) exits `2` with `invalid_args`.
   - A malformed anchor line exits `1` with `audit_broken`, `reason: "anchor_malformed"`, `anchor_entries: null`, and its 1-based `line`.
   - An anchor line with another `db_id` exits `1` with `refused` and no `error.details`.
   - A truncated tail (`N > entries`) exits `1` with `audit_broken`, `reason: "anchor_beyond_tail"`.
-  - A hash mismatch, a prefix edit exceeding `B` (`B > 0` recorded via `--anchor-new`), or a tombstone added at `<= N` exceeding `R` exits `1` with `audit_broken`, `reason: "anchor_mismatch"` and appends no line.
-  - An edit after `N` on a `B=1` anchored DB exits `1` with `audit_broken`, `reason: "new_break"`, `new_bad_ids` populated, and appends no line.
+  - A hash mismatch, a prefix edit in the first `N` entries exceeding `B` (`B > 0` recorded via `--anchor-new`), or a tombstone added in the first `N` entries exceeding `R` exits `1` with `audit_broken`, `reason: "anchor_mismatch"` and appends no line.
+  - An edit after position `N` on a `B=1` anchored DB exits `1` with `audit_broken`, `reason: "new_break"`, `new_bad_ids` populated, and appends no line.
+  - Baselining a chain with an ID gap (e.g., 5 entries with id `2` deleted) via `--anchor-new` writes `N=4` with the hash of the 4th entry in id order (`id=5`), passes immediate re-verify, and advances to `N=5` after a subsequent CLI write.
 - **Proof.** Record all `audit` and `verify-audit` outputs in `$EVIDENCE_DIR/transcript.log` and confirm failed writes do not increment the entry count and failed anchor checks leave anchor files unchanged.
 
 ## Gotchas
