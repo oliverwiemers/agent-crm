@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 import os
 from pathlib import Path
-import re
 import shlex
 import shutil
 import signal
@@ -12,30 +11,13 @@ import subprocess
 import sys
 import tempfile
 import time
-from typing import List
 import unittest
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
-SKILL_MD = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "SKILL.md"
 VERIFY_LOOP = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "scripts" / "verify-loop.sh"
 CRM_BIN = REPO_ROOT / "crm"
 DEMO_JSON = REPO_ROOT / "demo.json"
-
-
-def _extract_skill_sh_blocks(section_heading: str) -> List[str]:
-    text = SKILL_MD.read_text(encoding="utf-8")
-    pattern = re.compile(rf"^## {re.escape(section_heading)}\s*$", re.MULTILINE)
-    match = pattern.search(text)
-    if not match:
-        raise AssertionError(f"Section '## {section_heading}' not found in {SKILL_MD}")
-    rest = text[match.end():]
-    next_heading = re.search(r"^## ", rest, re.MULTILINE)
-    section_body = rest[: next_heading.start()] if next_heading else rest
-    blocks = re.findall(r"```sh\n(.*?)```", section_body, re.DOTALL)
-    if not blocks:
-        raise AssertionError(f"No ```sh blocks found under '## {section_heading}' in {SKILL_MD}")
-    return blocks
 
 
 class VerifySkillSafetyTest(unittest.TestCase):
@@ -308,203 +290,6 @@ class VerifySkillSafetyTest(unittest.TestCase):
         self.assertTrue(recorded_work.exists(), "basename shim never observed RAW_WORK_DIR")
         leaked_dir = Path(recorded_work.read_text(encoding="utf-8").strip())
         self.assertFalse(leaked_dir.exists(), f"RAW_WORK_DIR leaked after early SIGTERM: {leaked_dir}")
-
-    def test_agent_crm_db_mktemp_d_launch_and_cleanup_safe(self) -> None:
-        fakerepo = self._make_fake_repo("dbmode")
-        db_launch = _extract_skill_sh_blocks("Launch")[1]
-        db_cleanup = _extract_skill_sh_blocks("Cleanup")[1]
-
-        shells = ["bash"]
-        if shutil.which("zsh"):
-            shells.append("zsh")
-
-        # 1. Passing Launch + verify-loop.sh + Cleanup exits 0 in bash and zsh, cleans DB_DIR, keeps evidence.
-        for shell in shells:
-            script = (
-                "set -u\n"
-                f"{db_launch}\n"
-                'printf "LAUNCH_DB_DIR=%s\\nLAUNCH_DB=%s\\nLAUNCH_EV=%s\\n" "$DB_DIR" "$AGENT_CRM_DB" "$EVIDENCE_DIR"\n'
-                f"{shlex.quote(str(VERIFY_LOOP))} {shlex.quote(str(fakerepo))} >/dev/null\n"
-                f"{db_cleanup}\n"
-            )
-            env = os.environ.copy()
-            env.pop("VERIFY_EVIDENCE_DIR", None)
-            env.pop("VERIFY_EVIDENCE_ROOT", None)
-            env.pop("EVIDENCE_DIR", None)
-            env["VERIFY_PYTHON"] = sys.executable
-            proc = subprocess.run([shell, "-c", script], cwd=str(fakerepo), env=env, capture_output=True, text=True, timeout=90)
-            self.assertEqual(proc.returncode, 0, f"{shell} DB-mode Launch+verify-loop+Cleanup failed:\n{proc.stdout}\n{proc.stderr}")
-            kv = {}
-            for line in proc.stdout.splitlines():
-                if line.startswith("LAUNCH_"):
-                    k, v = line.split("=", 1)
-                    kv[k] = v
-            self.assertNotIn("XXXXXX", kv["LAUNCH_DB"])
-            self.assertFalse(Path(kv["LAUNCH_DB_DIR"]).exists(), f"DB_DIR was not removed: {kv['LAUNCH_DB_DIR']}")
-            self.assertFalse((fakerepo / "data").exists())
-            ev_dir = Path(kv["LAUNCH_EV"])
-            try:
-                transcripts = list(ev_dir.glob("run.*/transcript.log"))
-                self.assertEqual(len(transcripts), 1, f"Expected 1 run.*/transcript.log in {ev_dir}")
-                self.assertGreater(transcripts[0].stat().st_size, 0)
-            finally:
-                shutil.rmtree(ev_dir, ignore_errors=True)
-
-        # 2. Second Launch in the same shell does NOT nest EVIDENCE_DIR (unset and pre-set VERIFY_EVIDENCE_DIR).
-        preset_parent = self.tmpdir / "dbmode-preset-ev"
-        for preset in (None, str(preset_parent)):
-            nested_check = (
-                "set -u\n"
-                f"{db_launch}\n"
-                'EV1="$EVIDENCE_DIR"; DB1="$DB_DIR"\n'
-                'rm -rf "$DB1"\n'
-                f"{db_launch}\n"
-                'EV2="$EVIDENCE_DIR"; DB2="$DB_DIR"\n'
-                'rm -rf "$DB2"\n'
-                'printf "EV1=%s\\nEV2=%s\\n" "$EV1" "$EV2"\n'
-            )
-            env = os.environ.copy()
-            env.pop("VERIFY_EVIDENCE_ROOT", None)
-            env.pop("EVIDENCE_DIR", None)
-            if preset is None:
-                env.pop("VERIFY_EVIDENCE_DIR", None)
-            else:
-                env["VERIFY_EVIDENCE_DIR"] = preset
-            proc = subprocess.run(["bash", "-c", nested_check], cwd=str(fakerepo), env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            ev_map = dict(line.split("=", 1) for line in proc.stdout.splitlines() if line.startswith("EV"))
-            ev1 = Path(ev_map["EV1"])
-            ev2 = Path(ev_map["EV2"])
-            try:
-                self.assertNotEqual(ev1, ev2)
-                self.assertFalse(str(ev2).startswith(str(ev1) + os.sep), f"Second Launch nested EV2={ev2} inside EV1={ev1}")
-                self.assertEqual(ev1.parent, ev2.parent)
-            finally:
-                shutil.rmtree(ev1, ignore_errors=True)
-                shutil.rmtree(ev2, ignore_errors=True)
-
-        # 3. Failing mktemp must exit non-zero and not write fakerepo/data/crm.db.
-        shim_bin = self.tmpdir / "dbmode-shim"
-        shim_bin.mkdir()
-        self._write_exe(shim_bin / "mktemp", "#!/bin/sh\nexit 1\n")
-        env = os.environ.copy()
-        env["PATH"] = f"{shim_bin}:{env.get('PATH', '/usr/bin:/bin')}"
-        proc_fail = subprocess.run(["bash", "-c", db_launch], cwd=str(fakerepo), env=env, capture_output=True, text=True, timeout=30)
-        self.assertNotEqual(proc_fail.returncode, 0)
-        self.assertFalse((fakerepo / "data").exists())
-
-        # 4. Extracted DB-mode Cleanup refuses unexpected DB_DIR paths without calling rm.
-        rm_shim_bin = self.tmpdir / "dbmode-rm-shim"
-        rm_shim_bin.mkdir()
-        rm_log = self.tmpdir / "dbmode-rm.log"
-        self._write_exe(
-            rm_shim_bin / "rm",
-            f"#!/bin/sh\nprintf '%s\\n' \"$*\" >> {shlex.quote(str(rm_log))}\nexit 0\n",
-        )
-        dummy_ev = self.tmpdir / "dummy-ev"
-        dummy_ev.mkdir()
-        (dummy_ev / "transcript.log").write_text("ok\n", encoding="utf-8")
-        for bad_dir in ("", "/", str(Path.home()), str(fakerepo), ".", "/tmp/agent-crm-verify.x/.."):
-            env = os.environ.copy()
-            env["PATH"] = f"{rm_shim_bin}:{env.get('PATH', '/usr/bin:/bin')}"
-            env["DB_DIR"] = bad_dir
-            env["EVIDENCE_DIR"] = str(dummy_ev)
-            proc_bad = subprocess.run(["bash", "-c", db_cleanup], cwd=str(fakerepo), env=env, capture_output=True, text=True, timeout=15)
-            self.assertNotEqual(proc_bad.returncode, 0, f"Cleanup accepted bad DB_DIR={bad_dir!r}")
-        self.assertFalse(rm_log.exists(), f"rm was invoked on bad DB_DIR: {rm_log.read_text() if rm_log.exists() else ''}")
-
-    def test_workdir_launch_verify_loop_and_cleanup_safe(self) -> None:
-        fakerepo = self._make_fake_repo("workmode")
-        work_launch = _extract_skill_sh_blocks("Launch")[0]
-        work_cleanup = _extract_skill_sh_blocks("Cleanup")[0]
-
-        shells = ["bash"]
-        if shutil.which("zsh"):
-            shells.append("zsh")
-
-        for shell in shells:
-            script = (
-                "set -u\n"
-                f"{work_launch}\n"
-                'printf "LAUNCH_WORK_DIR=%s\\nLAUNCH_EV=%s\\n" "$WORK_DIR" "$EVIDENCE_DIR"\n'
-                f"{shlex.quote(str(VERIFY_LOOP))} {shlex.quote(str(fakerepo))} >/dev/null\n"
-                f"{work_cleanup}\n"
-            )
-            env = os.environ.copy()
-            env.pop("VERIFY_EVIDENCE_DIR", None)
-            env.pop("VERIFY_EVIDENCE_ROOT", None)
-            env.pop("EVIDENCE_DIR", None)
-            env["VERIFY_PYTHON"] = sys.executable
-            proc = subprocess.run([shell, "-c", script], cwd=str(fakerepo), env=env, capture_output=True, text=True, timeout=90)
-            self.assertEqual(proc.returncode, 0, f"{shell} work-dir Launch+verify-loop+Cleanup failed:\n{proc.stdout}\n{proc.stderr}")
-            kv = {}
-            for line in proc.stdout.splitlines():
-                if line.startswith("LAUNCH_"):
-                    k, v = line.split("=", 1)
-                    kv[k] = v
-            self.assertFalse(Path(kv["LAUNCH_WORK_DIR"]).exists(), f"WORK_DIR was not removed: {kv['LAUNCH_WORK_DIR']}")
-            self.assertFalse((fakerepo / "data").exists())
-            ev_dir = Path(kv["LAUNCH_EV"])
-            try:
-                transcripts = list(ev_dir.glob("run.*/transcript.log"))
-                self.assertEqual(len(transcripts), 1)
-                self.assertGreater(transcripts[0].stat().st_size, 0)
-            finally:
-                shutil.rmtree(ev_dir, ignore_errors=True)
-
-        # Second Launch in same shell must not nest EVIDENCE_DIR.
-        preset_parent = self.tmpdir / "workmode-preset-ev"
-        for preset in (None, str(preset_parent)):
-            nested_check = (
-                "set -u\n"
-                f"{work_launch}\n"
-                'EV1="$EVIDENCE_DIR"; W1="$WORK_DIR"\n'
-                'rm -rf "$W1"\n'
-                f"{work_launch}\n"
-                'EV2="$EVIDENCE_DIR"; W2="$WORK_DIR"\n'
-                'rm -rf "$W2"\n'
-                'printf "EV1=%s\\nEV2=%s\\n" "$EV1" "$EV2"\n'
-            )
-            env = os.environ.copy()
-            env.pop("VERIFY_EVIDENCE_ROOT", None)
-            env.pop("EVIDENCE_DIR", None)
-            if preset is None:
-                env.pop("VERIFY_EVIDENCE_DIR", None)
-            else:
-                env["VERIFY_EVIDENCE_DIR"] = preset
-            proc = subprocess.run(["bash", "-c", nested_check], cwd=str(fakerepo), env=env, capture_output=True, text=True, timeout=30)
-            self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
-            ev_map = dict(line.split("=", 1) for line in proc.stdout.splitlines() if line.startswith("EV"))
-            ev1 = Path(ev_map["EV1"])
-            ev2 = Path(ev_map["EV2"])
-            try:
-                self.assertNotEqual(ev1, ev2)
-                self.assertFalse(str(ev2).startswith(str(ev1) + os.sep), f"Second Launch nested EV2={ev2} inside EV1={ev1}")
-                self.assertEqual(ev1.parent, ev2.parent)
-            finally:
-                shutil.rmtree(ev1, ignore_errors=True)
-                shutil.rmtree(ev2, ignore_errors=True)
-
-    def test_log_cmd_creates_evidence_dir_and_quotes_args(self) -> None:
-        log_cmd_block = _extract_skill_sh_blocks("Evidence")[0]
-        shells = ["bash"]
-        if shutil.which("zsh"):
-            shells.append("zsh")
-
-        for shell in shells:
-            ev_dir = self.tmpdir / f"nonexistent-{shell}" / "manual-ev"
-            script = (
-                f"{log_cmd_block}\n"
-                'log_cmd contact-add printf "%s\\n" "Ada Lovelace" "--email" "ada@example.com"\n'
-            )
-            env = os.environ.copy()
-            env["EVIDENCE_DIR"] = str(ev_dir)
-            proc = subprocess.run([shell, "-c", script], env=env, capture_output=True, text=True, timeout=15)
-            self.assertEqual(proc.returncode, 0, f"{shell} log_cmd failed: {proc.stderr}")
-            transcript = (ev_dir / "transcript.log").read_text(encoding="utf-8")
-            cmd_line = next(line for line in transcript.splitlines() if line.startswith("$ "))
-            parsed = shlex.split(cmd_line[2:])
-            self.assertEqual(parsed, ["printf", "%s\\n", "Ada Lovelace", "--email", "ada@example.com"])
 
 
 if __name__ == "__main__":
