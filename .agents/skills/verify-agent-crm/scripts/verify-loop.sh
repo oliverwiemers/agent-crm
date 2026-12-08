@@ -160,6 +160,8 @@ import sqlite3
 import subprocess
 import sys
 import tempfile
+import threading
+import time
 from typing import Any, Dict, List, Optional, Tuple
 
 source_dir, work_dir, evidence_dir, transcript_path, summary_path = sys.argv[1:6]
@@ -2547,11 +2549,13 @@ try:
             (["followup", "close", str(real_fid), "--actor", "ops"], "followup.close"),
             (["audit"], "audit"),
             (["verify-audit"], "verify-audit"),
+            (["backup", "--out", str(real_root / "copied_in_data_bak.db")], "backup"),
         ]
         for argv_c, expected_cmd in copied_cmds:
             rc, res = run_crm(current_step, current_feature, argv_c)
             check_error(rc, res, 1, "refused", expected_cmd, f"copied real DB in data/ {argv_c}")
             check(work_db.read_bytes() == copied_bytes, f"copied real DB bytes changed on {argv_c}")
+        check(not (real_root / "copied_in_data_bak.db").exists(), "backup created file from real DB copied into data/")
         rc, st_cp = run_crm(current_step, current_feature, ["status"])
         check(
             rc == 0 and st_cp.get("ok") is True and st_cp.get("mode") == "real"
@@ -2647,6 +2651,299 @@ try:
             current_step, current_feature, current_entry, True,
             "/.vol/<dev>/<ino> in-repo DB and anchor paths refused (bytes unchanged, no files created) while status reported path_ok=false",
         )
+
+    # Phase 7f: R5 backup and restore checks.
+    current_step, current_feature, current_entry = "backup.demo", "backup-demo", "./crm backup"
+    rc, demo_st_bak = run_crm(current_step, current_feature, ["status"])
+    check(rc == 0 and demo_st_bak.get("ok") is True, f"demo status before backup failed: {demo_st_bak}")
+    demo_bak_path = Path(work_dir) / "demo_bak.db"
+    rc, demo_bak_res = run_crm(current_step, current_feature, ["backup", "--out", str(demo_bak_path)])
+    check(
+        rc == 0
+        and demo_bak_res.get("ok") is True
+        and demo_bak_res.get("command") == "backup"
+        and demo_bak_res.get("mode") == "demo"
+        and demo_bak_res["data"] == {
+            "path": os.path.abspath(str(demo_bak_path)),
+            "mode": "demo",
+            "db_id": demo_st_bak["data"]["db_id"],
+            "contacts": demo_st_bak["data"]["contacts"],
+            "notes": demo_st_bak["data"]["notes"],
+            "followups": demo_st_bak["data"]["followups"],
+            "audit_entries": demo_st_bak["data"]["audit_entries"],
+            "head_hash": demo_st_bak["data"]["head_hash"],
+            "chain_ok": True,
+        },
+        f"backup.demo clean backup failed: {demo_bak_res}",
+    )
+    # Broken audit chain is still backed up and reported with chain_ok=False.
+    bak_broken_src = Path(work_dir) / "bak_broken_src.db"
+    shutil.copy2(work_db, bak_broken_src)
+    _tamper_audit_db(
+        bak_broken_src, ("audit_entries_no_update",),
+        lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-bak' WHERE id = 1"),
+    )
+    bak_broken_out = Path(work_dir) / "bak_broken_out.db"
+    rc, bak_broken_res = run_crm(
+        current_step, current_feature, ["backup", "--out", str(bak_broken_out)],
+        db_env=str(bak_broken_src),
+    )
+    check(
+        rc == 0
+        and bak_broken_res.get("ok") is True
+        and bak_broken_res.get("mode") == "demo"
+        and bak_broken_res["data"]["chain_ok"] is False
+        and bak_broken_res["data"]["head_hash"] == demo_st_bak["data"]["head_hash"],
+        f"backup.demo broken-chain backup failed: {bak_broken_res}",
+    )
+    # Concurrent WAL writes prove head_hash is read from the destination snapshot, not the source.
+    cw_src = Path(work_dir) / "bak_cw_src.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(cw_src))
+    check(rc == 0 and res.get("ok") is True, f"bak_cw init failed: {res}")
+    rc, cw_st0 = run_crm(current_step, current_feature, ["status"], db_env=str(cw_src))
+    check(rc == 0 and cw_st0.get("ok") is True, f"bak_cw status failed: {cw_st0}")
+    cw_head_init = cw_st0["data"]["head_hash"]
+    cw_setup = sqlite3.connect(str(cw_src), isolation_level=None)
+    cw_setup.execute("PRAGMA journal_mode=WAL")
+    cw_setup.execute("PRAGMA synchronous=NORMAL")
+    cw_setup.close()
+    cw_stop = threading.Event()
+    cw_writes = [0]
+    cw_errors: List[str] = []
+
+    def _cw_writer() -> None:
+        wc = sqlite3.connect(str(cw_src), timeout=5.0, isolation_level=None)
+        wc.execute("PRAGMA busy_timeout=5000")
+        wc.execute("PRAGMA synchronous=NORMAL")
+        prev_h = cw_head_init
+        row_id = 0
+        try:
+            while not cw_stop.is_set():
+                try:
+                    wc.execute("BEGIN IMMEDIATE")
+                    row_id += 1
+                    ts = "2026-12-08T00:00:00Z"
+                    ch_txt = json.dumps({"n": row_id})
+                    c_hash = _va_changes_digest(ch_txt)
+                    r_hash = _va_audit_hash(prev_h, row_id, "cw-writer", "contact.add", "contact", row_id, c_hash, ts)
+                    wc.execute(
+                        "INSERT INTO audit_entries "
+                        "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+                        "VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+                        (row_id, "cw-writer", "contact.add", "contact", row_id, ch_txt, ts, c_hash, prev_h, r_hash),
+                    )
+                    wc.execute("COMMIT")
+                    prev_h = r_hash
+                    cw_writes[0] += 1
+                except sqlite3.Error as exc:
+                    row_id -= 1
+                    try:
+                        wc.execute("ROLLBACK")
+                    except sqlite3.Error:
+                        pass
+                    if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                        cw_errors.append(str(exc))
+                        break
+        finally:
+            wc.close()
+
+    cw_thread = threading.Thread(target=_cw_writer)
+    cw_thread.start()
+    cw_backups: List[Tuple[Path, Dict[str, Any]]] = []
+    try:
+        cw_deadline = time.monotonic() + 3.0
+        while cw_writes[0] < 5 and time.monotonic() < cw_deadline:
+            time.sleep(0.005)
+        check(cw_writes[0] >= 5, f"concurrent writer failed to start: writes={cw_writes[0]} errors={cw_errors}")
+        for idx in range(3):
+            cw_bak = Path(work_dir) / f"bak_cw_{idx}.db"
+            rc_b, res_b = run_crm(
+                current_step, current_feature, ["backup", "--out", str(cw_bak)],
+                db_env=str(cw_src),
+            )
+            check(rc_b == 0 and res_b.get("ok") is True and res_b["data"]["chain_ok"] is True, f"cw backup {idx} failed: {res_b}")
+            cw_backups.append((cw_bak, res_b))
+    finally:
+        cw_stop.set()
+        cw_thread.join(timeout=10.0)
+    check(cw_errors == [], f"concurrent writer errors: {cw_errors}")
+    for idx, (cw_bak, res_b) in enumerate(cw_backups):
+        cw_rest = Path(work_dir) / f"bak_cw_rest_{idx}.db"
+        shutil.copy2(cw_bak, cw_rest)
+        os.chmod(cw_rest, 0o600)
+        rc_v, res_v = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(cw_rest))
+        check(
+            rc_v == 0
+            and res_v.get("ok") is True
+            and res_v["data"]["head_hash"] == res_b["data"]["head_hash"]
+            and res_v["data"]["entries"] == res_b["data"]["audit_entries"],
+            f"backup {idx} head_hash did not match destination verify-audit: backup={res_b['data']} verify={res_v}",
+        )
+    record_step(current_step, current_feature, current_entry, True, "demo backup matched status/verify-audit, backed up broken chain with chain_ok=false, and read head_hash from destination under concurrent writes")
+
+    current_step, current_feature, current_entry = "backup.real_outside", "backup-real-outside", "./crm backup"
+    rc, real_st_bak = run_crm(current_step, current_feature, ["status"], db_env=str(real_loop_db))
+    check(rc == 0 and real_st_bak.get("ok") is True, f"real status before backup failed: {real_st_bak}")
+    real_bak_path = real_root / "real_loop_bak.db"
+    rc, real_bak_res = run_crm(
+        current_step, current_feature, ["backup", "--out", str(real_bak_path)],
+        db_env=str(real_loop_db), expect_mode_env="real",
+    )
+    check(
+        rc == 0
+        and real_bak_res.get("ok") is True
+        and real_bak_res.get("command") == "backup"
+        and real_bak_res.get("mode") == "real"
+        and real_bak_res["data"] == {
+            "path": os.path.abspath(str(real_bak_path)),
+            "mode": "real",
+            "db_id": real_st_bak["data"]["db_id"],
+            "contacts": real_st_bak["data"]["contacts"],
+            "notes": real_st_bak["data"]["notes"],
+            "followups": real_st_bak["data"]["followups"],
+            "audit_entries": real_st_bak["data"]["audit_entries"],
+            "head_hash": real_st_bak["data"]["head_hash"],
+            "chain_ok": True,
+        },
+        f"backup.real_outside failed: {real_bak_res}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "real DB backed up outside repo with matching mode, db_id, counts, head_hash, and chain_ok=true")
+
+    current_step, current_feature, current_entry = "backup.refuse_existing", "backup-refuse-existing-and-symlinks", "./crm backup"
+    bak_existing = real_root / "bak_existing_sentinel.db"
+    bak_existing.write_bytes(b"do-not-overwrite\n")
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(bak_existing)])
+    check_error(rc, res, 1, "refused", "backup", "demo backup over existing file")
+    check(bak_existing.read_bytes() == b"do-not-overwrite\n", "existing file bytes changed on refused demo backup")
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(bak_existing)], db_env=str(real_loop_db))
+    check_error(rc, res, 1, "refused", "backup", "real backup over existing file")
+    check(bak_existing.read_bytes() == b"do-not-overwrite\n", "existing file bytes changed on refused real backup")
+    record_step(current_step, current_feature, current_entry, True, "backup refused existing file for demo and real DBs leaving sentinel bytes unchanged")
+
+    current_step, current_feature, current_entry = "backup.refuse_dangling_symlink", "backup-refuse-existing-and-symlinks", "./crm backup"
+    bak_dangling_target = real_root / "bak_dangling_missing.db"
+    bak_dangling_link = real_root / "bak_dangling_link.db"
+    os.symlink(str(bak_dangling_target), str(bak_dangling_link))
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(bak_dangling_link)])
+    check_error(rc, res, 1, "refused", "backup", "demo backup over dangling symlink")
+    check(os.path.islink(bak_dangling_link) and not bak_dangling_target.exists(), "dangling symlink target created on demo backup")
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(bak_dangling_link)], db_env=str(real_loop_db))
+    check_error(rc, res, 1, "refused", "backup", "real backup over dangling symlink")
+    check(os.path.islink(bak_dangling_link) and not bak_dangling_target.exists(), "dangling symlink target created on real backup")
+    record_step(current_step, current_feature, current_entry, True, "backup refused dangling symlink for demo and real DBs without creating target")
+
+    current_step, current_feature, current_entry = "backup.refuse_in_repo_real", "backup-refuse-in-repo-real", "./crm backup"
+    in_repo_bak_direct = Path(work_dir) / "real_bak_inside.db"
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(in_repo_bak_direct)], db_env=str(real_loop_db))
+    check_error(rc, res, 1, "refused", "backup", "real backup direct inside repo")
+    check(not in_repo_bak_direct.exists(), "in-repo real backup file was created")
+    rc, res = run_crm(
+        current_step, current_feature, ["backup", "--out", str(in_repo_dir_link / "real_bak_via_in_sym.db")],
+        db_env=str(real_loop_db),
+    )
+    check_error(rc, res, 1, "refused", "backup", "real backup via in-repo dir symlink")
+    check(not (real_root / "real_bak_via_in_sym.db").exists(), "real backup created via in-repo symlink")
+    out_sym_to_work = real_root / "out_sym_to_work_bak"
+    os.symlink(work_dir, str(out_sym_to_work))
+    rc, res = run_crm(
+        current_step, current_feature, ["backup", "--out", str(out_sym_to_work / "real_bak_via_out_sym.db")],
+        db_env=str(real_loop_db),
+    )
+    check_error(rc, res, 1, "refused", "backup", "real backup via outside symlink into repo")
+    check(not (Path(work_dir) / "real_bak_via_out_sym.db").exists(), "real backup created via outside symlink into repo")
+    if is_case_insensitive:
+        rc, res = run_crm(
+            current_step, current_feature, ["backup", "--out", str(case_work_dir / "real_bak_case.db")],
+            db_env=str(real_loop_db),
+        )
+        check_error(rc, res, 1, "refused", "backup", "real backup via case-variant in-repo path")
+        check(not (work_p / "real_bak_case.db").exists(), "real backup created via case-variant in-repo path")
+    if volfs_available:
+        rc, res = run_crm(
+            current_step, current_feature, ["backup", "--out", f"{volfs_data_dir}/real_bak_volfs.db"],
+            db_env=str(real_loop_db),
+        )
+        check_error(rc, res, 1, "refused", "backup", "real backup via /.vol in-repo path")
+        check(not (work_data_dir / "real_bak_volfs.db").exists(), "real backup created via /.vol in-repo path")
+    record_step(current_step, current_feature, current_entry, True, "real DB backup refused in-repo direct, symlink, case-variant, and /.vol paths without creating files")
+
+    current_step, current_feature, current_entry = "backup.readonly_mode", "backup-readonly-mode", "./crm backup"
+    ro_bak_path = real_root / "real_ro_bak.db"
+    prev_umask_bak = os.umask(0o022)
+    try:
+        rc, ro_bak_res = run_crm(
+            current_step, current_feature, ["backup", "--out", str(ro_bak_path)],
+            db_env=str(real_loop_db),
+        )
+    finally:
+        os.umask(prev_umask_bak)
+    check(rc == 0 and ro_bak_res.get("ok") is True, f"backup.readonly_mode backup failed: {ro_bak_res}")
+    ro_mode = os.stat(ro_bak_path).st_mode & 0o777
+    check(ro_mode == 0o400, f"expected backup file mode 0o400, got {oct(ro_mode)}")
+    ro_bytes_before = ro_bak_path.read_bytes()
+    rc, ro_write_err = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "Blocked RO Write", "--actor", "ops"],
+        db_env=str(ro_bak_path),
+    )
+    check_error(rc, ro_write_err, 1, "db_error", "contact.add", "write directly to 0400 backup")
+    check(ro_bak_path.read_bytes() == ro_bytes_before, "0400 backup bytes changed after direct write attempt")
+    record_step(current_step, current_feature, current_entry, True, "backup file created with mode 0400 under umask 0022 and refused direct writes with bytes unchanged")
+
+    current_step, current_feature, current_entry = "backup.restore_write", "backup-restore-recipe", "./crm backup"
+    restored_real_db = real_root / "real_restored.db"
+    shutil.copy2(real_bak_path, restored_real_db)
+    os.chmod(restored_real_db, 0o600)
+    rc, rest_va = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(restored_real_db))
+    check(
+        rc == 0
+        and rest_va.get("ok") is True
+        and rest_va.get("mode") == "real"
+        and rest_va["data"]["head_hash"] == real_bak_res["data"]["head_hash"]
+        and rest_va["data"]["entries"] == real_bak_res["data"]["audit_entries"],
+        f"restored verify-audit mismatch: {rest_va} vs backup={real_bak_res}",
+    )
+    rc, rest_st = run_crm(current_step, current_feature, ["status"], db_env=str(restored_real_db))
+    check(
+        rc == 0
+        and rest_st.get("ok") is True
+        and rest_st.get("mode") == "real"
+        and rest_st["data"]["kind"] == "current"
+        and rest_st["data"]["mode"] == "real"
+        and rest_st["data"]["db_id"] == real_st_bak["data"]["db_id"]
+        and rest_st["data"]["path_ok"] is True,
+        f"restored status mismatch: {rest_st}",
+    )
+    rest_anchor = real_root / "real_restored.anchor"
+    rc, rest_va_anc = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(rest_anchor), "--anchor-new"],
+        db_env=str(restored_real_db),
+    )
+    check(rc == 0 and rest_va_anc.get("ok") is True and rest_anchor.exists(), f"restored new anchor failed: {rest_va_anc}")
+    rc, rest_add = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "Restored Person", "--actor", "restore-agent"],
+        db_env=str(restored_real_db),
+    )
+    check(rc == 0 and rest_add.get("ok") is True and rest_add.get("mode") == "real", f"restored contact add failed: {rest_add}")
+    rest_new_cid = rest_add["data"]["contact"]["id"]
+    rc, rest_show = run_crm(current_step, current_feature, ["contact", "show", str(rest_new_cid)], db_env=str(restored_real_db))
+    check(
+        rc == 0 and rest_show.get("ok") is True and rest_show["data"]["contact"]["name"] == "Restored Person",
+        f"restored contact show readback failed: {rest_show}",
+    )
+    rc, rest_va_after = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(rest_anchor)],
+        db_env=str(restored_real_db),
+    )
+    check(
+        rc == 0
+        and rest_va_after.get("ok") is True
+        and rest_va_after["data"]["entries"] == real_bak_res["data"]["audit_entries"] + 1
+        and len(rest_anchor.read_text(encoding="utf-8").splitlines()) == 2,
+        f"restored post-write anchor advance failed: {rest_va_after}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "restore recipe (copy, chmod 600, verify-audit matching head_hash, status preserving mode/db_id, new anchor, contact add + readback) succeeded")
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"

@@ -1,0 +1,43 @@
+# Backup
+
+Backup creates a consistent, read-only (`0400`) SQLite snapshot of an initialized `agent-crm` database via `backup --out <path>` using SQLite's online backup API, refuses existing paths and dangling symlinks, enforces the outside-repo path guard for `real` databases, removes partial files on failure, and reports `mode`, `db_id`, table counts, `head_hash`, and `chain_ok` read from the destination file.
+
+## Sub-features
+
+- `backup-demo` backs up a `demo` database, returns `path`, `mode`, `db_id`, `contacts`, `notes`, `followups`, `audit_entries`, `head_hash`, and `chain_ok` read from the destination (matching the destination snapshot even under concurrent writes to the source), and still backs up and reports databases with broken audit chains (`chain_ok: false`).
+- `backup-real-outside` backs up a `real` database to an outside-repo path, preserves `mode: "real"` and `db_id`, and reports `head_hash` and `chain_ok` from the destination.
+- `backup-refuse-existing-and-symlinks` claims `--out` with `O_CREAT|O_EXCL` so existing files, directories, symlinks to existing files, and dangling symlinks return `refused` (exit `1`) without overwriting existing targets or creating symlink targets.
+- `backup-refuse-in-repo-real` refuses `backup --out <path>` on a `real` database when `--out` resolves inside the checkout running `crm` (including case-variant paths on case-insensitive volumes, in-repo symlinks, outside symlinks pointing into the repo, and macOS `/.vol` paths into the repo), leaving files unchanged and creating nothing.
+- `backup-readonly-mode` sets the completed backup file permissions to `0400` regardless of umask, blocking direct writes against the backup file.
+- `backup-restore-recipe` restores a backup by copying it to a new path (outside the repository for `real` databases), running `chmod 600`, pointing `AGENT_CRM_DB` at the copy, verifying `verify-audit` (matching the `head_hash` reported by `backup`) and `status` (matching source `mode` and `db_id`), starting a new anchor file with `--anchor-new`, and performing a normal write (`contact add`) read back via `contact show`.
+
+## How to get to it (user POV)
+
+- Run `./crm backup --out /tmp/crm-backup.db` in a terminal.
+- Run `AGENT_CRM_DB=/tmp/outside/real.db ./crm backup --out /tmp/outside/real-backup.db` in a terminal.
+- Restore by running `cp /tmp/outside/real-backup.db /tmp/outside/restored.db && chmod 600 /tmp/outside/restored.db` and pointing `AGENT_CRM_DB` at `/tmp/outside/restored.db`.
+
+## Driving it with ./crm
+
+Preconditions:
+
+- `$WORK_DIR` holds a fresh isolated copy of `crm` and `demo.json` with an initialized `demo` database at `$WORK_DIR/data/crm.db`.
+- `$REAL_DIR` is a fresh temporary directory outside `$WORK_DIR` (for example under `/tmp`) holding an initialized `real` database `$REAL_DIR/loop.db`.
+- `AGENT_CRM_DB`, `AGENT_CRM_ACTOR`, and `AGENT_CRM_EXPECT_MODE` are unset unless passed explicitly on a command.
+
+- **Back up a `demo` database (clean, broken chain, and concurrent writes).** Run `./crm backup --out "$WORK_DIR/demo-bak.db"`. Exit code is `0`, top-level `mode` is `"demo"`, `data.mode` is `"demo"`, `data.db_id` and counts match `status`, `data.head_hash` matches `verify-audit`, and `data.chain_ok` is `true`. Against a tampered copy with triggers recreated, `backup` still exits `0` with `data.chain_ok` equal to `false`. Under concurrent writes to a WAL-mode demo copy, `data.head_hash` matches `verify-audit` on a restored copy of the destination file.
+- **Back up a `real` database outside the repo.** Run `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm backup --out "$REAL_DIR/real-bak.db"`. Exit code is `0`, top-level `mode` is `"real"`, `data.mode` is `"real"`, `data.db_id` and counts match `status`, `data.head_hash` matches `verify-audit`, and `data.chain_ok` is `true`.
+- **Refuse an existing file.** Create a file at `$REAL_DIR/existing.db` with sentinel bytes and run `./crm backup --out "$REAL_DIR/existing.db"`. Exit code is `1`, `error.code` is `"refused"`, and the file bytes are unchanged.
+- **Refuse a dangling symlink.** Create a symlink `ln -s "$REAL_DIR/missing-target.db" "$REAL_DIR/dangling.db"` and run `./crm backup --out "$REAL_DIR/dangling.db"`. Exit code is `1`, `error.code` is `"refused"`, the symlink remains dangling, and `missing-target.db` is not created.
+- **Refuse an in-repo `--out` for a `real` database.** Run `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm backup --out "$WORK_DIR/in-repo-real-bak.db"` (plus case-variant on case-insensitive volumes, in-repo symlink pointing outside, outside symlink pointing into the repo, and macOS `/.vol` path into the repo when available). Every call exits `1` with `error.code` equal to `"refused"` and creates no file.
+- **Verify `0400` read-only backup mode.** Under a permissive umask (`0022`), run `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm backup --out "$REAL_DIR/ro-bak.db"`. Exit code is `0`, `ro-bak.db` has mode `0400`, and running `AGENT_CRM_DB="$REAL_DIR/ro-bak.db" ./crm contact add --kind person --name "Blocked" --actor ops` exits `1` with `error.code` equal to `"db_error"` leaving `ro-bak.db` bytes unchanged.
+- **Follow the restore recipe and write.** Copy `$REAL_DIR/real-bak.db` to `$REAL_DIR/restored.db`, run `chmod 600 "$REAL_DIR/restored.db"`, then run `AGENT_CRM_DB="$REAL_DIR/restored.db" ./crm verify-audit --anchor-file "$REAL_DIR/restored.anchor" --anchor-new` (exits `0`, `data.head_hash` equals the `head_hash` printed by `backup`), `AGENT_CRM_DB="$REAL_DIR/restored.db" ./crm status` (shows `mode: "real"`, source `db_id`, `path_ok: true`), and `AGENT_CRM_DB="$REAL_DIR/restored.db" ./crm contact add --kind person --name "Restored Contact" --actor ops` (exits `0`, confirmed via `contact show`).
+- **Proof.** Record all command outputs, file modes, and byte-equality checks in `$EVIDENCE_DIR/transcript.log`.
+
+## Gotchas
+
+- There is no `restore` command. Restoring always copies the `0400` backup to a new path, sets `chmod 600`, points `AGENT_CRM_DB` at the copy, and starts a new anchor file (`--anchor-new`) while keeping the old anchor file.
+- `db_id` is preserved across backups and restores because `db_id` names a database lineage rather than a single file.
+- `backup` is a read command: it rejects `--actor` with `invalid_args` (exit `2`) and ignores `AGENT_CRM_ACTOR`.
+- `backup` does not create missing parent directories for `--out`; a missing parent directory fails with `db_error` (exit `1`).
+- Verifying that `backup` uses SQLite's online backup API rather than a raw file copy cannot be made deterministic in a single static black-box loop call; it is covered by the 200x concurrent-write in-process unit test in `tests/test_crm.py`.
