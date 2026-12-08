@@ -108,7 +108,7 @@ The bar for every PR:
 - [ ] Change: add `backup --out <path>`. It claims the path with `O_CREAT|O_EXCL`, copies with `Connection.backup`, sets the file to `0400`, and unlinks a partial file on failure. `head_hash` and `chain_ok` are read from the destination. For a real DB, `outside_repo(--out)` must hold. The README restore recipe: copy, `chmod 600`, point `AGENT_CRM_DB` at it, start a new anchor file.
 - [ ] Result: follow the restore recipe. `AGENT_CRM_DB=<restored copy> ./crm verify-audit` passes with the `head_hash` printed by `backup`. `status` shows the source's mode and `db_id`. One `contact add` on the restored copy succeeds.
 - [ ] Verification, unit: a backup taken during concurrent writes is consistent, repeated 200 times in-process (the P4 check). This test, not the loop, guards "uses the backup API" (see the answered objection in the design).
-- [ ] Verification, live: loop steps `backup.demo`, `backup.real_outside`, `backup.refuse_existing`, `backup.refuse_dangling_symlink`, `backup.refuse_in_repo_real`, `backup.readonly_mode`, `backup.restore_write`. Mutants: the existing-file check is removed, the in-repo check is removed, `chmod 0400` is skipped, `head_hash` is read from the source.
+- [ ] Verification, live: loop steps `backup.demo`, `backup.real_outside`, `backup.refuse_existing`, `backup.refuse_dangling_symlink`, `backup.refuse_same_dir`, `backup.refuse_in_repo_real`, `backup.readonly_mode`, `backup.restore_write`. Mutants: the existing-file check is removed, `backup_same_dir_check_removed`, the in-repo check is removed, `chmod 0400` is skipped, `head_hash` is read from the source.
 - [ ] Verification, perf: back up 10k contacts. P4 measured 8–11 ms. Fail at 1 s or more.
 
 ## R6 `docs(readme): using real data`

@@ -1123,6 +1123,61 @@ def mut_outside_repo_lexical_only(src: str) -> str:
     )
 
 
+# --- R5 mutants (6) ---
+
+def mut_backup_existing_check_removed(src: str) -> str:
+    return replace_once(
+        src,
+        '        fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)',
+        '        fd = os.open(out_path, os.O_CREAT | os.O_TRUNC | os.O_RDWR, 0o600)',
+    )
+
+
+def mut_backup_same_dir_check_removed(src: str) -> str:
+    return replace_once(
+        src,
+        '        if _is_same_dir_as_source(out_path, target.path):',
+        '        if False:',
+    )
+
+
+def mut_backup_in_repo_check_removed(src: str) -> str:
+    return replace_once(
+        src,
+        '        if info.mode == "real" and not outside_repo(out_path):',
+        '        if False:',
+    )
+
+
+def mut_backup_chmod_0400_skipped(src: str) -> str:
+    return replace_once(
+        src,
+        '            os.fchmod(claim_fd, 0o400)',
+        '            pass',
+    )
+
+
+def mut_backup_head_hash_from_source(src: str) -> str:
+    return replace_once(
+        src,
+        '            dst_rows = fetch_audit_chain_rows(verify_conn)',
+        '            dst_rows = fetch_audit_chain_rows(conn)',
+    )
+
+
+def mut_backup_raw_file_copy(src: str) -> str:
+    return replace_once(
+        src,
+        '            conn.backup(\n'
+        '                dst_conn,\n'
+        '                pages=-1,\n'
+        '                progress=_on_backup_progress,\n'
+        '                sleep=BACKUP_BUSY_SLEEP_S,\n'
+        '            )',
+        '            import shutil as _shutil; _shutil.copyfile(target.path, out_path)',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     # 17 round-1 previously-missed mutants
@@ -1229,6 +1284,13 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r4-new", "real_anchor_outside_repo_removed", "real.anchor_in_repo_refused", mut_real_anchor_outside_repo_removed),
     ("r4-new", "outside_repo_no_realpath", "real.in_repo_symlink_refused", mut_outside_repo_no_realpath),
     ("r4-new", "outside_repo_lexical_only", "real.volfs_path_refused", mut_outside_repo_lexical_only),
+    # 6 R5 mutants
+    ("r5-new", "backup_existing_check_removed", "backup.refuse_existing", mut_backup_existing_check_removed),
+    ("r5-new", "backup_same_dir_check_removed", "backup.refuse_same_dir", mut_backup_same_dir_check_removed),
+    ("r5-new", "backup_in_repo_check_removed", "backup.refuse_in_repo_real", mut_backup_in_repo_check_removed),
+    ("r5-new", "backup_chmod_0400_skipped", "backup.readonly_mode", mut_backup_chmod_0400_skipped),
+    ("r5-new", "backup_head_hash_from_source", "backup.demo", mut_backup_head_hash_from_source),
+    ("r5-new", "backup_raw_file_copy", "backup.demo", mut_backup_raw_file_copy),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")

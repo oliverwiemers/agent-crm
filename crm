@@ -18,6 +18,7 @@ import re
 import sqlite3
 import stat
 import sys
+import time
 from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
 from urllib.parse import quote
 import uuid
@@ -28,6 +29,8 @@ DEFAULT_DB_PATH = SCRIPT_DIR / "data" / "crm.db"
 DEMO_SEED_PATH = SCRIPT_DIR / "demo.json"
 
 BUSY_TIMEOUT_MS = 5000
+BACKUP_BUSY_SLEEP_S = 0.05
+SQLITE_DONE = getattr(sqlite3, "SQLITE_DONE", 101)
 SQLITE_MAX_INT = (1 << 63) - 1
 SCHEMA_VERSION = 3
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
@@ -499,6 +502,71 @@ def _precreate_real_file(db_path: str) -> Tuple[int, int]:
         os.close(fd)
 
 
+def _is_same_dir_as_source(out_path: str, source_path: str) -> bool:
+    out_dir = os.path.dirname(out_path)
+    src_dirs = (
+        os.path.dirname(os.path.abspath(source_path)),
+        os.path.dirname(os.path.realpath(source_path)),
+    )
+    for src_dir in src_dirs:
+        try:
+            if os.path.samefile(out_dir, src_dir):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def _is_same_regular_file(path: str, expected_key: Tuple[int, int]) -> bool:
+    try:
+        cur_st = os.lstat(path)
+    except OSError:
+        return False
+    return stat.S_ISREG(cur_st.st_mode) and (cur_st.st_dev, cur_st.st_ino) == expected_key
+
+
+def _claim_backup_file(out_path: str) -> Tuple[int, Tuple[int, int]]:
+    try:
+        fd = os.open(out_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
+    except (FileExistsError, IsADirectoryError):
+        raise CrmError(
+            "refused",
+            f"Refusing to overwrite existing path or symlink: {out_path}",
+        ) from None
+    except FileNotFoundError:
+        out_dir = os.path.dirname(out_path) or "."
+        raise CrmError(
+            "db_error",
+            f"Backup directory does not exist: {out_dir}",
+        ) from None
+    except NotADirectoryError:
+        out_dir = os.path.dirname(out_path) or "."
+        raise CrmError(
+            "db_error",
+            f"Backup directory is not a directory: {out_dir}",
+        ) from None
+    except PermissionError:
+        raise CrmError(
+            "db_error",
+            f"Permission denied creating backup: {out_path}",
+        ) from None
+    try:
+        os.fchmod(fd, 0o600)
+        st = os.fstat(fd)
+        return fd, (st.st_dev, st.st_ino)
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _unlink_if_same_file(path: str, expected_key: Tuple[int, int]) -> None:
+    if _is_same_regular_file(path, expected_key):
+        try:
+            os.unlink(path)
+        except OSError:
+            pass
+
+
 def status_path_ok(mode: Optional[str], target: Target) -> Optional[bool]:
     if mode == "demo":
         return True
@@ -614,8 +682,9 @@ def connect_sqlite(db_path: str) -> sqlite3.Connection:
     return conn
 
 
-def connect_sqlite_uri(db_path: str, mode: str) -> sqlite3.Connection:
-    uri = "file://" + quote(os.path.abspath(db_path), safe="/") + f"?mode={mode}"
+def connect_sqlite_uri(db_path: str, mode: str, *, immutable: bool = False) -> sqlite3.Connection:
+    suffix = f"?mode={mode}&immutable=1" if immutable else f"?mode={mode}"
+    uri = "file://" + quote(os.path.abspath(db_path), safe="/") + suffix
     conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
@@ -1957,6 +2026,105 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
     }
 
 
+def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    out_raw: str = args["out"]
+    if "\x00" in out_raw:
+        raise CrmError("invalid_args", "--out must not contain NUL bytes.")
+    out_path = os.path.abspath(out_raw)
+
+    with open_db(target, write=False) as (conn, info):
+        if info.mode == "real" and not outside_repo(out_path):
+            raise CrmError(
+                "refused",
+                f"Backup path for a real database must be outside the repository: {out_path}",
+            )
+        if _is_same_dir_as_source(out_path, target.path):
+            raise CrmError(
+                "refused",
+                f"Backup must be written to a different directory than the source database: {os.path.dirname(out_path)}",
+            )
+        for suffix in ("-journal", "-wal", "-shm"):
+            sidecar_path = out_path + suffix
+            if os.path.lexists(sidecar_path):
+                raise CrmError(
+                    "refused",
+                    f"Refusing to back up over an existing SQLite sidecar: {sidecar_path}",
+                )
+        claim_fd, created_key = _claim_backup_file(out_path)
+        dst_conn: Optional[sqlite3.Connection] = None
+        verify_conn: Optional[sqlite3.Connection] = None
+        try:
+            if not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed before write: {out_path}")
+            dst_conn = connect_sqlite(out_path)
+            if not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed during open: {out_path}")
+
+            deadline = time.monotonic() + (BUSY_TIMEOUT_MS / 1000.0)
+
+            def _on_backup_progress(status: int, _remaining: int, _total: int) -> None:
+                if status != SQLITE_DONE and time.monotonic() >= deadline:
+                    raise CrmError(
+                        "db_error",
+                        f"Database backup timed out after {BUSY_TIMEOUT_MS / 1000.0:g} seconds (database is locked).",
+                    )
+
+            conn.backup(
+                dst_conn,
+                pages=-1,
+                progress=_on_backup_progress,
+                sleep=BACKUP_BUSY_SLEEP_S,
+            )
+            dst_conn.close()
+            dst_conn = None
+
+            os.fchmod(claim_fd, 0o400)
+            if not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed during backup: {out_path}")
+
+            verify_conn = connect_sqlite_uri(out_path, "ro", immutable=True)
+            dst_kind = classify(verify_conn)
+            if dst_kind != "current":
+                raise CrmError("db_error", f"Backup destination verification failed ({dst_kind}): {out_path}")
+            dst_info = read_db_info(verify_conn)
+            counts = query_counts(verify_conn)
+            dst_rows = fetch_audit_chain_rows(verify_conn)
+            dst_gen = genesis_hash(dst_info.db_id, dst_info.mode)
+            dst_chain = verify_chain(dst_rows, dst_gen)
+            verify_conn.close()
+            verify_conn = None
+
+            if os.fstat(claim_fd).st_size == 0 or not _is_same_regular_file(out_path, created_key):
+                raise CrmError("db_error", f"Backup output path changed before completion: {out_path}")
+        except BaseException:
+            if verify_conn is not None:
+                try:
+                    verify_conn.close()
+                except sqlite3.Error:
+                    pass
+            if dst_conn is not None:
+                try:
+                    dst_conn.close()
+                except sqlite3.Error:
+                    pass
+            _unlink_if_same_file(out_path, created_key)
+            raise
+        finally:
+            os.close(claim_fd)
+
+    dst_head_hash: Optional[str] = (
+        None if (dst_chain.entries > 0 and dst_chain.hashes_by_pos[-1] is None) else dst_chain.head_hash
+    )
+    return dst_info.mode, {
+        "path": out_path,
+        "mode": dst_info.mode,
+        "db_id": dst_info.db_id,
+        **counts,
+        "head_hash": dst_head_hash,
+        "chain_ok": dst_chain.ok,
+    }
+
+
 ACTOR_FLAG = FlagSpec("actor")
 
 COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
@@ -2038,6 +2206,11 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
             "--anchor-new": FlagSpec("anchor_new", default=False, takes_value=False),
         },
         False, "crm verify-audit [--anchor-file <path> [--anchor-new]]", handle_verify_audit,
+    ),
+    ("backup",): CommandSpec(
+        "backup", None,
+        {"--out": FlagSpec("out", parse_text, required=True)},
+        False, "crm backup --out <path>", handle_backup,
     ),
 }
 
