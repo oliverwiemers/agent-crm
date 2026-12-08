@@ -2656,7 +2656,9 @@ try:
     current_step, current_feature, current_entry = "backup.demo", "backup-demo", "./crm backup"
     rc, demo_st_bak = run_crm(current_step, current_feature, ["status"])
     check(rc == 0 and demo_st_bak.get("ok") is True, f"demo status before backup failed: {demo_st_bak}")
-    demo_bak_path = Path(work_dir) / "demo_bak.db"
+    demo_bak_dir = Path(work_dir) / "demo_backups"
+    demo_bak_dir.mkdir()
+    demo_bak_path = demo_bak_dir / "demo_bak.db"
     rc, demo_bak_res = run_crm(current_step, current_feature, ["backup", "--out", str(demo_bak_path)])
     check(
         rc == 0
@@ -2683,7 +2685,7 @@ try:
         bak_broken_src, ("audit_entries_no_update",),
         lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-bak' WHERE id = 1"),
     )
-    bak_broken_out = Path(work_dir) / "bak_broken_out.db"
+    bak_broken_out = demo_bak_dir / "bak_broken_out.db"
     rc, bak_broken_res = run_crm(
         current_step, current_feature, ["backup", "--out", str(bak_broken_out)],
         db_env=str(bak_broken_src),
@@ -2758,7 +2760,7 @@ try:
             time.sleep(0.005)
         check(cw_writes[0] >= 5, f"concurrent writer failed to start: writes={cw_writes[0]} errors={cw_errors}")
         for idx in range(3):
-            cw_bak = Path(work_dir) / f"bak_cw_{idx}.db"
+            cw_bak = demo_bak_dir / f"bak_cw_{idx}.db"
             committed_before = cw_writes[0]
             rc_b, res_b = run_crm(
                 current_step, current_feature, ["backup", "--out", str(cw_bak)],
@@ -2793,7 +2795,9 @@ try:
     current_step, current_feature, current_entry = "backup.real_outside", "backup-real-outside", "./crm backup"
     rc, real_st_bak = run_crm(current_step, current_feature, ["status"], db_env=str(real_loop_db))
     check(rc == 0 and real_st_bak.get("ok") is True, f"real status before backup failed: {real_st_bak}")
-    real_bak_path = real_root / "real_loop_bak.db"
+    real_bak_dir = real_root / "backups"
+    real_bak_dir.mkdir()
+    real_bak_path = real_bak_dir / "real_loop_bak.db"
     rc, real_bak_res = run_crm(
         current_step, current_feature, ["backup", "--out", str(real_bak_path)],
         db_env=str(real_loop_db), expect_mode_env="real",
@@ -2819,7 +2823,7 @@ try:
     record_step(current_step, current_feature, current_entry, True, "real DB backed up outside repo with matching mode, db_id, counts, head_hash, and chain_ok=true")
 
     current_step, current_feature, current_entry = "backup.refuse_existing", "backup-refuse-existing-and-symlinks", "./crm backup"
-    bak_existing = real_root / "bak_existing_sentinel.db"
+    bak_existing = real_bak_dir / "bak_existing_sentinel.db"
     bak_existing.write_bytes(b"do-not-overwrite\n")
     rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(bak_existing)])
     check_error(rc, res, 1, "refused", "backup", "demo backup over existing file")
@@ -2830,8 +2834,8 @@ try:
     record_step(current_step, current_feature, current_entry, True, "backup refused existing file for demo and real DBs leaving sentinel bytes unchanged")
 
     current_step, current_feature, current_entry = "backup.refuse_dangling_symlink", "backup-refuse-existing-and-symlinks", "./crm backup"
-    bak_dangling_target = real_root / "bak_dangling_missing.db"
-    bak_dangling_link = real_root / "bak_dangling_link.db"
+    bak_dangling_target = real_bak_dir / "bak_dangling_missing.db"
+    bak_dangling_link = real_bak_dir / "bak_dangling_link.db"
     os.symlink(str(bak_dangling_target), str(bak_dangling_link))
     rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(bak_dangling_link)])
     check_error(rc, res, 1, "refused", "backup", "demo backup over dangling symlink")
@@ -2841,17 +2845,54 @@ try:
     check(os.path.islink(bak_dangling_link) and not bak_dangling_target.exists(), "dangling symlink target created on real backup")
     record_step(current_step, current_feature, current_entry, True, "backup refused dangling symlink for demo and real DBs without creating target")
 
+    current_step, current_feature, current_entry = "backup.refuse_same_dir", "backup-refuse-same-dir", "./crm backup"
+    same_dir_demo = work_db.parent / "same_dir_demo_bak.db"
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(same_dir_demo)])
+    check_error(rc, res, 1, "refused", "backup", "demo backup in same directory as source DB")
+    check(not same_dir_demo.exists(), "same-dir demo backup created file")
+    same_dir_real = real_root / "same_dir_real_bak.db"
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(same_dir_real)], db_env=str(real_loop_db))
+    check_error(rc, res, 1, "refused", "backup", "real backup in same directory as source DB")
+    check(not same_dir_real.exists(), "same-dir real backup created file")
+    mirror_dir = Path(work_dir) / "bak_mirror"
+    mirror_dir.mkdir()
+    mirror_src = mirror_dir / "bak.db-journal"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(mirror_src))
+    check(rc == 0 and res.get("ok") is True, f"mirror init failed: {res}")
+    mirror_out = mirror_dir / "bak.db"
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(mirror_out)], db_env=str(mirror_src))
+    check_error(rc, res, 1, "refused", "backup", "sidecar-named source backup in same directory")
+    check(mirror_src.exists() and not mirror_out.exists(), "mirror same-dir backup deleted source or created out")
+    rc, mirror_st = run_crm(current_step, current_feature, ["status"], db_env=str(mirror_src))
+    check(rc == 0 and mirror_st["data"]["kind"] == "current", f"mirror source damaged after refused backup: {mirror_st}")
+    sym_src_a = Path(work_dir) / "bak_sym_a"
+    sym_src_b = Path(work_dir) / "bak_sym_b"
+    sym_src_a.mkdir()
+    sym_src_b.mkdir()
+    sym_target_b = sym_src_b / "target.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(sym_target_b))
+    check(rc == 0 and res.get("ok") is True, f"symlink source init failed: {res}")
+    sym_link_a = sym_src_a / "link.db"
+    os.symlink(str(sym_target_b), str(sym_link_a))
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(sym_src_a / "out_a.db")], db_env=str(sym_link_a))
+    check_error(rc, res, 1, "refused", "backup", "symlinked source backup in symlink dir A")
+    check(not (sym_src_a / "out_a.db").exists(), "backup created in symlink dir A")
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(sym_src_b / "out_b.db")], db_env=str(sym_link_a))
+    check_error(rc, res, 1, "refused", "backup", "symlinked source backup in target dir B")
+    check(not (sym_src_b / "out_b.db").exists(), "backup created in target dir B")
+    record_step(current_step, current_feature, current_entry, True, "backup refused same-directory --out for demo, real, sidecar-named source, and symlinked source DBs without creating files")
+
     current_step, current_feature, current_entry = "backup.refuse_in_repo_real", "backup-refuse-in-repo-real", "./crm backup"
     in_repo_bak_direct = Path(work_dir) / "real_bak_inside.db"
     rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(in_repo_bak_direct)], db_env=str(real_loop_db))
     check_error(rc, res, 1, "refused", "backup", "real backup direct inside repo")
     check(not in_repo_bak_direct.exists(), "in-repo real backup file was created")
     rc, res = run_crm(
-        current_step, current_feature, ["backup", "--out", str(in_repo_dir_link / "real_bak_via_in_sym.db")],
+        current_step, current_feature, ["backup", "--out", str(in_repo_dir_link / "backups" / "real_bak_via_in_sym.db")],
         db_env=str(real_loop_db),
     )
     check_error(rc, res, 1, "refused", "backup", "real backup via in-repo dir symlink")
-    check(not (real_root / "real_bak_via_in_sym.db").exists(), "real backup created via in-repo symlink")
+    check(not (real_bak_dir / "real_bak_via_in_sym.db").exists(), "real backup created via in-repo symlink")
     out_sym_to_work = real_root / "out_sym_to_work_bak"
     os.symlink(work_dir, str(out_sym_to_work))
     rc, res = run_crm(
@@ -2877,7 +2918,7 @@ try:
     record_step(current_step, current_feature, current_entry, True, "real DB backup refused in-repo direct, symlink, case-variant, and /.vol paths without creating files")
 
     current_step, current_feature, current_entry = "backup.readonly_mode", "backup-readonly-mode", "./crm backup"
-    ro_bak_path = real_root / "real_ro_bak.db"
+    ro_bak_path = real_bak_dir / "real_ro_bak.db"
     prev_umask_bak = os.umask(0o022)
     try:
         rc, ro_bak_res = run_crm(

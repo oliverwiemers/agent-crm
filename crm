@@ -31,7 +31,6 @@ DEMO_SEED_PATH = SCRIPT_DIR / "demo.json"
 BUSY_TIMEOUT_MS = 5000
 BACKUP_BUSY_SLEEP_S = 0.05
 SQLITE_DONE = getattr(sqlite3, "SQLITE_DONE", 101)
-SOURCE_SIDECAR_SUFFIXES = ("-journal", "-wal", "-shm")
 SQLITE_MAX_INT = (1 << 63) - 1
 SCHEMA_VERSION = 3
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
@@ -503,104 +502,18 @@ def _precreate_real_file(db_path: str) -> Tuple[int, int]:
         os.close(fd)
 
 
-def _probe_sidecar_equivalent(src_dir: str, out_dir: str, sidecar_name: str, out_base: str) -> bool:
-    out_path = os.path.join(out_dir, out_base)
-    for _ in range(5):
-        token = uuid.uuid4().hex[:16]
-        probe_path = os.path.join(src_dir, f"{sidecar_name}.{token}")
-        try:
-            fd = os.open(probe_path, os.O_CREAT | os.O_EXCL | os.O_RDWR, 0o600)
-        except FileExistsError:
-            continue
-        except OSError as exc:
-            is_perm = isinstance(exc, PermissionError) or exc.errno in (errno.EACCES, errno.EPERM)
-            if is_perm or exc.errno in (errno.EROFS, errno.ENOSPC):
-                if os.path.lexists(out_path):
-                    raise CrmError(
-                        "refused",
-                        f"Refusing to overwrite existing path or symlink: {out_path}",
-                    ) from None
-                if is_perm:
-                    raise CrmError(
-                        "db_error",
-                        f"Permission denied creating backup: {out_path}",
-                    ) from None
-                raise CrmError(
-                    "db_error",
-                    f"Cannot create backup {out_path}: {exc.strerror or exc}",
-                ) from None
-            raise CrmError(
-                "refused",
-                f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
-            ) from None
-        probe_key: Optional[Tuple[int, int]] = None
-        try:
-            try:
-                st = os.fstat(fd)
-            except OSError as exc:
-                try:
-                    os.unlink(probe_path)
-                except OSError:
-                    pass
-                raise CrmError(
-                    "refused",
-                    f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
-                ) from None
-            probe_key = (st.st_dev, st.st_ino)
-            os.close(fd)
-            fd = -1
-            try:
-                out_st = os.stat(os.path.join(out_dir, f"{out_base}.{token}"))
-            except FileNotFoundError:
-                return False
-            except OSError as exc:
-                if (
-                    exc.errno == errno.ENAMETOOLONG
-                    and out_base.isascii()
-                    and sidecar_name.isascii()
-                    and len(out_base) != len(sidecar_name)
-                ):
-                    return False
-                raise CrmError(
-                    "refused",
-                    f"Cannot verify --out is not a sidecar of the source database: {exc.strerror or exc}",
-                ) from None
-            return (out_st.st_dev, out_st.st_ino) == probe_key
-        finally:
-            if fd >= 0:
-                os.close(fd)
-            if probe_key is not None:
-                _unlink_if_same_file(probe_path, probe_key)
-    raise CrmError(
-        "refused",
-        "Cannot verify --out is not a sidecar of the source database: probe name collision",
-    )
-
-
-def _is_source_sidecar_path(out_path: str, source_path: str) -> bool:
+def _is_same_dir_as_source(out_path: str, source_path: str) -> bool:
     out_dir = os.path.dirname(out_path)
-    out_base = os.path.basename(out_path)
-    if not out_base:
-        return False
-    out_real_dir = os.path.realpath(out_dir)
-    src_candidates = {os.path.abspath(source_path), os.path.realpath(source_path)}
-    for src in src_candidates:
-        src_dir = os.path.dirname(src)
-        src_base = os.path.basename(src)
-        src_real_dir = os.path.realpath(src_dir)
+    src_dirs = (
+        os.path.dirname(os.path.abspath(source_path)),
+        os.path.dirname(os.path.realpath(source_path)),
+    )
+    for src_dir in src_dirs:
         try:
-            same_dir = os.path.samefile(out_dir, src_dir)
+            if os.path.samefile(out_dir, src_dir):
+                return True
         except OSError:
-            same_dir = False
-        if out_real_dir != src_real_dir and not same_dir:
             continue
-        sidecars = tuple(f"{src_base}{suffix}" for suffix in SOURCE_SIDECAR_SUFFIXES)
-        if out_base in sidecars:
-            return True
-        if same_dir:
-            for sidecar_name in sidecars:
-                if _probe_sidecar_equivalent(src_dir, out_dir, sidecar_name, out_base):
-                    return True
     return False
 
 
@@ -2125,10 +2038,10 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
                 "refused",
                 f"Backup path for a real database must be outside the repository: {out_path}",
             )
-        if _is_source_sidecar_path(out_path, target.path):
+        if _is_same_dir_as_source(out_path, target.path):
             raise CrmError(
                 "refused",
-                f"Refusing to write backup to source database sidecar path: {out_path}",
+                f"Backup must be written to a different directory than the source database: {os.path.dirname(out_path)}",
             )
         claim_fd, created_key = _claim_backup_file(out_path)
         dst_conn: Optional[sqlite3.Connection] = None

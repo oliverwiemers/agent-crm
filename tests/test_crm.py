@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import errno
 import importlib.machinery
 import importlib.util
 import json
@@ -4523,7 +4522,9 @@ class CrmCliTest(unittest.TestCase):
         gen_hash = st0["data"]["head_hash"]
 
         # 1. Backup empty-chain demo DB under permissive umask -> mode 0400, genesis head_hash, chain_ok=True.
-        bak0 = Path(self.tmpdir.name) / "demo_empty_bak.db"
+        bak_dir = Path(self.tmpdir.name) / "backups"
+        bak_dir.mkdir()
+        bak0 = bak_dir / "demo_empty_bak.db"
         prev_umask = os.umask(0o022)
         try:
             code, res0, _ = self.run_crm("backup", "--out", str(bak0))
@@ -4567,7 +4568,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0, va_src)
         src_head = va_src["data"]["head_hash"]
 
-        bak1 = Path(self.tmpdir.name) / "demo_pop_bak.db"
+        bak1 = bak_dir / "demo_pop_bak.db"
         code, res1, _ = self.run_crm("backup", "--out", str(bak1))
         self.assertEqual(code, 0, res1)
         self.assertEqual(res1["mode"], "demo")
@@ -4635,7 +4636,9 @@ class CrmCliTest(unittest.TestCase):
         head_hash = st_src["data"]["head_hash"]
 
         # Outside backup succeeds (absolute and relative when cwd is outside).
-        real_bak = outside / "real_bak.db"
+        bak_dir = outside / "backups"
+        bak_dir.mkdir()
+        real_bak = bak_dir / "real_bak.db"
         code, bak_res, _ = self.run_crm(
             "backup", "--out", str(real_bak),
             crm_bin=checkout / "crm", cwd=str(checkout), db_path=str(real_db),
@@ -4653,10 +4656,10 @@ class CrmCliTest(unittest.TestCase):
 
         code, rel_bak_res, _ = self.run_crm(
             "backup", "--out", "rel_outside_bak.db",
-            crm_bin=checkout / "crm", cwd=str(outside), db_path=str(real_db),
+            crm_bin=checkout / "crm", cwd=str(bak_dir), db_path=str(real_db),
         )
         self.assertEqual(code, 0, rel_bak_res)
-        self.assertTrue((outside / "rel_outside_bak.db").exists())
+        self.assertTrue((bak_dir / "rel_outside_bak.db").exists())
 
         # Restore recipe on real backup.
         restored = outside / "real_restored.db"
@@ -4684,7 +4687,7 @@ class CrmCliTest(unittest.TestCase):
 
         # In-repo backup paths for real DB must all be refused without creating files.
         in_repo_link_out = checkout / "link_to_outside"
-        os.symlink(str(outside), str(in_repo_link_out))
+        os.symlink(str(bak_dir), str(in_repo_link_out))
         outside_link_in = outside / "link_to_repo"
         os.symlink(str(checkout), str(outside_link_in))
         (checkout / "data").mkdir(exist_ok=True)
@@ -4693,7 +4696,7 @@ class CrmCliTest(unittest.TestCase):
             ("direct", str(checkout / "bad_direct.db"), checkout / "bad_direct.db"),
             ("nested", str(checkout / "data" / "bad_nested.db"), checkout / "data" / "bad_nested.db"),
             ("rel_in_repo", "bad_rel.db", checkout / "bad_rel.db"),
-            ("in_repo_symlink", str(in_repo_link_out / "bad_via_in_sym.db"), outside / "bad_via_in_sym.db"),
+            ("in_repo_symlink", str(in_repo_link_out / "bad_via_in_sym.db"), bak_dir / "bad_via_in_sym.db"),
             ("out_symlink_to_repo", str(outside_link_in / "bad_via_out_sym.db"), checkout / "bad_via_out_sym.db"),
         ]
         swapped = checkout.name.swapcase()
@@ -4722,28 +4725,23 @@ class CrmCliTest(unittest.TestCase):
     def test_r5_backup_refuses_existing_paths_and_symlinks(self) -> None:
         self.init_db()
         base = Path(self.tmpdir.name)
+        out_dir = base / "other_out"
+        out_dir.mkdir()
 
-        existing_file = base / "existing.db"
+        existing_file = out_dir / "existing.db"
         existing_file.write_bytes(b"sentinel-bytes")
-        zero_file = base / "zero.db"
+        zero_file = out_dir / "zero.db"
         zero_file.write_bytes(b"")
-        existing_dir = base / "existing_dir"
+        existing_dir = out_dir / "existing_dir"
         existing_dir.mkdir()
-        link_to_existing = base / "link_existing.db"
+        link_to_existing = out_dir / "link_existing.db"
         os.symlink(str(existing_file), str(link_to_existing))
-        dangling_target = base / "missing_target.db"
-        dangling_link = base / "dangling.db"
+        dangling_target = out_dir / "missing_target.db"
+        dangling_link = out_dir / "dangling.db"
         os.symlink(str(dangling_target), str(dangling_link))
-        dangling_deep_target = base / "no_such_dir" / "deep.db"
-        dangling_deep = base / "dangling_deep.db"
+        dangling_deep_target = out_dir / "no_such_dir" / "deep.db"
+        dangling_deep = out_dir / "dangling_deep.db"
         os.symlink(str(dangling_deep_target), str(dangling_deep))
-        src_dir_link = base / "src_dir_link"
-        os.symlink(str(Path(self.db_path).parent), str(src_dir_link))
-        src_name = Path(self.db_path).name
-        src_journal = Path(self.db_path + "-journal")
-        src_wal = Path(self.db_path + "-wal")
-        src_shm = Path(self.db_path + "-shm")
-        src_wal_via_link = src_dir_link / (src_name + "-wal")
         src_bytes = Path(self.db_path).read_bytes()
 
         for label, target_path in [
@@ -4754,10 +4752,6 @@ class CrmCliTest(unittest.TestCase):
             ("dangling_link", dangling_link),
             ("dangling_deep", dangling_deep),
             ("self_db", Path(self.db_path)),
-            ("source_journal", src_journal),
-            ("source_wal", src_wal),
-            ("source_shm", src_shm),
-            ("source_wal_via_parent_symlink", src_wal_via_link),
         ]:
             code, err, _ = self.run_crm("backup", "--out", str(target_path))
             self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
@@ -4770,212 +4764,128 @@ class CrmCliTest(unittest.TestCase):
         self.assertTrue(os.path.islink(link_to_existing))
         self.assertTrue(os.path.islink(dangling_link) and not dangling_target.exists())
         self.assertTrue(os.path.islink(dangling_deep) and not dangling_deep_target.exists())
-        self.assertFalse(src_journal.exists())
-        self.assertFalse(src_wal.exists())
-        self.assertFalse(src_shm.exists())
         self.assertEqual(Path(self.db_path).read_bytes(), src_bytes)
-        code, list_res, _ = self.run_crm("contact", "list")
+
+    def test_r5_backup_same_dir_refusal_behavior(self) -> None:
+        base = Path(self.tmpdir.name)
+
+        # (a) Same-dir --out including -journal, -wal, -shm, case variant, NFD variant, and parent symlink ->
+        #     refused, nothing created, source remains usable.
+        src_dir = base / "same_dir_src"
+        src_dir.mkdir()
+        src_db = src_dir / "caf\u00e9.db"
+        self.init_db(db_path=str(src_db))
+        src_dir_link = base / "same_dir_link"
+        os.symlink(str(src_dir), str(src_dir_link))
+        src_bytes = src_db.read_bytes()
+
+        for label, out_path in (
+            ("plain_same_dir", src_dir / "backup.db"),
+            ("journal", src_dir / "caf\u00e9.db-journal"),
+            ("wal", src_dir / "caf\u00e9.db-wal"),
+            ("shm", src_dir / "caf\u00e9.db-shm"),
+            ("case_variant", src_dir / "caf\u00e9.db-JOURNAL"),
+            ("nfd_variant", src_dir / "cafe\u0301.db-journal"),
+            ("via_parent_symlink", src_dir_link / "via_link.db"),
+        ):
+            code, err, _ = self.run_crm("backup", "--out", str(out_path), db_path=str(src_db))
+            self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
+            self.assertEqual(err["command"], "backup", f"{label}: {err}")
+            self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
+            self.assertEqual(
+                err["error"]["message"],
+                f"Backup must be written to a different directory than the source database: {os.path.dirname(os.path.abspath(str(out_path)))}",
+                f"{label}: {err}",
+            )
+
+        self.assertEqual(len(list(src_dir.iterdir())), 1)
+        self.assertEqual(src_db.read_bytes(), src_bytes)
+        code, list_res, _ = self.run_crm("contact", "list", db_path=str(src_db))
         self.assertEqual(code, 0, list_res)
-        code, add_res, _ = self.run_crm("contact", "add", "--kind", "person", "--name", "Post Sidecar Check", "--actor", "ops")
+        code, add_res, _ = self.run_crm(
+            "contact", "add", "--kind", "person", "--name", "Post Same Dir Refusal", "--actor", "ops",
+            db_path=str(src_db),
+        )
         self.assertEqual(code, 0, add_res)
 
-        # Digits-only DB name with case-variant sidecars (-JOURNAL, -Wal, -SHM).
-        digits_dir = base / "digits_sidecar"
-        digits_dir.mkdir()
-        digits_db = digits_dir / "1234"
-        self.init_db(db_path=str(digits_db))
-        case_probe = digits_dir / "case_probe"
-        case_probe.write_bytes(b"")
-        fs_case_insensitive = os.path.exists(digits_dir / "CASE_PROBE") and os.path.samefile(
-            str(case_probe), str(digits_dir / "CASE_PROBE")
-        )
-        case_probe.unlink()
-        digits_sidecars = [
-            ("digits_journal", digits_dir / "1234-journal"),
-            ("digits_wal", digits_dir / "1234-wal"),
-            ("digits_shm", digits_dir / "1234-shm"),
-        ]
-        if fs_case_insensitive:
-            digits_sidecars.extend([
-                ("digits_JOURNAL", digits_dir / "1234-JOURNAL"),
-                ("digits_Wal", digits_dir / "1234-Wal"),
-                ("digits_SHM", digits_dir / "1234-SHM"),
-            ])
-        for label, sc_path in digits_sidecars:
-            code, err, _ = self.run_crm("backup", "--out", str(sc_path), db_path=str(digits_db))
-            self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
-            self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
-        self.assertEqual(sorted(p.name for p in digits_dir.iterdir()), ["1234"])
-        code, d_list, _ = self.run_crm("contact", "list", db_path=str(digits_db))
-        self.assertEqual(code, 0, d_list)
-        code, d_add, _ = self.run_crm(
-            "contact", "add", "--kind", "person", "--name", "Digits Usable", "--actor", "ops",
-            db_path=str(digits_db),
-        )
-        self.assertEqual(code, 0, d_add)
+        # (b) Finding 1 mirror: source D/bak.db-journal and D/bak.db-wal with --out D/bak.db ->
+        #     refused, source still present and usable.
+        for suffix in ("-journal", "-wal"):
+            mirror_dir = base / f"mirror_{suffix.lstrip('-')}"
+            mirror_dir.mkdir()
+            mirror_src = mirror_dir / f"bak.db{suffix}"
+            mirror_out = mirror_dir / "bak.db"
+            self.init_db(db_path=str(mirror_src))
+            mirror_bytes = mirror_src.read_bytes()
 
-        # NFC vs NFD Unicode-normalizing filesystem sidecar refusal ("café.db").
-        uni_dir = base / "unicode_sidecar"
-        uni_dir.mkdir()
-        nfc_probe = uni_dir / "caf\u00e9_probe"
-        nfc_probe.write_bytes(b"")
-        nfd_probe = uni_dir / "cafe\u0301_probe"
-        fs_normalizes_unicode = os.path.exists(nfd_probe) and os.path.samefile(str(nfc_probe), str(nfd_probe))
-        nfc_probe.unlink()
-        if fs_normalizes_unicode:
-            cafe_db = uni_dir / "caf\u00e9.db"
-            self.init_db(db_path=str(cafe_db))
-            for label, suffix in (
-                ("nfd_journal", "-journal"),
-                ("nfd_wal", "-wal"),
-                ("nfd_shm", "-shm"),
-            ):
-                nfd_out = uni_dir / f"cafe\u0301.db{suffix}"
-                code, err, _ = self.run_crm("backup", "--out", str(nfd_out), db_path=str(cafe_db))
-                self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
-                self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
-            self.assertEqual(len(list(uni_dir.iterdir())), 1)
-            code, c_list, _ = self.run_crm("contact", "list", db_path=str(cafe_db))
-            self.assertEqual(code, 0, c_list)
-            code, c_add, _ = self.run_crm(
-                "contact", "add", "--kind", "person", "--name", "Cafe Usable", "--actor", "ops",
-                db_path=str(cafe_db),
+            code, err, _ = self.run_crm("backup", "--out", str(mirror_out), db_path=str(mirror_src))
+            self.assertEqual(code, 1, f"mirror {suffix}: expected exit 1, got {code}: {err}")
+            self.assertEqual(err["command"], "backup", f"mirror {suffix}: {err}")
+            self.assertEqual(err["error"]["code"], "refused", f"mirror {suffix}: {err}")
+            self.assertTrue(mirror_src.exists(), f"mirror {suffix}: source DB was deleted")
+            self.assertFalse(mirror_out.exists(), f"mirror {suffix}: backup file was created")
+            self.assertEqual(mirror_src.read_bytes(), mirror_bytes)
+
+            code, st_res, _ = self.run_crm("status", db_path=str(mirror_src))
+            self.assertEqual(code, 0, st_res)
+            self.assertEqual(st_res["data"]["kind"], "current")
+            code, m_add, _ = self.run_crm(
+                "contact", "add", "--kind", "person", "--name", f"Mirror {suffix}", "--actor", "ops",
+                db_path=str(mirror_src),
             )
-            self.assertEqual(code, 0, c_add)
+            self.assertEqual(code, 0, m_add)
 
-    def test_r5_backup_sidecar_refusal_never_creates_sidecar_or_unlinks_journal(self) -> None:
-        crm_mod = self._load_crm_module()
-        self.init_db()
-        base = Path(self.tmpdir.name)
-        orig_open = os.open
+        # (c) Source reached via a symlink in dir A pointing to a file in dir B:
+        #     --out in A refused and --out in B refused.
+        dir_a = base / "symlink_src_a"
+        dir_b = base / "symlink_src_b"
+        dir_a.mkdir()
+        dir_b.mkdir()
+        target_in_b = dir_b / "target.db"
+        self.init_db(db_path=str(target_in_b))
+        link_in_a = dir_a / "link.db"
+        os.symlink(str(target_in_b), str(link_in_a))
 
-        def assert_no_sidecar_open(
-            db_file: Path,
-            out_path: Path,
-            *,
-            expect_zero_creates: bool,
-            label: str,
-        ) -> None:
-            target = crm_mod.Target(path=str(db_file), explicit=True, path_ok_for_real=False)
-            journal_path = Path(f"{db_file}-journal")
-            sidecar_names = {f"{db_file.name}{s}" for s in ("-journal", "-wal", "-shm")}
-            opened: list[tuple[str, int]] = []
-            writer_conn: sqlite3.Connection | None = None
-            writer_adopted = [False]
-
-            def spy_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
-                path_str = os.fspath(path)
-                fd = orig_open(path_str, flags, *args, **kwargs)
-                opened.append((path_str, flags))
-                if (
-                    not writer_adopted[0]
-                    and (flags & os.O_CREAT)
-                    and journal_path.exists()
-                    and os.path.samefile(path_str, str(journal_path))
-                ):
-                    nonlocal writer_conn
-                    writer_adopted[0] = True
-                    writer_conn = sqlite3.connect(str(db_file), isolation_level=None)
-                    writer_conn.execute("PRAGMA journal_mode=DELETE")
-                    writer_conn.execute("BEGIN IMMEDIATE")
-                    writer_conn.execute(
-                        "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-                        ("person", "Adopted Journal Writer", None, "2026-12-08T00:00:00Z"),
-                    )
-                return fd
-
-            try:
-                with mock.patch.object(crm_mod.os, "open", side_effect=spy_open):
-                    with self.assertRaises(crm_mod.CrmError) as ctx:
-                        crm_mod.handle_backup({"out": str(out_path)}, None, target)
-                self.assertEqual(ctx.exception.code, "refused", f"{label}: {ctx.exception}")
-                if writer_adopted[0]:
-                    self.fail(
-                        f"{label}: backup created the real journal path {journal_path} "
-                        f"(still exists={journal_path.exists()})"
-                    )
-                created = [p for p, flags in opened if flags & os.O_CREAT]
-                if expect_zero_creates:
-                    self.assertEqual(created, [], f"{label}: exact sidecar check should not create any file: {created}")
-                for opened_path, _flags in opened:
-                    self.assertNotEqual(
-                        os.path.basename(opened_path),
-                        out_path.name,
-                        f"{label}: must not open --out sidecar path: {opened_path}",
-                    )
-                    self.assertNotIn(
-                        os.path.basename(opened_path),
-                        sidecar_names,
-                        f"{label}: must not open real sidecar name: {opened_path}",
-                    )
-            finally:
-                if writer_conn is not None:
-                    try:
-                        writer_conn.execute("ROLLBACK")
-                    except sqlite3.Error:
-                        pass
-                    writer_conn.close()
-
-        # 1. Exact sidecar names (and via parent symlink): refused with zero O_CREAT calls.
-        src_db = Path(self.db_path)
-        src_dir_link = base / "src_dir_link_nocreate"
-        os.symlink(str(src_db.parent), str(src_dir_link))
-        for label, sc_path in (
-            ("exact_journal", Path(f"{src_db}-journal")),
-            ("exact_wal", Path(f"{src_db}-wal")),
-            ("exact_shm", Path(f"{src_db}-shm")),
-            ("symlink_parent_journal", src_dir_link / f"{src_db.name}-journal"),
+        for label, bad_out in (
+            ("symlink_dir_A", dir_a / "bak_in_a.db"),
+            ("target_dir_B", dir_b / "bak_in_b.db"),
         ):
-            assert_no_sidecar_open(src_db, sc_path, expect_zero_creates=True, label=label)
+            code, err, _ = self.run_crm("backup", "--out", str(bad_out), db_path=str(link_in_a))
+            self.assertEqual(code, 1, f"{label}: expected exit 1, got {code}: {err}")
+            self.assertEqual(err["command"], "backup", f"{label}: {err}")
+            self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
+            self.assertFalse(bad_out.exists(), f"{label}: created {bad_out}")
 
-        # 2. Digits-only case-variant sidecars on case-insensitive FS: probe only, never sidecar path.
-        digits_dir = base / "digits_nocreate"
-        digits_dir.mkdir()
-        digits_db = digits_dir / "1234"
-        self.init_db(db_path=str(digits_db))
-        case_probe = digits_dir / "case_probe"
-        case_probe.write_bytes(b"")
-        fs_case_insensitive = (digits_dir / "CASE_PROBE").exists() and os.path.samefile(
-            str(case_probe), str(digits_dir / "CASE_PROBE")
-        )
-        case_probe.unlink()
-        if fs_case_insensitive:
-            for label, name in (
-                ("digits_JOURNAL", "1234-JOURNAL"),
-                ("digits_Wal", "1234-Wal"),
-                ("digits_SHM", "1234-SHM"),
-            ):
-                assert_no_sidecar_open(digits_db, digits_dir / name, expect_zero_creates=False, label=label)
-            self.assertEqual(sorted(p.name for p in digits_dir.iterdir()), ["1234"])
+        # (d) --out in a different directory (including a subdirectory of the source dir) succeeds.
+        sub_dir = src_dir / "backups"
+        sub_dir.mkdir()
+        sub_bak = sub_dir / "in_subdir.db"
+        code, sub_res, _ = self.run_crm("backup", "--out", str(sub_bak), db_path=str(src_db))
+        self.assertEqual(code, 0, sub_res)
+        self.assertTrue(sub_res["data"]["chain_ok"])
+        self.assertEqual(os.stat(sub_bak).st_mode & 0o777, 0o400)
 
-        # 3. NFD vs NFC Unicode-normalizing FS sidecars: probe only, never sidecar path.
-        uni_dir = base / "unicode_nocreate"
-        uni_dir.mkdir()
-        nfc_probe = uni_dir / "caf\u00e9_probe"
-        nfc_probe.write_bytes(b"")
-        nfd_probe = uni_dir / "cafe\u0301_probe"
-        fs_normalizes_unicode = nfd_probe.exists() and os.path.samefile(str(nfc_probe), str(nfd_probe))
-        nfc_probe.unlink()
-        if fs_normalizes_unicode:
-            cafe_db = uni_dir / "caf\u00e9.db"
-            self.init_db(db_path=str(cafe_db))
-            for label, suffix in (
-                ("nfd_journal", "-journal"),
-                ("nfd_wal", "-wal"),
-                ("nfd_shm", "-shm"),
-            ):
-                assert_no_sidecar_open(
-                    cafe_db, uni_dir / f"cafe\u0301.db{suffix}", expect_zero_creates=False, label=label
-                )
-            self.assertEqual(len(list(uni_dir.iterdir())), 1)
+        dir_c = base / "other_dest_c"
+        dir_c.mkdir()
+        c_bak = dir_c / "from_symlink_src.db"
+        code, c_res, _ = self.run_crm("backup", "--out", str(c_bak), db_path=str(link_in_a))
+        self.assertEqual(code, 0, c_res)
+        self.assertTrue(c_res["data"]["chain_ok"])
+        self.assertEqual(os.stat(c_bak).st_mode & 0o777, 0o400)
 
-        # 4. Active rollback-journal writer transaction: sidecar refusal preserves journal inode and commit.
+        a_sub = dir_a / "sub_baks"
+        a_sub.mkdir()
+        a_sub_bak = a_sub / "under_a.db"
+        code, a_sub_res, _ = self.run_crm("backup", "--out", str(a_sub_bak), db_path=str(link_in_a))
+        self.assertEqual(code, 0, a_sub_res)
+        self.assertTrue(a_sub_res["data"]["chain_ok"])
+
+        # Live rollback-journal writer: same-dir refusal leaves active journal untouched and commit intact.
         live_dir = base / "live_writer_journal"
         live_dir.mkdir()
         live_db = live_dir / "live.db"
         self.init_db(db_path=str(live_db))
         live_journal = live_dir / "live.db-journal"
-        live_target = crm_mod.Target(path=str(live_db), explicit=True, path_ok_for_real=False)
 
         wconn = sqlite3.connect(str(live_db), isolation_level=None)
         try:
@@ -4990,13 +4900,14 @@ class CrmCliTest(unittest.TestCase):
             self.assertGreater(st_before.st_size, 0)
             journal_key_before = (st_before.st_dev, st_before.st_ino)
 
-            variants = [("live_exact_journal", live_journal)]
-            if fs_case_insensitive:
-                variants.append(("live_case_JOURNAL", live_dir / "live.db-JOURNAL"))
-            for label, sc_out in variants:
-                with self.assertRaises(crm_mod.CrmError) as ctx:
-                    crm_mod.handle_backup({"out": str(sc_out)}, None, live_target)
-                self.assertEqual(ctx.exception.code, "refused", f"{label}: {ctx.exception}")
+            for label, sc_out in (
+                ("live_exact_journal", live_journal),
+                ("live_case_JOURNAL", live_dir / "live.db-JOURNAL"),
+                ("live_same_dir_other", live_dir / "other.db"),
+            ):
+                code, err, _ = self.run_crm("backup", "--out", str(sc_out), db_path=str(live_db))
+                self.assertEqual(code, 1, f"{label}: {err}")
+                self.assertEqual(err["error"]["code"], "refused", f"{label}: {err}")
                 self.assertTrue(live_journal.exists(), f"{label}: writer journal was removed")
                 st_after = os.stat(live_journal)
                 self.assertEqual(
@@ -5005,6 +4916,7 @@ class CrmCliTest(unittest.TestCase):
                     f"{label}: writer journal inode changed",
                 )
                 self.assertGreater(st_after.st_size, 0, f"{label}: writer journal was truncated")
+                self.assertEqual(sorted(p.name for p in live_dir.iterdir()), ["live.db", "live.db-journal"], label)
 
             wconn.execute("COMMIT")
         finally:
@@ -5014,298 +4926,6 @@ class CrmCliTest(unittest.TestCase):
         code, list_res, _ = self.run_crm("contact", "list", "--name", "Active Journal Writer", db_path=str(live_db))
         self.assertEqual(code, 0, list_res)
         self.assertEqual(len(list_res["data"]["contacts"]), 1)
-
-    def test_r5_backup_long_db_name_sidecar_variant_refused(self) -> None:
-        base = Path(self.tmpdir.name)
-        long_dir = base / "long_db_sidecar"
-        long_dir.mkdir()
-        case_probe = long_dir / "case_probe"
-        case_probe.write_bytes(b"")
-        fs_case_insensitive = os.path.exists(long_dir / "CASE_PROBE") and os.path.samefile(
-            str(case_probe), str(long_dir / "CASE_PROBE")
-        )
-        case_probe.unlink()
-        if not fs_case_insensitive:
-            self.skipTest("temp filesystem is case-sensitive")
-
-        db_name = ("a" * 233) + ".db"
-        self.assertEqual(len(db_name), 236)
-        long_db = long_dir / db_name
-        self.init_db(db_path=str(long_db))
-
-        code, err, _ = self.run_crm("backup", "--out", f"{long_db}-JOURNAL", db_path=str(long_db))
-        self.assertEqual(code, 1, err)
-        self.assertEqual(err["command"], "backup")
-        self.assertEqual(err["error"]["code"], "refused")
-        self.assertIn("Cannot verify --out is not a sidecar of the source database", err["error"]["message"])
-        self.assertEqual(sorted(p.name for p in long_dir.iterdir()), [db_name])
-
-        code, st_res, _ = self.run_crm("status", db_path=str(long_db))
-        self.assertEqual(code, 0, st_res)
-        self.assertEqual(st_res["data"]["kind"], "current")
-
-        other_dir = base / "long_db_other_dir"
-        other_dir.mkdir()
-        other_bak = other_dir / "bak.db"
-        code, ok_res, _ = self.run_crm("backup", "--out", str(other_bak), db_path=str(long_db))
-        self.assertEqual(code, 0, ok_res)
-        self.assertEqual(os.stat(other_bak).st_mode & 0o777, 0o400)
-        self.assertEqual(sorted(p.name for p in long_dir.iterdir()), [db_name])
-
-    def test_r5_backup_sidecar_probe_failure_fails_closed(self) -> None:
-        crm_mod = self._load_crm_module()
-        base = Path(self.tmpdir.name)
-        probe_dir = base / "probe_fail_closed"
-        probe_dir.mkdir()
-        src_db = probe_dir / "crm.db"
-        self.init_db(db_path=str(src_db))
-        target = crm_mod.Target(path=str(src_db), explicit=True, path_ok_for_real=False)
-        out_variant = probe_dir / "crm.db-JOURNAL"
-        orig_open = os.open
-        orig_stat = os.stat
-
-        for label, exc_to_raise in (
-            ("ENAMETOOLONG", OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))),
-            ("EIO", OSError(errno.EIO, os.strerror(errno.EIO))),
-        ):
-            def fail_probe_open(
-                path: object, flags: int, *args: object, _exc: OSError = exc_to_raise, **kwargs: object
-            ) -> int:
-                path_str = os.fspath(path)
-                if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
-                    raise _exc
-                return orig_open(path_str, flags, *args, **kwargs)
-
-            with mock.patch.object(crm_mod.os, "open", side_effect=fail_probe_open):
-                with self.assertRaises(crm_mod.CrmError) as ctx:
-                    crm_mod.handle_backup({"out": str(out_variant)}, None, target)
-            self.assertEqual(ctx.exception.code, "refused", f"{label}: {ctx.exception}")
-            self.assertIn(
-                "Cannot verify --out is not a sidecar of the source database",
-                ctx.exception.message,
-                f"{label}: {ctx.exception}",
-            )
-            self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"], label)
-
-        out_abs = os.path.abspath(str(out_variant))
-        for label, exc_to_raise, expected_msg in (
-            (
-                "EACCES",
-                PermissionError(errno.EACCES, os.strerror(errno.EACCES)),
-                f"Permission denied creating backup: {out_abs}",
-            ),
-            (
-                "EPERM",
-                PermissionError(errno.EPERM, os.strerror(errno.EPERM)),
-                f"Permission denied creating backup: {out_abs}",
-            ),
-            (
-                "EROFS",
-                OSError(errno.EROFS, os.strerror(errno.EROFS)),
-                f"Cannot create backup {out_abs}: {os.strerror(errno.EROFS)}",
-            ),
-            (
-                "ENOSPC",
-                OSError(errno.ENOSPC, os.strerror(errno.ENOSPC)),
-                f"Cannot create backup {out_abs}: {os.strerror(errno.ENOSPC)}",
-            ),
-        ):
-            def fail_probe_open_io(
-                path: object, flags: int, *args: object, _exc: OSError = exc_to_raise, **kwargs: object
-            ) -> int:
-                path_str = os.fspath(path)
-                if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
-                    raise _exc
-                return orig_open(path_str, flags, *args, **kwargs)
-
-            with mock.patch.object(crm_mod.os, "open", side_effect=fail_probe_open_io):
-                with self.assertRaises(crm_mod.CrmError) as io_ctx:
-                    crm_mod.handle_backup({"out": str(out_variant)}, None, target)
-            self.assertEqual(io_ctx.exception.code, "db_error", f"{label}: {io_ctx.exception}")
-            self.assertEqual(io_ctx.exception.message, expected_msg, f"{label}: {io_ctx.exception}")
-            self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"], label)
-
-        def fail_probe_stat(path: object, *args: object, **kwargs: object):
-            path_str = os.fspath(path)
-            if os.path.basename(path_str).startswith("crm.db-JOURNAL."):
-                raise OSError(errno.ENAMETOOLONG, os.strerror(errno.ENAMETOOLONG))
-            return orig_stat(path_str, *args, **kwargs)
-
-        with mock.patch.object(crm_mod.os, "stat", side_effect=fail_probe_stat):
-            with self.assertRaises(crm_mod.CrmError) as stat_ctx:
-                crm_mod.handle_backup({"out": str(out_variant)}, None, target)
-        self.assertEqual(stat_ctx.exception.code, "refused")
-        self.assertIn("Cannot verify --out is not a sidecar of the source database", stat_ctx.exception.message)
-        self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"])
-
-        attempts = [0]
-
-        def always_collide(path: object, flags: int, *args: object, **kwargs: object) -> int:
-            path_str = os.fspath(path)
-            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
-                attempts[0] += 1
-                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), path_str)
-            return orig_open(path_str, flags, *args, **kwargs)
-
-        with mock.patch.object(crm_mod.os, "open", side_effect=always_collide):
-            with self.assertRaises(crm_mod.CrmError) as col_ctx:
-                crm_mod.handle_backup({"out": str(out_variant)}, None, target)
-        self.assertEqual(col_ctx.exception.code, "refused")
-        self.assertEqual(attempts[0], 5)
-        self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db"])
-
-        transient = [0]
-        same_dir_bak = probe_dir / "same_dir_retry.db"
-
-        def collide_twice_then_succeed(path: object, flags: int, *args: object, **kwargs: object) -> int:
-            path_str = os.fspath(path)
-            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal.") and transient[0] < 2:
-                transient[0] += 1
-                raise FileExistsError(errno.EEXIST, os.strerror(errno.EEXIST), path_str)
-            return orig_open(path_str, flags, *args, **kwargs)
-
-        with mock.patch.object(crm_mod.os, "open", side_effect=collide_twice_then_succeed):
-            mode, data = crm_mod.handle_backup({"out": str(same_dir_bak)}, None, target)
-        self.assertEqual(mode, "demo")
-        self.assertEqual(transient[0], 2)
-        self.assertEqual(data["path"], os.path.abspath(str(same_dir_bak)))
-        self.assertEqual(sorted(p.name for p in probe_dir.iterdir()), ["crm.db", "same_dir_retry.db"])
-
-        other_dir = base / "probe_other_dir"
-        other_dir.mkdir()
-        other_bak = other_dir / "bak.db"
-
-        def forbid_any_probe(path: object, flags: int, *args: object, **kwargs: object) -> int:
-            path_str = os.fspath(path)
-            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-"):
-                raise AssertionError(f"unexpected probe outside source directory: {path_str}")
-            return orig_open(path_str, flags, *args, **kwargs)
-
-        with mock.patch.object(crm_mod.os, "open", side_effect=forbid_any_probe):
-            mode, data = crm_mod.handle_backup({"out": str(other_bak)}, None, target)
-        self.assertEqual(mode, "demo")
-        self.assertEqual(data["path"], os.path.abspath(str(other_bak)))
-
-    def test_r5_backup_same_dir_long_out_name_ascii_and_non_ascii(self) -> None:
-        base = Path(self.tmpdir.name)
-        long_out_dir = base / "long_out_name"
-        long_out_dir.mkdir()
-        src_db = long_out_dir / "crm.db"
-        self.init_db(db_path=str(src_db))
-
-        ascii_name = ("b" * 236) + ".db"
-        self.assertEqual(len(ascii_name.encode("utf-8")), 239)
-        ascii_out = long_out_dir / ascii_name
-        code, ok_res, _ = self.run_crm("backup", "--out", str(ascii_out), db_path=str(src_db))
-        self.assertEqual(code, 0, ok_res)
-        self.assertTrue(ok_res["ok"])
-        self.assertEqual(ok_res["data"]["path"], os.path.abspath(str(ascii_out)))
-        self.assertEqual(os.stat(ascii_out).st_mode & 0o777, 0o400)
-        self.assertEqual(sorted(p.name for p in long_out_dir.iterdir()), sorted(["crm.db", ascii_name]))
-
-        non_ascii_name = "\u00e9" + ("c" * 235) + ".db"
-        self.assertEqual(len(non_ascii_name), 239)
-        self.assertFalse(non_ascii_name.isascii())
-        non_ascii_out = long_out_dir / non_ascii_name
-        code, err, _ = self.run_crm("backup", "--out", str(non_ascii_out), db_path=str(src_db))
-        self.assertEqual(code, 1, err)
-        self.assertEqual(err["command"], "backup")
-        self.assertEqual(err["error"]["code"], "refused")
-        self.assertIn("Cannot verify --out is not a sidecar of the source database", err["error"]["message"])
-        self.assertEqual(sorted(p.name for p in long_out_dir.iterdir()), sorted(["crm.db", ascii_name]))
-
-        non_ascii_src_dir = base / "non_ascii_src_long_out"
-        non_ascii_src_dir.mkdir()
-        non_ascii_src_db = non_ascii_src_dir / "\u00e9.db"
-        self.init_db(db_path=str(non_ascii_src_db))
-        ascii_out_non_ascii_src = non_ascii_src_dir / ascii_name
-        code, src_err, _ = self.run_crm(
-            "backup", "--out", str(ascii_out_non_ascii_src), db_path=str(non_ascii_src_db),
-        )
-        self.assertEqual(code, 1, src_err)
-        self.assertEqual(src_err["command"], "backup")
-        self.assertEqual(src_err["error"]["code"], "refused")
-        self.assertIn("Cannot verify --out is not a sidecar of the source database", src_err["error"]["message"])
-        self.assertFalse(ascii_out_non_ascii_src.exists())
-        self.assertEqual(len(list(non_ascii_src_dir.iterdir())), 1)
-
-    def test_r5_backup_readonly_source_dir_same_dir_db_error(self) -> None:
-        if os.geteuid() == 0:
-            self.skipTest("running as root bypasses directory mode 0555")
-        base = Path(self.tmpdir.name)
-        ro_src_dir = base / "ro_src_same_dir"
-        ro_src_dir.mkdir()
-        src_db = ro_src_dir / "crm.db"
-        self.init_db(db_path=str(src_db))
-        bak2 = ro_src_dir / "bak2.db"
-        existing = ro_src_dir / "exists.db"
-        existing.write_bytes(b"keep-existing")
-
-        os.chmod(ro_src_dir, 0o555)
-        try:
-            code, err, _ = self.run_crm("backup", "--out", str(bak2), db_path=str(src_db))
-            ex_code, ex_err, _ = self.run_crm("backup", "--out", str(existing), db_path=str(src_db))
-        finally:
-            os.chmod(ro_src_dir, 0o755)
-
-        self.assertEqual(code, 1, err)
-        self.assertEqual(err["command"], "backup")
-        self.assertEqual(err["error"]["code"], "db_error")
-        self.assertEqual(
-            err["error"]["message"],
-            f"Permission denied creating backup: {os.path.abspath(str(bak2))}",
-        )
-        self.assertEqual(ex_code, 1, ex_err)
-        self.assertEqual(ex_err["command"], "backup")
-        self.assertEqual(ex_err["error"]["code"], "refused")
-        self.assertEqual(
-            ex_err["error"]["message"],
-            f"Refusing to overwrite existing path or symlink: {os.path.abspath(str(existing))}",
-        )
-        self.assertEqual(existing.read_bytes(), b"keep-existing")
-        self.assertEqual(sorted(p.name for p in ro_src_dir.iterdir()), ["crm.db", "exists.db"])
-
-    def test_r5_backup_sidecar_probe_fstat_failure_unlinks_probe(self) -> None:
-        crm_mod = self._load_crm_module()
-        base = Path(self.tmpdir.name)
-        fstat_dir = base / "probe_fstat_fail"
-        fstat_dir.mkdir()
-        src_db = fstat_dir / "crm.db"
-        self.init_db(db_path=str(src_db))
-        target = crm_mod.Target(path=str(src_db), explicit=True, path_ok_for_real=False)
-        out_bak = fstat_dir / "bak.db"
-
-        orig_open = os.open
-        orig_fstat = os.fstat
-        probe_fds: set[int] = set()
-        probe_paths: list[str] = []
-        failed_fstat_fds: list[int] = []
-
-        def track_probe_open(path: object, flags: int, *args: object, **kwargs: object) -> int:
-            path_str = os.fspath(path)
-            fd = orig_open(path_str, flags, *args, **kwargs)
-            if (flags & os.O_CREAT) and os.path.basename(path_str).startswith("crm.db-journal."):
-                probe_fds.add(fd)
-                probe_paths.append(path_str)
-            return fd
-
-        def fail_probe_fstat(fd: int, *args: object, **kwargs: object):
-            if fd in probe_fds:
-                failed_fstat_fds.append(fd)
-                raise OSError(errno.EIO, os.strerror(errno.EIO))
-            return orig_fstat(fd, *args, **kwargs)
-
-        with mock.patch.object(crm_mod.os, "open", side_effect=track_probe_open):
-            with mock.patch.object(crm_mod.os, "fstat", side_effect=fail_probe_fstat):
-                with self.assertRaises(crm_mod.CrmError) as ctx:
-                    crm_mod.handle_backup({"out": str(out_bak)}, None, target)
-
-        self.assertEqual(ctx.exception.code, "refused")
-        self.assertIn("Cannot verify --out is not a sidecar of the source database", ctx.exception.message)
-        self.assertEqual(len(probe_paths), 1)
-        self.assertEqual(len(failed_fstat_fds), 1)
-        self.assertFalse(os.path.exists(probe_paths[0]))
-        self.assertEqual(sorted(p.name for p in fstat_dir.iterdir()), ["crm.db"])
 
     def test_r5_backup_broken_chain_and_undecodable_head(self) -> None:
         self.init_db()
@@ -5330,7 +4950,9 @@ class CrmCliTest(unittest.TestCase):
         finally:
             conn.close()
 
-        broken_bak = Path(self.tmpdir.name) / "broken_bak.db"
+        bak_dir = Path(self.tmpdir.name) / "broken_baks"
+        bak_dir.mkdir()
+        broken_bak = bak_dir / "broken_bak.db"
         code, bak_res, _ = self.run_crm("backup", "--out", str(broken_bak), db_path=str(broken_db))
         self.assertEqual(code, 0, bak_res)
         self.assertEqual(bak_res["data"]["chain_ok"], False)
@@ -5359,7 +4981,7 @@ class CrmCliTest(unittest.TestCase):
         finally:
             conn.close()
 
-        undec_bak = Path(self.tmpdir.name) / "undec_bak.db"
+        undec_bak = bak_dir / "undec_bak.db"
         code, undec_res, _ = self.run_crm("backup", "--out", str(undec_bak), db_path=str(undec_db))
         self.assertEqual(code, 0, undec_res)
         self.assertEqual(undec_res["data"]["chain_ok"], False)
@@ -5380,8 +5002,11 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(err["command"], "backup")
             self.assertEqual(err["error"]["code"], "invalid_args")
 
+        out_dir = base / "val_out"
+        out_dir.mkdir()
+
         # Absent DB + existing --out -> db_error beats refused; existing file untouched.
-        existing = base / "existing_prec.db"
+        existing = out_dir / "existing_prec.db"
         existing.write_bytes(b"keep-me")
         code, err, _ = self.run_crm("backup", "--out", str(existing))
         self.assertEqual(code, 1, err)
@@ -5391,14 +5016,14 @@ class CrmCliTest(unittest.TestCase):
         self.init_db()
 
         # AGENT_CRM_ACTOR ignored on read command backup.
-        bak_actor = base / "bak_ignore_actor.db"
+        bak_actor = out_dir / "bak_ignore_actor.db"
         code, ok_res, _ = self.run_crm(
             "backup", "--out", str(bak_actor), env_extra={"AGENT_CRM_ACTOR": "ignored"},
         )
         self.assertEqual(code, 0, ok_res)
 
         # AGENT_CRM_EXPECT_MODE mismatch -> refused, creates no file.
-        bak_exp = base / "bak_exp_mismatch.db"
+        bak_exp = out_dir / "bak_exp_mismatch.db"
         code, exp_err, _ = self.run_crm(
             "backup", "--out", str(bak_exp), env_extra={"AGENT_CRM_EXPECT_MODE": "real"},
         )
@@ -5500,10 +5125,12 @@ class CrmCliTest(unittest.TestCase):
 
         target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
         base = Path(self.tmpdir.name)
+        out_dir = base / "partial_out"
+        out_dir.mkdir()
         real_connect = crm_mod.connect_sqlite
 
         # 1. Failure mid-backup unlinks partial file.
-        partial1 = base / "partial_backup_fail.db"
+        partial1 = out_dir / "partial_backup_fail.db"
 
         class FailingBackupConn:
             def __init__(self, inner: sqlite3.Connection) -> None:
@@ -5529,7 +5156,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertFalse(partial1.exists(), "partial backup file was not unlinked on backup failure")
 
         # 2. Failure on fchmod 0400 unlinks partial file.
-        partial2 = base / "partial_chmod_fail.db"
+        partial2 = out_dir / "partial_chmod_fail.db"
         real_fchmod = os.fchmod
 
         def fail_fchmod_0400(fd: int, mode: int) -> None:
@@ -5543,15 +5170,15 @@ class CrmCliTest(unittest.TestCase):
         self.assertFalse(partial2.exists(), "partial backup file was not unlinked on fchmod failure")
 
         # 3. Failure after fchmod 0400 (during destination verify) still unlinks the 0400 partial file.
-        partial3 = base / "partial_verify_fail.db"
+        partial3 = out_dir / "partial_verify_fail.db"
         with mock.patch.object(crm_mod, "verify_chain", side_effect=RuntimeError("verify boom")):
             with self.assertRaises(RuntimeError):
                 crm_mod.handle_backup({"out": str(partial3)}, None, target)
         self.assertFalse(partial3.exists(), "0400 partial backup file was not unlinked on verify failure")
 
         # 4. Concurrent inode swap at --out before failure must NOT unlink the replacement inode.
-        swapped_out = base / "swapped_out.db"
-        other_file = base / "other_owner.db"
+        swapped_out = out_dir / "swapped_out.db"
+        other_file = out_dir / "other_owner.db"
         other_file.write_bytes(b"other-owner-data")
         other_st = os.stat(other_file)
         other_key = (other_st.st_dev, other_st.st_ino)
@@ -5571,7 +5198,7 @@ class CrmCliTest(unittest.TestCase):
 
         # 5. Proof that head_hash, counts, and chain_ok are read from DESTINATION, not source:
         #    advance source immediately after conn.backup(dst_conn) finishes.
-        dest_proof_bak = base / "dest_proof.db"
+        dest_proof_bak = out_dir / "dest_proof.db"
 
         def advance_source_on_fchmod(fd: int, mode: int) -> None:
             real_fchmod(fd, mode)
@@ -5608,12 +5235,12 @@ class CrmCliTest(unittest.TestCase):
 
         # 6. Success-path TOCTOU: swapping claimed --out for a symlink to a valid CRM victim DB right after claim
         #    must fail with db_error, leave victim DB bytes and mode untouched, and not unlink the symlink.
-        victim_db = base / "victim.db"
+        victim_db = out_dir / "victim.db"
         shutil.copy2(self.db_path, victim_db)
         os.chmod(victim_db, 0o600)
         victim_bytes = victim_db.read_bytes()
 
-        toctou_before_open = base / "toctou_before_open.db"
+        toctou_before_open = out_dir / "toctou_before_open.db"
         real_claim = crm_mod._claim_backup_file
 
         def claim_then_swap_symlink(path: str):
@@ -5634,7 +5261,7 @@ class CrmCliTest(unittest.TestCase):
         # 7a. Post-copy identity check 1 ("changed during backup"): swapping --out for a symlink to a valid
         #     copy of the source CRM DB right after conn.backup must fchmod only the claimed fd, fail before
         #     verification with the "path changed" message, leave victim untouched, and keep symlink.
-        toctou_after_copy = base / "toctou_after_copy.db"
+        toctou_after_copy = out_dir / "toctou_after_copy.db"
 
         def fchmod_swap_to_victim_symlink(fd: int, mode: int) -> None:
             if mode == 0o400:
@@ -5654,7 +5281,7 @@ class CrmCliTest(unittest.TestCase):
         # 7b. Post-copy identity check 2 ("changed before completion"): swapping --out for a symlink to a valid
         #     copy of the source CRM DB during destination verification (after check 1 passed) must still fail
         #     with db_error and the "path changed" message, leave victim untouched, and keep symlink.
-        toctou_before_done = base / "toctou_before_done.db"
+        toctou_before_done = out_dir / "toctou_before_done.db"
         real_verify_chain = crm_mod.verify_chain
 
         def verify_chain_then_swap(rows, gen):
@@ -5678,7 +5305,9 @@ class CrmCliTest(unittest.TestCase):
         base = Path(self.tmpdir.name)
 
         # 1. Exclusive lock held before backup starts -> CLI returns db_error within ~10s, no file left.
-        locked_out_cli = base / "locked_cli.db"
+        locked_dir = base / "locked_out"
+        locked_dir.mkdir()
+        locked_out_cli = locked_dir / "locked_cli.db"
         locker1 = sqlite3.connect(self.db_path, isolation_level=None)
         try:
             locker1.execute("BEGIN EXCLUSIVE")
@@ -5700,7 +5329,7 @@ class CrmCliTest(unittest.TestCase):
         # 2. Exclusive lock acquired right after _claim_backup_file (before conn.backup) ->
         #    runs in a thread with join(15) so a missing progress timeout fails instead of hanging,
         #    always releases the lock, returns db_error within ~10s, and unlinks the claimed file.
-        locked_out_mid = base / "locked_mid.db"
+        locked_out_mid = locked_dir / "locked_mid.db"
         target = crm_mod.Target(path=self.db_path, explicit=True, path_ok_for_real=False)
         locker2 = sqlite3.connect(self.db_path, isolation_level=None)
         real_claim = crm_mod._claim_backup_file
@@ -5993,7 +5622,9 @@ class CrmCliTest(unittest.TestCase):
             conn.close()
 
         target = crm_mod.Target(path=str(perf_db), explicit=True, path_ok_for_real=True)
-        bak_inproc = outside / "bak_10k_inproc.db"
+        bak_dir = outside / "backups"
+        bak_dir.mkdir()
+        bak_inproc = bak_dir / "bak_10k_inproc.db"
         t0 = time.perf_counter()
         mode, data = crm_mod.handle_backup({"out": str(bak_inproc)}, None, target)
         inproc_s = time.perf_counter() - t0
@@ -6003,7 +5634,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(data["audit_entries"], 10000)
         self.assertTrue(data["chain_ok"])
 
-        bak_cli = outside / "bak_10k_cli.db"
+        bak_cli = bak_dir / "bak_10k_cli.db"
         t1 = time.perf_counter()
         code, cli_res, _ = self.run_crm("backup", "--out", str(bak_cli), db_path=str(perf_db))
         cli_s = time.perf_counter() - t1
