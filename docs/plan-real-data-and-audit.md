@@ -73,14 +73,14 @@ The bar for every PR:
   - `audit.verify_anchor_prefix_ok`: writes after the anchor still pass;
   - `audit.verify_anchor_mismatch`;
   - `audit.verify_anchor_truncated`: tail removed, anchor beyond the tail;
-  - `audit.verify_anchor_missing_file`;
+  - `audit.verify_anchor_missing_file`: missing, 0-byte, and whitespace-only anchor files without `--anchor-new` (and bare `--anchor-new`) exit 2 with `invalid_args` and leave files unchanged;
   - `audit.verify_anchor_foreign_db`;
   - `audit.verify_anchor_known_bad_new_break`: a garbage-hash row is anchored with B=1 via `--anchor-new`, a later edit after position N returns `audit_broken` with reason `new_break`, `new_bad_ids` set, and no line appended;
   - `audit.verify_anchor_known_bad_prefix`: a garbage-hash row is anchored with B=1, an edit within the first N entries fails the B check with `anchor_mismatch` and no line appended;
   - `audit.verify_anchor_redacted`: a tombstone added after an anchor fails the R check;
   - `audit.verify_anchor_gap_baseline`: a chain with an ID gap is anchored by positional count `N` via `--anchor-new`, re-verifies cleanly, and advances on subsequent writes.
 
-  Mutants: the verifier always returns intact, prev linkage isn't checked, the hash covers parsed `changes`, the anchor is ignored, the anchor is an exact match, anchors with N > entries are skipped, the verifier stops at the first break, B is ignored (caught by `audit.verify_anchor_known_bad_prefix`), new break appended (caught by `audit.verify_anchor_known_bad_new_break`), R is ignored, anchor N indexes by row id instead of position (`anchor_n_by_row_id`, caught by `audit.verify_anchor_gap_baseline`).
+  Mutants: the verifier always returns intact, prev linkage isn't checked, the hash covers parsed `changes`, the anchor is ignored, the anchor is an exact match, anchors with N > entries are skipped, the verifier stops at the first break, B is ignored (caught by `audit.verify_anchor_known_bad_prefix`), new break appended (caught by `audit.verify_anchor_known_bad_new_break`), R is ignored, anchor N indexes by row id instead of position (`anchor_n_by_row_id`, caught by `audit.verify_anchor_gap_baseline`), empty anchor file silently re-baselines without `--anchor-new` (`anchor_empty_rebaselines`, caught by `audit.verify_anchor_missing_file`).
 - [ ] Verification, perf: verify 10k entries. Fail at 2 s or more.
 
 ## R4 `feat(crm): real mode behind explicit outside-repo path`

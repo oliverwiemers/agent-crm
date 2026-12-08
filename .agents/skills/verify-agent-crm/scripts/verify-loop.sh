@@ -1974,9 +1974,28 @@ try:
     check_error(rc, res, 2, "invalid_args", "verify-audit", "missing anchor file without --anchor-new")
     check("details" not in res["error"], f"unexpected details on invalid_args: {res}")
     check(not va_missing_anchor.exists(), f"missing anchor file was created without --anchor-new: {va_missing_anchor}")
+    va_empty_anchor = Path(work_dir) / "va_empty.anchor"
+    va_empty_anchor.write_bytes(b"")
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_empty_anchor)],
+        db_env=str(va_base_db),
+    )
+    check_error(rc, res, 2, "invalid_args", "verify-audit", "0-byte anchor file without --anchor-new")
+    check("details" not in res["error"], f"unexpected details on invalid_args: {res}")
+    check(va_empty_anchor.read_bytes() == b"", f"0-byte anchor file changed without --anchor-new: {va_empty_anchor.read_bytes()!r}")
+    va_ws_anchor = Path(work_dir) / "va_whitespace.anchor"
+    ws_bytes = b"  \n\t\n"
+    va_ws_anchor.write_bytes(ws_bytes)
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_ws_anchor)],
+        db_env=str(va_base_db),
+    )
+    check_error(rc, res, 2, "invalid_args", "verify-audit", "whitespace-only anchor file without --anchor-new")
+    check("details" not in res["error"], f"unexpected details on invalid_args: {res}")
+    check(va_ws_anchor.read_bytes() == ws_bytes, f"whitespace-only anchor file changed without --anchor-new: {va_ws_anchor.read_bytes()!r}")
     rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-new"], db_env=str(va_base_db))
     check_error(rc, res, 2, "invalid_args", "verify-audit", "--anchor-new without --anchor-file")
-    record_step(current_step, current_feature, current_entry, True, "missing anchor file without --anchor-new and bare --anchor-new exited 2 with invalid_args")
+    record_step(current_step, current_feature, current_entry, True, "missing, 0-byte, and whitespace-only anchor files without --anchor-new and bare --anchor-new exited 2 with invalid_args without modifying files")
 
     current_step, current_feature, current_entry = "audit.verify_anchor_foreign_db", "audit-verify-anchor", "./crm verify-audit"
     foreign_db_id = "f" * 32 if va_db_id != "f" * 32 else "0" * 32
