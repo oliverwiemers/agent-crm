@@ -1,6 +1,6 @@
 # Audit trail
 
-Audit trail records one hash-chained, append-only attribution entry for every successful write command and lets a user inspect recent mutations newest first or filtered by exact actor name.
+Audit trail records one hash-chained, append-only attribution entry for every successful write command, lets a user inspect recent mutations newest first or filtered by exact actor name, and lets a user cryptographically verify the full chain (optionally against an external anchor file) with `verify-audit`.
 
 ## Sub-features
 
@@ -9,10 +9,13 @@ Audit trail records one hash-chained, append-only attribution entry for every su
 - `audit-actor-override` confirms `--actor` overrides `AGENT_CRM_ACTOR` for a single write command.
 - `audit-filter-and-limit` filters by exact `--by <actor>` match and caps output with `--limit <1..500>`.
 - `audit-append-only` confirms SQLite triggers on `audit_entries` block forged row 1 with a wrong `prev_hash` on an empty chain, `DELETE`, `UPDATE`, `INSERT OR REPLACE` over existing IDs, omitted IDs, ID gaps, and unchained `prev_hash` inserts after both `init` and `reset`.
+- `audit-verify-chain` verifies the full SHA-256 chain from genesis with `./crm verify-audit`, continues past breaks, catches edited rows, deleted middle rows, self-consistent forged rows (`prev_hash` linkage), and duplicate-key JSON rewrites (`changes_hash`), and returns `audit_broken` (exit `1`) with `error.details`.
+- `audit-verify-anchor` checks and advances `db_id:N:H:B:R` anchor files (`db_id:0:<genesis>:0:0` on empty chains), enforces per-line checks (`anchor_malformed`, foreign `db_id` `refused`, `anchor_beyond_tail`, `anchor_mismatch` including `B` and `R`) before `new_break`, refuses missing anchor files without `--anchor-new` (`invalid_args`), and appends only when every existing line holds and there is no new break.
 
 ## How to get to it (user POV)
 
 - Run `./crm audit [--by <actor>] [--limit <1..500>]` in a terminal.
+- Run `./crm verify-audit [--anchor-file <path> [--anchor-new]]` in a terminal.
 
 ## Driving it with ./crm
 
@@ -35,12 +38,27 @@ Preconditions:
 - **Filter by exact actor.** Run `./crm audit --by "  triage-agent  "`. Exit code is `0`, surrounding whitespace on `--by` is trimmed, and `data.entries` contains only the single `followup.close` entry.
 - **Check exact-match non-substring behavior.** Run `./crm audit --by "triage"`. Exit code is `0` and `data.entries` is `[]`.
 - **Cap entries with limit.** Run `./crm audit --limit 2`. Exit code is `0` and `data.entries` returns IDs `[4, 3]`.
-- **Proof.** Record all `audit` outputs in `$EVIDENCE_DIR/transcript.log` and confirm failed writes do not increment the entry count.
+- **Verify a clean chain and empty-chain anchor.** Run `./crm verify-audit` on a freshly initialized database (`entries: 0`, `head_hash` equal to `status.head_hash`) and with `--anchor-file /tmp/anchor.txt --anchor-new` (writes `<db_id>:0:<genesis>:0:0`). After writes, re-run `./crm verify-audit` (`entries` and `head_hash` match `status`) and `./crm verify-audit --anchor-file /tmp/anchor.txt` (exits `0` and appends a second `db_id:N:H:0:0` line).
+- **Verify tamper detection without an anchor.** On disposable copies (dropping only the needed audit trigger and recreating it afterwards so the file stays `current`), confirm `./crm verify-audit` returns exit `1` and `audit_broken` with `error.details`:
+  - Editing row `1` returns `reason: "hash_mismatch"`, `first_bad_id: 1`; editing a second row too reports both IDs in `bad_ids` (continues past breaks).
+  - Deleting a middle row returns `reason: "id_gap"`, `first_bad_id: 3`.
+  - Rewriting row `1` with a self-consistent hash returns `reason: "link_mismatch"`, `first_bad_id: 2`.
+  - Rewriting row `1` `changes` with a duplicate JSON key preserving the parsed object returns `reason: "hash_mismatch"`, `first_bad_id: 1`.
+- **Verify anchor guards and failure modes.** Confirm:
+  - Missing anchor file without `--anchor-new` (or `--anchor-new` without `--anchor-file`) exits `2` with `invalid_args`.
+  - A malformed anchor line exits `1` with `audit_broken`, `reason: "anchor_malformed"`, `anchor_entries: null`, and its 1-based `line`.
+  - An anchor line with another `db_id` exits `1` with `refused` and no `error.details`.
+  - A truncated tail (`N > entries`) exits `1` with `audit_broken`, `reason: "anchor_beyond_tail"`.
+  - A hash mismatch, a prefix edit exceeding `B` (`B > 0` recorded via `--anchor-new`), or a tombstone added at `<= N` exceeding `R` exits `1` with `audit_broken`, `reason: "anchor_mismatch"` and appends no line.
+  - An edit after `N` on a `B=1` anchored DB exits `1` with `audit_broken`, `reason: "new_break"`, `new_bad_ids` populated, and appends no line.
+- **Proof.** Record all `audit` and `verify-audit` outputs in `$EVIDENCE_DIR/transcript.log` and confirm failed writes do not increment the entry count and failed anchor checks leave anchor files unchanged.
 
 ## Gotchas
 
 - `audit --by` is an exact match after trimming whitespace, unlike `contact list --name` which is a case-insensitive substring match.
 - `audit` defaults to 20 entries and caps `--limit` at 500 with no pagination.
 - `audit` decodes each row strictly and reports undecodable fields (invalid UTF-8, BLOBs, or corrupted JSON in `changes`) as `null` with `undecodable: true` rather than failing with `db_error`.
-- `audit` is a read command and rejects `--actor` with exit code `2` and `invalid_args`.
+- `audit` and `verify-audit` are read commands and reject `--actor` with exit code `2` and `invalid_args`.
+- Dropping an audit trigger without recreating it marks the database `damaged`, so `verify-audit` returns `db_error` instead of `audit_broken`.
+- After a legitimate redaction (tombstone) or after investigating a `new_break`, start a new anchor file with `--anchor-new` and keep the old one.
 - Passing an explicitly empty `--actor "   "` on a write command fails with `missing_actor` and does not fall back to `AGENT_CRM_ACTOR`.

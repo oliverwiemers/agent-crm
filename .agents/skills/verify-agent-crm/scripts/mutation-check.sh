@@ -863,6 +863,94 @@ def mut_append_audit_skips_prev_hash(src: str) -> str:
     )
 
 
+# --- R3 mutants (10) ---
+
+def mut_verify_always_intact(src: str) -> str:
+    return replace_once(
+        src,
+        '    if anchor_path is None:\n        if not chain.ok:',
+        '    if anchor_path is None:\n        if False:',
+    )
+
+
+def mut_verify_skips_prev_link(src: str) -> str:
+    return replace_once(
+        src,
+        '        elif expected_prev_bytes is None or prev_hash.encode("utf-8") != expected_prev_bytes:',
+        '        elif False:',
+    )
+
+
+def mut_verify_hashes_parsed_changes(src: str) -> str:
+    return replace_once(
+        src,
+        '            if not is_tombstone and changes_digest(changes) != c_hash:',
+        '            if not is_tombstone and changes_digest(json.dumps(json.loads(changes))) != c_hash:',
+    )
+
+
+def mut_verify_anchor_ignored(src: str) -> str:
+    return replace_once(
+        src,
+        '    for line_no, raw_line in enumerate(raw_lines, start=1):',
+        '    for line_no, raw_line in enumerate([], start=1):',
+    )
+
+
+def mut_verify_anchor_exact_match(src: str) -> str:
+    return replace_once(
+        src,
+        '        if anchor.n > chain.entries:',
+        '        if anchor.n != chain.entries:',
+    )
+
+
+def mut_verify_anchor_skips_beyond_tail(src: str) -> str:
+    return replace_once(
+        src,
+        '        if anchor.n > chain.entries:\n'
+        '            raise CrmError(\n'
+        '                "audit_broken",\n'
+        '                f"Anchor line {line_no} expects {anchor.n} entries, but chain has only {chain.entries}.",\n'
+        '                details={"reason": "anchor_beyond_tail", "anchor_entries": anchor.n, "line": line_no},\n'
+        '            )',
+        '        if anchor.n > chain.entries:\n'
+        '            continue',
+    )
+
+
+def mut_verify_stops_at_first_break(src: str) -> str:
+    return replace_once(
+        src,
+        '        if reason is not None:\n            record_break(row_id, reason)',
+        '        if reason is not None:\n            record_break(row_id, reason)\n            break',
+    )
+
+
+def mut_verify_anchor_ignores_b(src: str) -> str:
+    return replace_once(
+        src,
+        '        if bad_le_n > anchor.b:',
+        '        if False:',
+    )
+
+
+def mut_verify_anchor_appends_new_break(src: str) -> str:
+    return replace_once(
+        src,
+        '    if new_bad_ids:',
+        '    if False:',
+    )
+
+
+def mut_verify_anchor_ignores_r(src: str) -> str:
+    return replace_once(
+        src,
+        '        if redacted_le_n > anchor.r:',
+        '        if False:',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     # 17 round-1 previously-missed mutants
@@ -946,6 +1034,17 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r2-new", "audit_insert_trigger_missing", "audit.append_only", mut_audit_insert_trigger_missing),
     ("r2-new", "genesis_link_unchecked", "audit.append_only", mut_genesis_link_unchecked),
     ("r2-new", "append_audit_skips_prev_hash", "contact.add.duplicates", mut_append_audit_skips_prev_hash),
+    # 10 R3 mutants
+    ("r3-new", "verify_always_intact", "audit.verify_edit", mut_verify_always_intact),
+    ("r3-new", "verify_skips_prev_link", "audit.verify_forged_row", mut_verify_skips_prev_link),
+    ("r3-new", "verify_hashes_parsed_changes", "audit.verify_dupkey_rewrite", mut_verify_hashes_parsed_changes),
+    ("r3-new", "verify_anchor_ignored", "audit.verify_anchor_mismatch", mut_verify_anchor_ignored),
+    ("r3-new", "verify_anchor_exact_match", "audit.verify_anchor_prefix_ok", mut_verify_anchor_exact_match),
+    ("r3-new", "verify_anchor_skips_beyond_tail", "audit.verify_anchor_truncated", mut_verify_anchor_skips_beyond_tail),
+    ("r3-new", "verify_stops_at_first_break", "audit.verify_edit", mut_verify_stops_at_first_break),
+    ("r3-new", "verify_anchor_ignores_b", "audit.verify_anchor_known_bad_prefix", mut_verify_anchor_ignores_b),
+    ("r3-new", "verify_anchor_appends_new_break", "audit.verify_anchor_known_bad_new_break", mut_verify_anchor_appends_new_break),
+    ("r3-new", "verify_anchor_ignores_r", "audit.verify_anchor_redacted", mut_verify_anchor_ignores_r),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")

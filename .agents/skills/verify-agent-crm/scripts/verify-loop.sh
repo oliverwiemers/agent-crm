@@ -154,6 +154,7 @@ import os
 from pathlib import Path
 import re
 import shlex
+import shutil
 import signal
 import sqlite3
 import subprocess
@@ -1128,6 +1129,7 @@ try:
         ("contact show --actor", ["contact", "show", str(contact_id), "--actor", "a"], "contact.show"),
         ("followup due --actor", ["followup", "due", "--actor", "a"], "followup.due"),
         ("audit --actor", ["audit", "--actor", "a"], "audit"),
+        ("verify-audit --actor", ["verify-audit", "--actor", "a"], "verify-audit"),
         ("status --actor", ["status", "--actor", "a"], "status"),
         ("init --actor", ["init", "--actor", "a"], "init"),
     ):
@@ -1672,6 +1674,459 @@ try:
     check_error(rc, res, 1, "db_error", "reset", "lookalike reset")
     check(lookalike_db.read_bytes() == lookalike_bytes, "refused commands modified lookalike DB bytes")
     record_step(current_step, current_feature, current_entry, True, "demo DB with sqlitex_shadow table reported damaged and refused reads and reset with bytes unchanged")
+
+    # Phase 7c: R3 verify-audit and --anchor-file checks.
+    def _tamper_audit_db(db_path: Path, triggers_to_drop: Tuple[str, ...], fn: Any) -> None:
+        tconn = sqlite3.connect(str(db_path))
+        try:
+            saved_sql: List[str] = []
+            for trig in triggers_to_drop:
+                trow = tconn.execute(
+                    "SELECT sql FROM sqlite_master WHERE type = 'trigger' AND name = ?",
+                    (trig,),
+                ).fetchone()
+                check(trow is not None, f"expected trigger {trig} to exist before tamper")
+                saved_sql.append(trow[0])
+                tconn.execute(f"DROP TRIGGER {trig}")
+            fn(tconn)
+            for tsql in saved_sql:
+                tconn.execute(tsql)
+            tconn.commit()
+        finally:
+            tconn.close()
+
+    def _check_audit_broken(rc_val: int, payload: Dict[str, Any], expected_reason: str, label: str) -> Dict[str, Any]:
+        check_error(rc_val, payload, 1, "audit_broken", "verify-audit", label)
+        details = payload["error"].get("details")
+        check(isinstance(details, dict), f"{label}: missing error.details: {payload}")
+        check(details.get("reason") == expected_reason, f"{label}: expected reason={expected_reason!r}, got {details}")
+        return details
+
+    def _va_changes_digest(changes_text: str) -> str:
+        return hashlib.sha256(changes_text.encode("utf-8")).hexdigest()
+
+    def _va_audit_hash(
+        prev: str, row_id: int, actor: str, action: str, entity_type: str, entity_id: Any, changes_hash: str, created_at: str,
+    ) -> str:
+        raw = json.dumps(["agent-crm-audit/1", row_id, actor, action, entity_type, entity_id, changes_hash, created_at, prev])
+        return hashlib.sha256(raw.encode("utf-8")).hexdigest()
+
+    current_step, current_feature, current_entry = "audit.verify_clean", "audit-verify-chain", "./crm verify-audit"
+    va_base_db = Path(work_dir) / "va_base.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(va_base_db))
+    check(rc == 0 and res.get("ok") is True, f"va_base init failed: {res}")
+    rc, va_st0 = run_crm(current_step, current_feature, ["status"], db_env=str(va_base_db))
+    check(rc == 0 and va_st0.get("ok") is True, f"va_base empty status failed: {va_st0}")
+    va_db_id = va_st0["data"]["db_id"]
+    va_gen = va_st0["data"]["head_hash"]
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_base_db))
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res.get("command") == "verify-audit"
+        and res.get("mode") == "demo"
+        and res["data"] == {
+            "entries": 0,
+            "head_hash": va_gen,
+            "redacted": 0,
+            "bad_count": 0,
+            "bad_ids": [],
+            "first_bad_id": None,
+        },
+        f"unexpected empty verify-audit response: {res}",
+    )
+    va_empty_anchor = Path(work_dir) / "va_empty.anchor"
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_empty_anchor), "--anchor-new"],
+        db_env=str(va_base_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["known_bad"] == 0
+        and res["data"]["new_bad_ids"] == []
+        and va_empty_anchor.read_text(encoding="utf-8") == f"{va_db_id}:0:{va_gen}:0:0\n",
+        f"unexpected empty-chain anchor result: {res}",
+    )
+    for i in range(1, 4):
+        rc_w, res_w = run_crm(
+            current_step, current_feature,
+            ["contact", "add", "--kind", "person", "--name", f"Verify Contact {i}", "--actor", f"va-agent-{i}"],
+            db_env=str(va_base_db),
+        )
+        check(rc_w == 0 and res_w.get("ok") is True, f"va_base write {i} failed: {res_w}")
+    rc, va_st3 = run_crm(current_step, current_feature, ["status"], db_env=str(va_base_db))
+    check(rc == 0 and va_st3.get("ok") is True, f"va_base status failed: {va_st3}")
+    va_h3 = va_st3["data"]["head_hash"]
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_base_db))
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res.get("command") == "verify-audit"
+        and res.get("mode") == "demo"
+        and res["data"] == {
+            "entries": 3,
+            "head_hash": va_h3,
+            "redacted": 0,
+            "bad_count": 0,
+            "bad_ids": [],
+            "first_bad_id": None,
+        },
+        f"unexpected clean verify-audit response: {res}",
+    )
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_base_db), expect_mode_env="real")
+    check_error(rc, res, 1, "refused", "verify-audit", "verify-audit expect_mode mismatch")
+    record_step(current_step, current_feature, current_entry, True, "verify-audit passed on empty chain (with db_id:0:genesis:0:0 anchor) and clean 3-entry chain matching status.head_hash")
+
+    current_step, current_feature, current_entry = "audit.verify_edit", "audit-verify-chain", "./crm verify-audit"
+    va_edit_db = Path(work_dir) / "va_edit.db"
+    shutil.copy2(va_base_db, va_edit_db)
+    _tamper_audit_db(
+        va_edit_db, ("audit_entries_no_update",),
+        lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-1' WHERE id = 1"),
+    )
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_edit_db))
+    det = _check_audit_broken(rc, res, "hash_mismatch", "verify_edit single")
+    check(
+        det == {"reason": "hash_mismatch", "first_bad_id": 1, "bad_count": 1, "bad_ids": [1]},
+        f"unexpected verify_edit single details: {det}",
+    )
+    _tamper_audit_db(
+        va_edit_db, ("audit_entries_no_update",),
+        lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-3' WHERE id = 3"),
+    )
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_edit_db))
+    det2 = _check_audit_broken(rc, res, "hash_mismatch", "verify_edit continue")
+    check(
+        det2 == {"reason": "hash_mismatch", "first_bad_id": 1, "bad_count": 2, "bad_ids": [1, 3]},
+        f"unexpected verify_edit continue details: {det2}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "verify-audit detected row 1 edit and continued past break to report both ids [1, 3]")
+
+    current_step, current_feature, current_entry = "audit.verify_delete_middle", "audit-verify-chain", "./crm verify-audit"
+    va_del_db = Path(work_dir) / "va_del.db"
+    shutil.copy2(va_base_db, va_del_db)
+    _tamper_audit_db(
+        va_del_db, ("audit_entries_no_delete",),
+        lambda c: c.execute("DELETE FROM audit_entries WHERE id = 2"),
+    )
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_del_db))
+    det = _check_audit_broken(rc, res, "id_gap", "verify_delete_middle")
+    check(
+        det == {"reason": "id_gap", "first_bad_id": 3, "bad_count": 1, "bad_ids": [3]},
+        f"unexpected verify_delete_middle details: {det}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "verify-audit detected deleted middle row 2 as id_gap at id 3")
+
+    current_step, current_feature, current_entry = "audit.verify_forged_row", "audit-verify-chain", "./crm verify-audit"
+    va_forge_db = Path(work_dir) / "va_forge.db"
+    shutil.copy2(va_base_db, va_forge_db)
+
+    def _forge_row_1(c: sqlite3.Connection) -> None:
+        r1 = c.execute(
+            "SELECT action, entity_type, entity_id, created_at, prev_hash FROM audit_entries WHERE id = 1"
+        ).fetchone()
+        new_ch_txt = json.dumps({"forged": True})
+        new_ch_hash = _va_changes_digest(new_ch_txt)
+        new_h = _va_audit_hash(r1[4], 1, "forger", r1[0], r1[1], r1[2], new_ch_hash, r1[3])
+        c.execute(
+            "UPDATE audit_entries SET actor = ?, changes = ?, changes_hash = ?, hash = ? WHERE id = 1",
+            ("forger", new_ch_txt, new_ch_hash, new_h),
+        )
+
+    _tamper_audit_db(va_forge_db, ("audit_entries_no_update",), _forge_row_1)
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_forge_db))
+    det = _check_audit_broken(rc, res, "link_mismatch", "verify_forged_row")
+    check(
+        det == {"reason": "link_mismatch", "first_bad_id": 2, "bad_count": 1, "bad_ids": [2]},
+        f"unexpected verify_forged_row details: {det}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "verify-audit detected self-consistent forged row 1 via link_mismatch at row 2")
+
+    current_step, current_feature, current_entry = "audit.verify_dupkey_rewrite", "audit-verify-chain", "./crm verify-audit"
+    va_dup_db = Path(work_dir) / "va_dup.db"
+    shutil.copy2(va_base_db, va_dup_db)
+
+    def _dupkey_row_1(c: sqlite3.Connection) -> None:
+        orig_changes = c.execute("SELECT changes FROM audit_entries WHERE id = 1").fetchone()[0]
+        rewritten = orig_changes.replace('"name":', '"name": "Impostor", "name":', 1)
+        check(rewritten != orig_changes, "dupkey rewrite did not change text")
+        check(json.dumps(json.loads(rewritten)) == orig_changes, "dupkey rewrite did not preserve parsed JSON")
+        c.execute("UPDATE audit_entries SET changes = ? WHERE id = 1", (rewritten,))
+
+    _tamper_audit_db(va_dup_db, ("audit_entries_no_update",), _dupkey_row_1)
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_dup_db))
+    det = _check_audit_broken(rc, res, "hash_mismatch", "verify_dupkey_rewrite")
+    check(
+        det == {"reason": "hash_mismatch", "first_bad_id": 1, "bad_count": 1, "bad_ids": [1]},
+        f"unexpected verify_dupkey_rewrite details: {det}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "verify-audit caught duplicate-key JSON rewrite via raw stored changes_hash")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_prefix_ok", "audit-verify-anchor", "./crm verify-audit"
+    va_pref_db = Path(work_dir) / "va_prefix.db"
+    shutil.copy2(va_base_db, va_pref_db)
+    va_pref_anchor = Path(work_dir) / "va_prefix.anchor"
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_pref_anchor), "--anchor-new"],
+        db_env=str(va_pref_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["entries"] == 3
+        and res["data"]["known_bad"] == 0
+        and res["data"]["new_bad_ids"] == []
+        and va_pref_anchor.read_text(encoding="utf-8") == f"{va_db_id}:3:{va_h3}:0:0\n",
+        f"initial anchor failed: {res}",
+    )
+    rc_w, res_w = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "Post Anchor Contact", "--actor", "va-agent-4"],
+        db_env=str(va_pref_db),
+    )
+    check(rc_w == 0 and res_w.get("ok") is True, f"post-anchor write failed: {res_w}")
+    rc, st_p4 = run_crm(current_step, current_feature, ["status"], db_env=str(va_pref_db))
+    check(rc == 0 and st_p4.get("ok") is True, f"post-anchor status failed: {st_p4}")
+    va_h4 = st_p4["data"]["head_hash"]
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_pref_anchor)],
+        db_env=str(va_pref_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["entries"] == 4
+        and res["data"]["head_hash"] == va_h4
+        and res["data"]["known_bad"] == 0
+        and res["data"]["new_bad_ids"] == []
+        and va_pref_anchor.read_text(encoding="utf-8").splitlines() == [
+            f"{va_db_id}:3:{va_h3}:0:0",
+            f"{va_db_id}:4:{va_h4}:0:0",
+        ],
+        f"anchor prefix verification failed: {res}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "verify-audit passed prefix check after new write and appended line 2 to anchor file")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_mismatch", "audit-verify-anchor", "./crm verify-audit"
+    va_mis_anchor = Path(work_dir) / "va_mismatch.anchor"
+    mis_text = f"{va_db_id}:3:{'0' * 64}:0:0\n"
+    va_mis_anchor.write_text(mis_text, encoding="utf-8")
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_mis_anchor)],
+        db_env=str(va_base_db),
+    )
+    det = _check_audit_broken(rc, res, "anchor_mismatch", "verify_anchor_mismatch")
+    check(
+        det == {"reason": "anchor_mismatch", "anchor_entries": 3, "line": 1},
+        f"unexpected verify_anchor_mismatch details: {det}",
+    )
+    check(va_mis_anchor.read_text(encoding="utf-8") == mis_text, "anchor file changed on anchor_mismatch")
+    va_mal_anchor = Path(work_dir) / "va_malformed.anchor"
+    mal_text = f"{va_db_id}:3:{va_h3}:0:0\nnot-a-valid-anchor-line\n"
+    va_mal_anchor.write_text(mal_text, encoding="utf-8")
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_mal_anchor)],
+        db_env=str(va_base_db),
+    )
+    det_mal = _check_audit_broken(rc, res, "anchor_malformed", "verify_anchor_malformed")
+    check(
+        det_mal == {"reason": "anchor_malformed", "anchor_entries": None, "line": 2},
+        f"unexpected verify_anchor_malformed details: {det_mal}",
+    )
+    check(va_mal_anchor.read_text(encoding="utf-8") == mal_text, "anchor file changed on anchor_malformed")
+    record_step(current_step, current_feature, current_entry, True, "verify-audit failed on anchor hash mismatch (line 1) and malformed anchor line (line 2) without modifying files")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_truncated", "audit-verify-anchor", "./crm verify-audit"
+    va_trunc_db = Path(work_dir) / "va_trunc.db"
+    shutil.copy2(va_base_db, va_trunc_db)
+    va_trunc_anchor = Path(work_dir) / "va_trunc.anchor"
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_trunc_anchor), "--anchor-new"],
+        db_env=str(va_trunc_db),
+    )
+    check(rc == 0 and res.get("ok") is True, f"trunc baseline anchor failed: {res}")
+    trunc_anchor_text = va_trunc_anchor.read_text(encoding="utf-8")
+    _tamper_audit_db(
+        va_trunc_db, ("audit_entries_no_delete",),
+        lambda c: c.execute("DELETE FROM audit_entries WHERE id > 1"),
+    )
+    rc_un, res_un = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_trunc_db))
+    check(rc_un == 0 and res_un.get("ok") is True and res_un["data"]["entries"] == 1, f"unanchored truncated DB should pass: {res_un}")
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_trunc_anchor)],
+        db_env=str(va_trunc_db),
+    )
+    det = _check_audit_broken(rc, res, "anchor_beyond_tail", "verify_anchor_truncated")
+    check(
+        det == {"reason": "anchor_beyond_tail", "anchor_entries": 3, "line": 1},
+        f"unexpected verify_anchor_truncated details: {det}",
+    )
+    check(va_trunc_anchor.read_text(encoding="utf-8") == trunc_anchor_text, "anchor file changed on anchor_beyond_tail")
+    record_step(current_step, current_feature, current_entry, True, "verify-audit caught truncated tail via anchor_beyond_tail without appending")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_missing_file", "audit-verify-anchor", "./crm verify-audit"
+    va_missing_anchor = Path(work_dir) / "va_missing.anchor"
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_missing_anchor)],
+        db_env=str(va_base_db),
+    )
+    check_error(rc, res, 2, "invalid_args", "verify-audit", "missing anchor file without --anchor-new")
+    check("details" not in res["error"], f"unexpected details on invalid_args: {res}")
+    check(not va_missing_anchor.exists(), f"missing anchor file was created without --anchor-new: {va_missing_anchor}")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-new"], db_env=str(va_base_db))
+    check_error(rc, res, 2, "invalid_args", "verify-audit", "--anchor-new without --anchor-file")
+    record_step(current_step, current_feature, current_entry, True, "missing anchor file without --anchor-new and bare --anchor-new exited 2 with invalid_args")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_foreign_db", "audit-verify-anchor", "./crm verify-audit"
+    foreign_db_id = "f" * 32 if va_db_id != "f" * 32 else "0" * 32
+    va_foreign_anchor = Path(work_dir) / "va_foreign.anchor"
+    foreign_text = f"{foreign_db_id}:3:{va_h3}:0:0\n"
+    va_foreign_anchor.write_text(foreign_text, encoding="utf-8")
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_foreign_anchor)],
+        db_env=str(va_base_db),
+    )
+    check_error(rc, res, 1, "refused", "verify-audit", "foreign db_id anchor")
+    check("details" not in res["error"], f"unexpected details on refused: {res}")
+    check(va_foreign_anchor.read_text(encoding="utf-8") == foreign_text, "anchor file changed on foreign db_id refusal")
+    record_step(current_step, current_feature, current_entry, True, "anchor line with foreign db_id exited 1 with refused and no error.details")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_known_bad_new_break", "audit-verify-anchor", "./crm verify-audit"
+    va_kb_db = Path(work_dir) / "va_known_bad.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(va_kb_db))
+    check(rc == 0 and res.get("ok") is True, f"va_kb init failed: {res}")
+    rc, res = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "KB One", "--actor", "kb-1"],
+        db_env=str(va_kb_db),
+    )
+    check(rc == 0 and res.get("ok") is True, f"va_kb row 1 failed: {res}")
+    rc, kb_st1 = run_crm(current_step, current_feature, ["status"], db_env=str(va_kb_db))
+    check(rc == 0 and kb_st1.get("ok") is True, f"va_kb status 1 failed: {kb_st1}")
+    kb_db_id = kb_st1["data"]["db_id"]
+    kb_h1 = kb_st1["data"]["head_hash"]
+    kb_c2 = json.dumps({"note": "buggy-client"})
+    kb_c2_h = _va_changes_digest(kb_c2)
+    kb_conn = sqlite3.connect(str(va_kb_db))
+    kb_conn.execute(
+        "INSERT INTO audit_entries "
+        "(id, actor, action, entity_type, entity_id, changes, created_at, changes_hash, prev_hash, hash) "
+        "VALUES (2, 'buggy', 'contact.add', 'contact', 99, ?, '2026-12-07T00:02:00Z', ?, ?, 'garbage-hash-row-2')",
+        (kb_c2, kb_c2_h, kb_h1),
+    )
+    kb_conn.commit()
+    kb_conn.close()
+    rc, res = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "KB Three", "--actor", "kb-3"],
+        db_env=str(va_kb_db),
+    )
+    check(rc == 0 and res.get("ok") is True, f"va_kb row 3 failed: {res}")
+    rc, kb_st3 = run_crm(current_step, current_feature, ["status"], db_env=str(va_kb_db))
+    check(rc == 0 and kb_st3.get("ok") is True, f"va_kb status 3 failed: {kb_st3}")
+    kb_h3 = kb_st3["data"]["head_hash"]
+    va_kb_anchor = Path(work_dir) / "va_kb.anchor"
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_kb_anchor), "--anchor-new"],
+        db_env=str(va_kb_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["entries"] == 3
+        and res["data"]["bad_count"] == 1
+        and res["data"]["bad_ids"] == [2]
+        and res["data"]["known_bad"] == 1
+        and res["data"]["new_bad_ids"] == []
+        and va_kb_anchor.read_text(encoding="utf-8") == f"{kb_db_id}:3:{kb_h3}:1:0\n",
+        f"known_bad baseline anchor failed: {res}",
+    )
+    kb_anchor_text = va_kb_anchor.read_text(encoding="utf-8")
+    va_kb_nb_db = Path(work_dir) / "va_kb_new_break.db"
+    va_kb_nb_anchor = Path(work_dir) / "va_kb_new_break.anchor"
+    shutil.copy2(va_kb_db, va_kb_nb_db)
+    va_kb_nb_anchor.write_text(kb_anchor_text, encoding="utf-8")
+    rc, res = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "KB Four", "--actor", "kb-4"],
+        db_env=str(va_kb_nb_db),
+    )
+    check(rc == 0 and res.get("ok") is True, f"va_kb row 4 failed: {res}")
+    _tamper_audit_db(
+        va_kb_nb_db, ("audit_entries_no_update",),
+        lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-4' WHERE id = 4"),
+    )
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_kb_nb_anchor)],
+        db_env=str(va_kb_nb_db),
+    )
+    det = _check_audit_broken(rc, res, "new_break", "verify_anchor_known_bad_new_break")
+    check(
+        det == {
+            "reason": "new_break",
+            "first_bad_id": 2,
+            "bad_count": 2,
+            "bad_ids": [2, 4],
+            "known_bad": 1,
+            "new_bad_ids": [4],
+        },
+        f"unexpected new_break details: {det}",
+    )
+    check(va_kb_nb_anchor.read_text(encoding="utf-8") == kb_anchor_text, "anchor file appended on new_break")
+    record_step(current_step, current_feature, current_entry, True, "garbage-hash row anchored with B=1 via --anchor-new; later edit after N failed with new_break, new_bad_ids=[4], and no line appended")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_known_bad_prefix", "audit-verify-anchor", "./crm verify-audit"
+    va_kb_pref_db = Path(work_dir) / "va_kb_prefix.db"
+    va_kb_pref_anchor = Path(work_dir) / "va_kb_prefix.anchor"
+    shutil.copy2(va_kb_db, va_kb_pref_db)
+    va_kb_pref_anchor.write_text(kb_anchor_text, encoding="utf-8")
+    _tamper_audit_db(
+        va_kb_pref_db, ("audit_entries_no_update",),
+        lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-1' WHERE id = 1"),
+    )
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_kb_pref_anchor)],
+        db_env=str(va_kb_pref_db),
+    )
+    det = _check_audit_broken(rc, res, "anchor_mismatch", "verify_anchor_known_bad_prefix")
+    check(
+        det == {"reason": "anchor_mismatch", "anchor_entries": 3, "line": 1},
+        f"unexpected known_bad_prefix details: {det}",
+    )
+    check(va_kb_pref_anchor.read_text(encoding="utf-8") == kb_anchor_text, "anchor file appended on B check mismatch")
+    record_step(current_step, current_feature, current_entry, True, "edit at or before N with B=1 failed the B check with anchor_mismatch and no line appended")
+
+    current_step, current_feature, current_entry = "audit.verify_anchor_redacted", "audit-verify-anchor", "./crm verify-audit"
+    va_red_db = Path(work_dir) / "va_redacted.db"
+    va_red_anchor = Path(work_dir) / "va_redacted.anchor"
+    shutil.copy2(va_base_db, va_red_db)
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_red_anchor), "--anchor-new"],
+        db_env=str(va_red_db),
+    )
+    check(rc == 0 and res.get("ok") is True, f"redacted baseline anchor failed: {res}")
+    red_anchor_text = va_red_anchor.read_text(encoding="utf-8")
+    _tamper_audit_db(
+        va_red_db, ("audit_entries_no_update",),
+        lambda c: c.execute("UPDATE audit_entries SET changes = '{\"redacted\":true}' WHERE id = 2"),
+    )
+    rc_un, res_un = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_red_db))
+    check(
+        rc_un == 0 and res_un.get("ok") is True and res_un["data"]["redacted"] == 1 and res_un["data"]["bad_count"] == 0,
+        f"unanchored tombstoned DB should verify with redacted=1: {res_un}",
+    )
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_red_anchor)],
+        db_env=str(va_red_db),
+    )
+    det = _check_audit_broken(rc, res, "anchor_mismatch", "verify_anchor_redacted")
+    check(
+        det == {"reason": "anchor_mismatch", "anchor_entries": 3, "line": 1},
+        f"unexpected redacted R check details: {det}",
+    )
+    check(va_red_anchor.read_text(encoding="utf-8") == red_anchor_text, "anchor file appended on R check mismatch")
+    record_step(current_step, current_feature, current_entry, True, "tombstone added after anchor passed unanchored with redacted=1 and failed anchor R check with anchor_mismatch and no line appended")
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"
