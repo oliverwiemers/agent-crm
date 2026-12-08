@@ -1,10 +1,10 @@
 # Init and reset safety
 
-Init and reset safety ensures `./crm init` creates a schema v3 demo database only when absent or empty, `./crm reset` requires explicit confirmation, an actor, and a resettable mode (`demo`, `legacy_v1`, older `demo`, or absent), `AGENT_CRM_EXPECT_MODE` blocks mode mismatches, `crm_meta` and `audit_entries` triggers guard metadata and append-only history, and neither command corrupts non-`agent-crm`, damaged, newer, or `real` files.
+Init and reset safety ensures `./crm init` creates a schema v3 `demo` database only when absent or empty (or an empty schema v3 `real` database with `--mode real` at an explicit outside-repo path), `./crm reset` requires explicit confirmation, an actor, and a resettable mode (`demo`, `legacy_v1`, older `demo`, or absent), `AGENT_CRM_EXPECT_MODE` blocks mode mismatches, `crm_meta` and `audit_entries` triggers guard metadata and append-only history, and neither command corrupts non-`agent-crm`, damaged, newer, or `real` files.
 
 ## Sub-features
 
-- `init-create-and-idempotent` seeds `demo.json` on an absent or zero-byte DB path and leaves an existing `agent-crm` DB untouched on repeat calls while preserving its existing mode.
+- `init-create-and-idempotent` seeds `demo.json` on an absent or zero-byte DB path, creates an empty `real` DB with `--mode real` at a valid outside-repo path (refusing zero-byte files with a hint to remove them and refusing mode switches on existing DBs), and leaves an existing `agent-crm` DB untouched on repeat calls while preserving its existing mode.
 - `init-parent-dirs` creates missing parent directories for `AGENT_CRM_DB` or default `data/crm.db`.
 - `reset-guards` requires both `--yes` (exact flag) and an actor before wiping data and audit history.
 - `reset-wipe-and-audit` rebuilds schema v3 in one `BEGIN IMMEDIATE` transaction, drops tables children first, starts a new audit chain with a new `db_id`, reloads `demo.json`, and writes one `reset` audit entry with `entity_type: "database"` and `entity_id: null`.
@@ -15,7 +15,7 @@ Init and reset safety ensures `./crm init` creates a schema v3 demo database onl
 
 ## How to get to it (user POV)
 
-- Run `./crm init` in a terminal.
+- Run `./crm init [--mode <demo|real>]` in a terminal.
 - Run `./crm reset --yes [--actor <name>]` in a terminal.
 
 ## Driving it with ./crm
@@ -34,7 +34,7 @@ Preconditions:
 - **Execute reset.** Run `./crm reset --yes --actor "triage-agent"`. Exit code is `0`, `command` is `"reset"`, `data.contacts` returns to `4`, `data.audit_entries` is `1`, and `data.audit_id` is `1`. Run `./crm audit` to confirm only the `reset` entry exists with `entity_type: "database"`, `entity_id: null`, and `changes: {"contacts": 4, "notes": 3, "followups": 4}`.
 - **Verify non-CRM file protection.** Write `"not a sqlite file\n"` to `BAD_DB="$WORK_DIR/other.db"`, and create a non-empty zero-table SQLite file with `python3 -c 'import sqlite3, sys; c=sqlite3.connect(sys.argv[1]); c.execute("CREATE TABLE t(x)"); c.execute("DROP TABLE t"); c.commit(); c.close()' "$WORK_DIR/zero_tables.db"`. Run `AGENT_CRM_DB="$BAD_DB" ./crm init`, `AGENT_CRM_DB="$BAD_DB" ./crm reset --yes --actor ops`, and `AGENT_CRM_DB="$WORK_DIR/zero_tables.db" ./crm init`. All three exit `1` with `error.code` equal to `"db_error"`, and neither file's bytes change.
 - **Verify legacy v1 refusal and rebuild.** Create a v1 database with only the four v1 tables (no `crm_meta`). Run `./crm contact list` and `./crm init` against it: both exit `1` with `error.code` equal to `"db_error"` and a reset hint, leaving bytes unchanged. Then run `./crm reset --yes --actor "triage-agent"`: exit code is `0`, `mode` is `"demo"`, counts match `demo.json`, and `./crm status` reports `kind: "current"` and `schema_version: 3`.
-- **Verify `real` mode reset refusal and `crm_meta` triggers.** Against a hand-built schema v3 database with `mode: "real"`, run `./crm reset --yes --actor "triage-agent"`. Exit code is `1`, `error.code` is `"refused"`, and the file bytes are unchanged; plain `./crm init` preserves `mode: "real"` with `created: false`. Against an initialized demo database, confirm `sqlite3` `INSERT OR REPLACE INTO crm_meta ...` fails with `IntegrityError`.
+- **Verify `real` mode reset refusal and `crm_meta` triggers.** Against a schema v3 database with `mode: "real"` at an explicit outside-repo path (outside `$WORK_DIR`), run `./crm reset --yes --actor "triage-agent"`. Exit code is `1`, `error.code` is `"refused"`, and the file bytes are unchanged; plain `./crm init` preserves `mode: "real"` with `created: false`. Against an initialized demo database, confirm `sqlite3` `INSERT OR REPLACE INTO crm_meta ...` fails with `IntegrityError`. See [`modes-and-paths.md`](./modes-and-paths.md) for the full `init --mode real` and path-guard recipes.
 - **Verify `AGENT_CRM_EXPECT_MODE` mismatch and on-create guard.** Run `AGENT_CRM_EXPECT_MODE=real ./crm contact list` and `AGENT_CRM_EXPECT_MODE=invalid ./crm contact list` on a demo database (both exit `1` with `"refused"`). On an absent path, run `AGENT_CRM_EXPECT_MODE=real ./crm init` and `AGENT_CRM_EXPECT_MODE=real ./crm reset --yes --actor ops` (both exit `1` with `"refused"` and create no file).
 - **Verify missing or invalid `demo.json` handling (manual recipe; not driven by `verify-loop.sh`).** Create `$WORK_DIR/bad-seed/`, copy only `crm` into it (no `demo.json`), and run `(cd "$WORK_DIR/bad-seed" && ./crm init)`. Exit code is `1`, `error.code` is `"db_error"`, and `$WORK_DIR/bad-seed/data/crm.db` is not created.
 - **Proof.** Record command outputs and byte-equality checks on `$BAD_DB` and `$WORK_DIR/zero_tables.db` in `$EVIDENCE_DIR/transcript.log`.
