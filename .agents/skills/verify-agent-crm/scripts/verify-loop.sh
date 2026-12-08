@@ -2128,6 +2128,105 @@ try:
     check(va_red_anchor.read_text(encoding="utf-8") == red_anchor_text, "anchor file appended on R check mismatch")
     record_step(current_step, current_feature, current_entry, True, "tombstone added after anchor passed unanchored with redacted=1 and failed anchor R check with anchor_mismatch and no line appended")
 
+    current_step, current_feature, current_entry = "audit.verify_anchor_gap_baseline", "audit-verify-anchor", "./crm verify-audit"
+    va_gap_db = Path(work_dir) / "va_gap.db"
+    va_gap_anchor = Path(work_dir) / "va_gap.anchor"
+    shutil.copy2(va_base_db, va_gap_db)
+    for i in (4, 5):
+        rc_w, res_w = run_crm(
+            current_step, current_feature,
+            ["contact", "add", "--kind", "person", "--name", f"Gap Contact {i}", "--actor", f"va-gap-{i}"],
+            db_env=str(va_gap_db),
+        )
+        check(rc_w == 0 and res_w.get("ok") is True, f"va_gap write {i} failed: {res_w}")
+    rc, gap_st5 = run_crm(current_step, current_feature, ["status"], db_env=str(va_gap_db))
+    check(rc == 0 and gap_st5.get("ok") is True, f"va_gap status 5 failed: {gap_st5}")
+    gap_h5 = gap_st5["data"]["head_hash"]
+    _tamper_audit_db(
+        va_gap_db, ("audit_entries_no_delete",),
+        lambda c: c.execute("DELETE FROM audit_entries WHERE id = 2"),
+    )
+    rc_un, res_un = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_gap_db))
+    det_gap = _check_audit_broken(rc_un, res_un, "id_gap", "verify_anchor_gap_baseline unanchored")
+    check(
+        det_gap == {"reason": "id_gap", "first_bad_id": 3, "bad_count": 1, "bad_ids": [3]},
+        f"unexpected gap unanchored details: {det_gap}",
+    )
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_gap_anchor), "--anchor-new"],
+        db_env=str(va_gap_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["entries"] == 4
+        and res["data"]["head_hash"] == gap_h5
+        and res["data"]["bad_count"] == 1
+        and res["data"]["bad_ids"] == [3]
+        and res["data"]["known_bad"] == 1
+        and res["data"]["new_bad_ids"] == []
+        and va_gap_anchor.read_text(encoding="utf-8") == f"{va_db_id}:4:{gap_h5}:1:0\n",
+        f"gap baseline --anchor-new failed: {res}",
+    )
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_gap_anchor)],
+        db_env=str(va_gap_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["entries"] == 4
+        and res["data"]["known_bad"] == 1
+        and res["data"]["new_bad_ids"] == []
+        and va_gap_anchor.read_text(encoding="utf-8") == f"{va_db_id}:4:{gap_h5}:1:0\n",
+        f"gap baseline immediate re-verify failed: {res}",
+    )
+    rc_w, res_w = run_crm(
+        current_step, current_feature,
+        ["contact", "add", "--kind", "person", "--name", "Gap Contact 6", "--actor", "va-gap-6"],
+        db_env=str(va_gap_db),
+    )
+    check(rc_w == 0 and res_w.get("ok") is True, f"va_gap write 6 failed: {res_w}")
+    rc, gap_st6 = run_crm(current_step, current_feature, ["status"], db_env=str(va_gap_db))
+    check(rc == 0 and gap_st6.get("ok") is True, f"va_gap status 6 failed: {gap_st6}")
+    gap_h6 = gap_st6["data"]["head_hash"]
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_gap_anchor)],
+        db_env=str(va_gap_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["entries"] == 5
+        and res["data"]["head_hash"] == gap_h6
+        and res["data"]["bad_count"] == 1
+        and res["data"]["bad_ids"] == [3]
+        and res["data"]["known_bad"] == 1
+        and res["data"]["new_bad_ids"] == []
+        and va_gap_anchor.read_text(encoding="utf-8").splitlines() == [
+            f"{va_db_id}:4:{gap_h5}:1:0",
+            f"{va_db_id}:5:{gap_h6}:1:0",
+        ],
+        f"gap baseline post-append re-verify failed: {res}",
+    )
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(va_gap_anchor)],
+        db_env=str(va_gap_db),
+    )
+    check(
+        rc == 0
+        and res.get("ok") is True
+        and res["data"]["entries"] == 5
+        and res["data"]["known_bad"] == 1
+        and res["data"]["new_bad_ids"] == []
+        and va_gap_anchor.read_text(encoding="utf-8").splitlines() == [
+            f"{va_db_id}:4:{gap_h5}:1:0",
+            f"{va_db_id}:5:{gap_h6}:1:0",
+        ],
+        f"gap baseline second post-append re-verify failed: {res}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "baseline over chain with deleted id 2 used positional N=4 (hash of id 5), passed re-verify, and advanced to N=5 after CLI append")
+
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"
     source_db_after = stat_file(source_db)

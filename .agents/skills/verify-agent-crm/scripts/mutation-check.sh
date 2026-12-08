@@ -863,7 +863,7 @@ def mut_append_audit_skips_prev_hash(src: str) -> str:
     )
 
 
-# --- R3 mutants (10) ---
+# --- R3 mutants (11) ---
 
 def mut_verify_always_intact(src: str) -> str:
     return replace_once(
@@ -951,6 +951,39 @@ def mut_verify_anchor_ignores_r(src: str) -> str:
     )
 
 
+def mut_anchor_n_by_row_id(src: str) -> str:
+    src = replace_once(
+        src,
+        '    hashes_by_pos: List[Optional[str]] = []',
+        '    hashes_by_pos: Dict[int, Optional[str]] = {}',
+    )
+    src = replace_once(
+        src,
+        '            record_break(row_id, "type_error")\n'
+        '            hashes_by_pos.append(stored_hash)',
+        '            record_break(row_id, "type_error")\n'
+        '            if row_id is not None:\n'
+        '                hashes_by_pos[row_id] = stored_hash',
+    )
+    src = replace_once(
+        src,
+        '        hashes_by_pos.append(stored_hash)\n'
+        '        is_tombstone = changes == TOMBSTONE_CHANGES',
+        '        hashes_by_pos[row_id] = stored_hash\n'
+        '        is_tombstone = changes == TOMBSTONE_CHANGES',
+    )
+    src = replace_once(
+        src,
+        '        hashes_by_pos=tuple(hashes_by_pos),',
+        '        hashes_by_pos=hashes_by_pos,',
+    )
+    return replace_once(
+        src,
+        '        actual_hash: Optional[str] = genesis if anchor.n == 0 else chain.hashes_by_pos[anchor.n - 1]',
+        '        actual_hash: Optional[str] = genesis if anchor.n == 0 else chain.hashes_by_pos.get(anchor.n)',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     # 17 round-1 previously-missed mutants
@@ -1034,7 +1067,7 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r2-new", "audit_insert_trigger_missing", "audit.append_only", mut_audit_insert_trigger_missing),
     ("r2-new", "genesis_link_unchecked", "audit.append_only", mut_genesis_link_unchecked),
     ("r2-new", "append_audit_skips_prev_hash", "contact.add.duplicates", mut_append_audit_skips_prev_hash),
-    # 10 R3 mutants
+    # 11 R3 mutants
     ("r3-new", "verify_always_intact", "audit.verify_edit", mut_verify_always_intact),
     ("r3-new", "verify_skips_prev_link", "audit.verify_forged_row", mut_verify_skips_prev_link),
     ("r3-new", "verify_hashes_parsed_changes", "audit.verify_dupkey_rewrite", mut_verify_hashes_parsed_changes),
@@ -1045,6 +1078,7 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r3-new", "verify_anchor_ignores_b", "audit.verify_anchor_known_bad_prefix", mut_verify_anchor_ignores_b),
     ("r3-new", "verify_anchor_appends_new_break", "audit.verify_anchor_known_bad_new_break", mut_verify_anchor_appends_new_break),
     ("r3-new", "verify_anchor_ignores_r", "audit.verify_anchor_redacted", mut_verify_anchor_ignores_r),
+    ("r3-new", "anchor_n_by_row_id", "audit.verify_anchor_gap_baseline", mut_anchor_n_by_row_id),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
