@@ -1,6 +1,6 @@
 # agent-crm
 
-`agent-crm` is a local command-line CRM for AI agents that have shell access. It has no web UI, no MCP server, and no HTTP API. The CLI runs on Python 3 with the standard library only, stores all data in one local SQLite file, and makes no network calls. Only synthetic demo data belongs in v1. Every write command records an audit entry that stores which actor changed what and when.
+`agent-crm` is a local command-line CRM for AI agents that have shell access. It has no web UI, no MCP server, and no HTTP API. The CLI runs on Python 3 with the standard library only, stores all data in one local SQLite file, and makes no network calls. The default in-repo database is for synthetic demo data only. See [Using real data](#using-real-data) before storing real contacts. Every write command records an audit entry that stores which actor changed what and when.
 
 ## Install
 
@@ -190,7 +190,7 @@ An `audit` call returns entries in this shape:
 
 ## Storage and reset
 
-By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/` and `*.db`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. `init` and `reset` create missing parent directories for the database path. Do not store real personal data in v1.
+By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/` and `*.db`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. `init` and `reset` create missing parent directories for the database path. Do not store real personal data in the default in-repo database. Follow [Using real data](#using-real-data) before storing real contacts.
 
 A zero-byte database file counts as absent for `demo` `init`, `reset`, and `status`. Schema v3 stores `schema_version` (`3`), `mode` (`demo` or `real`), `db_id` (32 lowercase hex characters), `created_at`, and `genesis_hash` in `crm_meta`, protected by SQLite triggers that block inserting a second row (including `INSERT OR REPLACE`), changing `mode`/`db_id`/`id`/`created_at`/`genesis_hash`, or deleting the row, plus append-only hash-chain triggers on `audit_entries`.
 
@@ -240,6 +240,66 @@ export AGENT_CRM_DB=/tmp/crm-restored/crm.db
 ```
 
 The restored copy keeps the source `db_id`, because `db_id` names a lineage rather than a single file. Starting a new anchor file (while keeping the old one) is required when restoring to an earlier state so earlier checkpoints from the diverged branch do not conflict with new writes.
+
+## Using real data
+
+Follow this checklist in order to store real contacts. Replace `/path/outside/repo` with an absolute directory outside this repository.
+
+1. Wait until after the Grok for Builders application. Do not load real contacts before then.
+2. Export `AGENT_CRM_DB` to an absolute path outside the repository and set `AGENT_CRM_EXPECT_MODE=real`. Set both variables in every shell or agent environment before running any `./crm` command. Without them, `crm` uses the in-repo demo database. With `AGENT_CRM_EXPECT_MODE=real`, every command except `status` refuses a `demo` database (`status` reports `expect_mode_ok` instead). Check `"mode": "real"` in each success response:
+
+   ```sh
+   export AGENT_CRM_DB="/path/outside/repo/crm.db"
+   export AGENT_CRM_EXPECT_MODE=real
+   ```
+
+3. Initialize an empty `real` database with `./crm init --mode real`. It creates new parent directories with mode `0700`, creates the database file with mode `0600`, and loads zero seed rows:
+
+   ```sh
+   ./crm init --mode real
+   ```
+
+4. Back up the database before any bulk entry. Create a separate backup directory outside the repository and pick a fresh filename each time. `backup --out` refuses the database directory, refuses existing files, and does not create missing parent directories:
+
+   ```sh
+   mkdir -p /path/outside/repo/backups
+   ./crm backup --out "/path/outside/repo/backups/crm-$(date -u +%Y%m%dT%H%M%SZ).db"
+   ```
+
+5. Run `verify-audit` with an anchor file outside the repository after each session. Keep the anchor file in a different place from the database (such as a separate directory or a copy kept elsewhere). `verify-audit` creates the anchor file with default umask permissions (typically `0644`, not `0600`). Pass `--anchor-new` on the first run to create the anchor file, then omit it on every later session. Omitting `--anchor-new` when the anchor file is missing or empty returns `invalid_args`. After the first session, a missing or empty anchor file means the anchor was lost or tampered with; investigate before passing `--anchor-new`, and keep any old anchor file:
+
+   ```sh
+   mkdir -p /path/outside/repo/anchors
+   # First session only, to create the anchor file:
+   ./crm verify-audit --anchor-file /path/outside/repo/anchors/crm.anchor --anchor-new
+
+   # After each later session:
+   ./crm verify-audit --anchor-file /path/outside/repo/anchors/crm.anchor
+   ```
+
+6. Enter contacts through the existing write commands (`contact add`, `note add`, `followup add`, and `followup close`). There is no import command and no delete command, and the audit trail is append-only, so do not paste example rows into the real database. Replace `<contact-name>` with a real contact name in quotes. Replace `<actor>` with an actor name, or omit `--actor` and export `AGENT_CRM_ACTOR`. Replace `<contact-id>` with `data.contact.id` from `contact add`, and replace `<followup-id>` with `data.followup.id` from `followup add`:
+
+   ```sh
+   ./crm contact add --kind person --name <contact-name> --actor <actor>
+   ./crm note add --contact <contact-id> --channel email --body "Sent intro note." --actor <actor>
+   ./crm followup add --contact <contact-id> --summary "Check reply" --due "$(date -u +%Y-%m-%d)" --actor <actor>
+   ./crm followup close <followup-id> --actor <actor>
+   ```
+
+To restore from a backup, follow the restore recipe in [Backup and restore](#backup-and-restore). For path-guard and anchor-file rules, see [Storage and reset](#storage-and-reset) and [Audit trail](#audit-trail).
+
+### Limits
+
+This list is not complete. This stage does not guarantee the following:
+
+- Authenticated identity. The actor name is self-declared through `--actor` or `AGENT_CRM_ACTOR`.
+- Encryption at rest. The SQLite database, backups, and anchor files are stored unencrypted on disk.
+- Integrity of `contacts`, `notes`, or `followups` rows. The hash chain covers audit entries only.
+- Detecting a truncated audit tail or a full database rewrite without an anchor file kept outside the database.
+- Anchor-file integrity. An anchor file only helps if the same user who can rewrite the database cannot also rewrite or truncate the anchor file.
+- Migrating real databases. No migration command ships yet, so older `real` databases return `db_error` and cannot be reset.
+
+See [Does not guarantee](docs/design-real-data-and-audit.md#does-not-guarantee-this-stage) and the verification limits in [`.agents/skills/verify-agent-crm/SKILL.md`](.agents/skills/verify-agent-crm/SKILL.md#does-not-guarantee) for the full list.
 
 ## Verify
 
