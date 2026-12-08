@@ -3,11 +3,24 @@
 # Always pass --model opus; never rely on ~/.claude/settings.json default (fable is forbidden).
 set -euo pipefail
 
-# Refuse if CLAUDE_MODEL is set to anything other than opus.
-if [ -n "${CLAUDE_MODEL+set}" ] && [ "${CLAUDE_MODEL}" != "opus" ]; then
-    echo "error: CLAUDE_MODEL must be unset or 'opus' (got: '${CLAUDE_MODEL}')" >&2
-    exit 1
-fi
+# Refuse if model override env vars are set to anything other than an Opus model.
+check_opus_env() {
+    local name="$1"
+    local val="$2"
+    if [ -n "$val" ]; then
+        case "$val" in
+            *[Oo][Pp][Uu][Ss]*) ;;
+            *)
+                echo "error: ${name} must be unset or an Opus model (got: '${val}')" >&2
+                exit 1
+                ;;
+        esac
+    fi
+}
+
+check_opus_env "ANTHROPIC_MODEL" "${ANTHROPIC_MODEL:-}"
+check_opus_env "ANTHROPIC_DEFAULT_OPUS_MODEL" "${ANTHROPIC_DEFAULT_OPUS_MODEL:-}"
+check_opus_env "CLAUDE_CODE_SUBAGENT_MODEL" "${CLAUDE_CODE_SUBAGENT_MODEL:-}"
 
 usage() {
     echo "Usage: $0 <output-file> [base-ref]" >&2
@@ -108,7 +121,7 @@ while IFS= read -r -d '' untracked; do
     fi
 done < <(git ls-files --others --exclude-standard -z)
 
-ALLOWED_TOOLS="Read,Grep,Glob,Bash(python3:*),Bash(git diff:*),Bash(git log:*),Bash(git show:*),Bash(ls:*),Bash(cat:*)"
+READONLY_TOOLS="Read,Grep,Glob"
 
 REVIEW_PROMPT="Review the current branch (${CURRENT_BRANCH}) against ${BASE_REF}.
 The complete diff (tracked and untracked files) is saved at: ${DIFF_FILE}
@@ -124,12 +137,12 @@ Report numbered findings. For each finding provide:
 If there are no issues, state clearly that no findings were identified.
 
 Rules:
-- Prove behavioral findings or reproductions only in isolated copies under /tmp.
+- This is a read-only code review (file reading and search only; no shell commands).
 - Do not edit any repository files or create files inside the repository.
 - Do not change git state (no staging, commits, checkouts, or branch changes)."
 
 claude_exit=0
-claude --model opus -p "$REVIEW_PROMPT" --allowedTools "$ALLOWED_TOOLS" < /dev/null > "$OUTPUT_FILE" 2>&1 || claude_exit=$?
+claude --model opus -p "$REVIEW_PROMPT" --tools "$READONLY_TOOLS" --allowedTools "$READONLY_TOOLS" --permission-mode dontAsk < /dev/null > "$OUTPUT_FILE" 2>&1 || claude_exit=$?
 
 if [ -s "$OUTPUT_FILE" ] && [ -n "$(tail -c 1 "$OUTPUT_FILE")" ]; then
     printf '\n' >> "$OUTPUT_FILE"
