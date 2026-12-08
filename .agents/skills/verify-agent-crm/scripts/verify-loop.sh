@@ -2705,6 +2705,7 @@ try:
     cw_head_init = cw_st0["data"]["head_hash"]
     cw_setup = sqlite3.connect(str(cw_src), isolation_level=None)
     cw_setup.execute("PRAGMA journal_mode=WAL")
+    cw_setup.execute("PRAGMA wal_autocheckpoint=0")
     cw_setup.execute("PRAGMA synchronous=NORMAL")
     cw_setup.close()
     cw_stop = threading.Event()
@@ -2714,6 +2715,7 @@ try:
     def _cw_writer() -> None:
         wc = sqlite3.connect(str(cw_src), timeout=5.0, isolation_level=None)
         wc.execute("PRAGMA busy_timeout=5000")
+        wc.execute("PRAGMA wal_autocheckpoint=0")
         wc.execute("PRAGMA synchronous=NORMAL")
         prev_h = cw_head_init
         row_id = 0
@@ -2757,11 +2759,18 @@ try:
         check(cw_writes[0] >= 5, f"concurrent writer failed to start: writes={cw_writes[0]} errors={cw_errors}")
         for idx in range(3):
             cw_bak = Path(work_dir) / f"bak_cw_{idx}.db"
+            committed_before = cw_writes[0]
             rc_b, res_b = run_crm(
                 current_step, current_feature, ["backup", "--out", str(cw_bak)],
                 db_env=str(cw_src),
             )
-            check(rc_b == 0 and res_b.get("ok") is True and res_b["data"]["chain_ok"] is True, f"cw backup {idx} failed: {res_b}")
+            check(
+                rc_b == 0
+                and res_b.get("ok") is True
+                and res_b["data"]["chain_ok"] is True
+                and res_b["data"]["audit_entries"] >= committed_before,
+                f"cw backup {idx} failed or missed committed WAL writes (committed_before={committed_before}): {res_b}",
+            )
             cw_backups.append((cw_bak, res_b))
     finally:
         cw_stop.set()
