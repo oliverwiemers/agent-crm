@@ -22,6 +22,19 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 CRM_BIN = REPO_ROOT / "crm"
 DEMO_JSON = REPO_ROOT / "demo.json"
 UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
+PERF_CI_SKIP_REASON = (
+    "absolute-timing perf test; skipped on shared CI runners, enforced in the local gate"
+)
+PERF_TIMING_TESTS = (
+    "test_r2_append_audit_perf_median_under_1ms",
+    "test_r3_verify_10k_entries_perf_under_2s",
+    "test_r5_backup_10k_contacts_perf_under_1s",
+)
+
+
+def skip_perf_on_ci(fn):
+    """Skip absolute-timing perf tests on shared CI runners when CI is non-empty."""
+    return unittest.skipIf(bool(os.environ.get("CI")), PERF_CI_SKIP_REASON)(fn)
 
 
 class CrmCliTest(unittest.TestCase):
@@ -2453,6 +2466,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res_with_row.first_reason, "type_error")
         self.assertEqual([b.reason for b in res_with_row.breaks], ["type_error", "link_mismatch"])
 
+    @skip_perf_on_ci
     def test_r2_append_audit_perf_median_under_1ms(self) -> None:
         crm_mod = self._load_crm_module()
         self.init_db()
@@ -3504,6 +3518,7 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(res["data"]["known_bad"], 1)
             self.assertTrue(anchor_path.exists())
 
+    @skip_perf_on_ci
     def test_r3_verify_10k_entries_perf_under_2s(self) -> None:
         crm_mod = self._load_crm_module()
         self.init_db()
@@ -5686,6 +5701,7 @@ class CrmCliTest(unittest.TestCase):
             f"backups did not observe advancing concurrent writes: {sorted(seen_audit_counts)}",
         )
 
+    @skip_perf_on_ci
     def test_r5_backup_10k_contacts_perf_under_1s(self) -> None:
         crm_mod = self._load_crm_module()
         outside = Path(self.tmpdir.name) / "perf_10k"
@@ -5742,6 +5758,138 @@ class CrmCliTest(unittest.TestCase):
         self.assertTrue(cli_res["data"]["chain_ok"])
         self.assertLess(inproc_s, 1.0, f"10k-contact in-process backup took {inproc_s:.4f}s (>= 1.0s)")
         self.assertLess(cli_s, 1.0, f"10k-contact CLI backup took {cli_s:.4f}s (>= 1.0s)")
+
+
+class PerfCiSkipTest(unittest.TestCase):
+    @staticmethod
+    def _subprocess_env(ci_value: str | None) -> dict[str, str]:
+        env = os.environ.copy()
+        if ci_value is None:
+            env.pop("CI", None)
+        else:
+            env["CI"] = ci_value
+        existing_py_path = env.get("PYTHONPATH")
+        env["PYTHONPATH"] = (
+            f"{REPO_ROOT}{os.pathsep}{existing_py_path}" if existing_py_path else str(REPO_ROOT)
+        )
+        return env
+
+    def test_perf_tests_skipped_when_ci_non_empty(self) -> None:
+        targets = [f"tests.test_crm.CrmCliTest.{name}" for name in PERF_TIMING_TESTS]
+        for ci_value in ("true", "1"):
+            proc = subprocess.run(
+                [sys.executable, "-m", "unittest", "-v", *targets],
+                capture_output=True,
+                text=True,
+                env=self._subprocess_env(ci_value),
+                cwd=str(REPO_ROOT),
+                timeout=30,
+            )
+            output = proc.stdout + proc.stderr
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"CI={ci_value!r}: expected exit 0, got {proc.returncode}:\n{output}",
+            )
+            self.assertIn(f"Ran {len(PERF_TIMING_TESTS)} tests", output)
+            self.assertIn(f"OK (skipped={len(PERF_TIMING_TESTS)})", output)
+            for name in PERF_TIMING_TESTS:
+                pattern = (
+                    rf"^{re.escape(name)} "
+                    rf"\(tests\.test_crm\.CrmCliTest(?:\.{re.escape(name)})?\) "
+                    rf"\.\.\. skipped {re.escape(repr(PERF_CI_SKIP_REASON))}$"
+                )
+                self.assertRegex(
+                    output,
+                    re.compile(pattern, re.MULTILINE),
+                    f"CI={ci_value!r}: expected {name} to report skip reason {PERF_CI_SKIP_REASON!r}:\n{output}",
+                )
+
+        # Confirm only the listed perf tests carry PERF_CI_SKIP_REASON when CI=true.
+        audit_probe = (
+            "import json, sys\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from tests import test_crm\n"
+            "skipped = sorted(\n"
+            "    name for name in dir(test_crm.CrmCliTest)\n"
+            "    if name.startswith('test_')\n"
+            "    and getattr(getattr(test_crm.CrmCliTest, name), '__unittest_skip_why__', None)\n"
+            "    == test_crm.PERF_CI_SKIP_REASON\n"
+            ")\n"
+            "print(json.dumps(skipped))\n"
+        )
+        probe_proc = subprocess.run(
+            [sys.executable, "-c", audit_probe, str(REPO_ROOT)],
+            capture_output=True,
+            text=True,
+            env=self._subprocess_env("true"),
+            cwd=str(REPO_ROOT),
+            timeout=30,
+        )
+        self.assertEqual(
+            probe_proc.returncode,
+            0,
+            f"CI perf audit probe failed:\n{probe_proc.stdout}\n{probe_proc.stderr}",
+        )
+        self.assertEqual(json.loads(probe_proc.stdout), sorted(PERF_TIMING_TESTS))
+
+    def test_perf_tests_run_when_ci_unset_or_empty(self) -> None:
+        probe_script = (
+            "import json, sys, unittest\n"
+            "sys.path.insert(0, sys.argv[1])\n"
+            "from tests import test_crm\n"
+            "class _PerfBodyEntered(Exception):\n"
+            "    pass\n"
+            "entered = []\n"
+            "def _stub_load_crm_module(self):\n"
+            "    entered.append(self._testMethodName)\n"
+            "    raise _PerfBodyEntered(self._testMethodName)\n"
+            "class _RecordingResult(unittest.TestResult):\n"
+            "    def __init__(self):\n"
+            "        super().__init__()\n"
+            "        self.sentinel_hits = []\n"
+            "        self.unexpected_errors = []\n"
+            "    def addError(self, test, err):\n"
+            "        if isinstance(err[1], _PerfBodyEntered):\n"
+            "            self.sentinel_hits.append(test._testMethodName)\n"
+            "        else:\n"
+            "            self.unexpected_errors.append((test.id(), repr(err[1])))\n"
+            "        super().addError(test, err)\n"
+            "test_crm.CrmCliTest._load_crm_module = _stub_load_crm_module\n"
+            "targets = [f'tests.test_crm.CrmCliTest.{n}' for n in test_crm.PERF_TIMING_TESTS]\n"
+            "suite = unittest.defaultTestLoader.loadTestsFromNames(targets)\n"
+            "result = _RecordingResult()\n"
+            "suite.run(result)\n"
+            "print(json.dumps({\n"
+            "    'tests_run': result.testsRun,\n"
+            "    'skipped': [t.id() for t, _ in result.skipped],\n"
+            "    'failures': [t.id() for t, _ in result.failures],\n"
+            "    'entered': entered,\n"
+            "    'sentinel_hits': result.sentinel_hits,\n"
+            "    'unexpected_errors': result.unexpected_errors,\n"
+            "}))\n"
+        )
+        for ci_value in (None, ""):
+            proc = subprocess.run(
+                [sys.executable, "-c", probe_script, str(REPO_ROOT)],
+                capture_output=True,
+                text=True,
+                env=self._subprocess_env(ci_value),
+                cwd=str(REPO_ROOT),
+                timeout=30,
+            )
+            self.assertEqual(
+                proc.returncode,
+                0,
+                f"CI={ci_value!r}: local perf probe exited {proc.returncode}:\n{proc.stdout}\n{proc.stderr}",
+            )
+            payload = json.loads(proc.stdout)
+            self.assertEqual(payload["tests_run"], len(PERF_TIMING_TESTS), f"CI={ci_value!r}: {payload}")
+            self.assertEqual(payload["skipped"], [], f"CI={ci_value!r}: perf tests were skipped: {payload}")
+            self.assertEqual(payload["failures"], [], f"CI={ci_value!r}: {payload}")
+            self.assertEqual(payload["unexpected_errors"], [], f"CI={ci_value!r}: {payload}")
+            self.assertEqual(payload["entered"], list(PERF_TIMING_TESTS), f"CI={ci_value!r}: {payload}")
+            self.assertEqual(payload["sentinel_hits"], list(PERF_TIMING_TESTS), f"CI={ci_value!r}: {payload}")
 
 
 if __name__ == "__main__":

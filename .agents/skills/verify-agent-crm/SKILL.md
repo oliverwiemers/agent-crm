@@ -5,7 +5,7 @@ description: "Drive the ./crm CLI in agent-crm against an isolated temp copy, as
 
 # Verify agent-crm
 
-Run black-box verification of `./crm` against the CLI contract in [`README.md`](../../../README.md) before shipping changes to `crm`, `demo.json`, or CLI behavior. See [`features/README.md`](features/README.md) for the feature map (recipes per feature).
+Run black-box verification of `./crm` against the CLI contract in [`README.md`](../../../README.md) before shipping changes to `crm`, `demo.json`, or CLI behavior. See [`features/README.md`](features/README.md) for the agent-facing feature map.
 
 ## Safety rule
 
@@ -33,8 +33,18 @@ To verify mutant detection after changing `verify-loop.sh` or `crm` (also accept
 
 ### Environment variables
 
-- `VERIFY_EVIDENCE_DIR` (`verify-loop.sh`): parent directory for evidence. When set, each run writes `transcript.log` and `summary.json` into a fresh `run.<timestamp>.XXXXXX` subdirectory (otherwise `/tmp/verify-agent-crm-evidence.<timestamp>.XXXXXX`) and prints the exact paths on both pass and fail. `mutation-check.sh` sets this internally to a temp directory it removes on exit.
+- `VERIFY_EVIDENCE_DIR` (`verify-loop.sh`): parent directory for evidence. When set, each run writes `transcript.log`, `summary.json`, `evidence.md`, and `evidence.json` into a fresh `run.<timestamp>.XXXXXX` subdirectory (otherwise `/tmp/verify-agent-crm-evidence.<timestamp>.XXXXXX`) and prints the exact paths on both pass and fail. `mutation-check.sh` sets this internally to a temp directory it removes on exit.
 - `VERIFY_PYTHON` (`verify-loop.sh`, `mutation-check.sh`): Python 3.9+ executable for the driver scripts (default: `python3`).
+
+## Evidence
+
+At the end of every run (pass or fail), `verify-loop.sh` generates `evidence.md` and `evidence.json` in the per-run evidence directory (`VERIFY_EVIDENCE_DIR` or `/tmp/verify-agent-crm-evidence.<timestamp>.XXXXXX`). `evidence.md` maps every task in [`features/README.md`](features/README.md) to its PASS/FAIL/SKIP/NOT RUN status alongside the verbatim commands, exit codes, and stdout JSON envelopes from `transcript.log`. To regenerate a report standalone from an existing evidence directory:
+
+```sh
+python3 .agents/skills/verify-agent-crm/scripts/evidence_report.py --evidence-dir <dir> [--features <dir>]
+```
+
+GitHub Actions (`.github/workflows/verify.yml`) runs the unit tests and `verify-loop.sh` on Python 3.9 and 3.15, uploads the evidence artifacts, and posts or updates one sticky PR comment with the per-task evidence table.
 
 ## Limits
 

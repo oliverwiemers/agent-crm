@@ -1,0 +1,285 @@
+name: Verify
+
+on:
+  pull_request:
+  push:
+    branches:
+      - main
+      - "ci-proof/**"
+  workflow_dispatch:
+
+concurrency:
+  group: verify-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify (Python ${{ matrix.python-version }})
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.15"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python ${{ matrix.python-version }}
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run unit tests
+        run: python -m unittest discover -s tests
+
+      - name: Run verification loop
+        if: always()
+        env:
+          VERIFY_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+          VERIFY_EVIDENCE_DIR: ${{ runner.temp }}/evidence
+        run: .agents/skills/verify-agent-crm/scripts/verify-loop.sh
+
+      - name: Append evidence task table to step summary
+        if: always()
+        env:
+          EVIDENCE_ROOT: ${{ runner.temp }}/evidence
+          PY_VER: ${{ matrix.python-version }}
+        run: |
+          python3 - <<'PY'
+          import os
+          from pathlib import Path
+
+          summary_path = Path(os.environ["GITHUB_STEP_SUMMARY"])
+          ev_root = Path(os.environ["EVIDENCE_ROOT"])
+          py_ver = os.environ["PY_VER"]
+          reports = sorted(ev_root.glob("run.*/evidence.md"))
+          if not reports:
+              with summary_path.open("a", encoding="utf-8") as fh:
+                  fh.write(f"## Evidence (Python {py_ver})\n\nNo `evidence.md` was produced (a step before `verify-loop.sh` failed).\n\n")
+              raise SystemExit(0)
+
+          lines = reports[-1].read_text(encoding="utf-8").splitlines()
+          table_lines = []
+          in_tasks = False
+          for line in lines:
+              if line.strip() == "## Tasks":
+                  in_tasks = True
+                  continue
+              if in_tasks and line.startswith("## "):
+                  break
+              if in_tasks and line.strip().startswith("|"):
+                  table_lines.append(line)
+
+          with summary_path.open("a", encoding="utf-8") as fh:
+              fh.write(f"## Evidence (Python {py_ver})\n\n")
+              if table_lines:
+                  fh.write("\n".join(table_lines) + "\n\n")
+              else:
+                  fh.write("No task table found in `evidence.md`.\n\n")
+          PY
+
+      - name: Upload evidence artifact
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: evidence-py${{ matrix.python-version }}
+          path: ${{ runner.temp }}/evidence
+          if-no-files-found: warn
+
+  mutants:
+    name: Mutation check (Python ${{ matrix.python-version }})
+    runs-on: macos-15-intel
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        python-version: ["3.9", "3.15"]
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+
+      - name: Set up Python ${{ matrix.python-version }}
+        id: setup-python
+        uses: actions/setup-python@v5
+        with:
+          python-version: ${{ matrix.python-version }}
+
+      - name: Run mutation check
+        env:
+          VERIFY_PYTHON: ${{ steps.setup-python.outputs.python-path }}
+        run: .agents/skills/verify-agent-crm/scripts/mutation-check.sh
+
+  evidence-comment:
+    name: Post evidence PR comment
+    needs: verify
+    if: always() && github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      actions: read
+      contents: read
+      pull-requests: write
+    steps:
+      - name: Download evidence artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: evidence-py*
+          path: downloaded-evidence
+          merge-multiple: false
+
+      - name: Create or update sticky PR comment
+        env:
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          RUN_ID: ${{ github.run_id }}
+          SERVER_URL: ${{ github.server_url }}
+          VERIFY_RESULT: ${{ needs.verify.result }}
+        run: |
+          set -euo pipefail
+          python3 - <<'PY'
+          import json
+          import os
+          from pathlib import Path
+          import subprocess
+
+          marker = "<!-- agent-crm-evidence -->"
+          repo = os.environ["REPO"]
+          pr_number = os.environ["PR_NUMBER"]
+          run_id = os.environ["RUN_ID"]
+          server_url = os.environ["SERVER_URL"]
+          verify_result = os.environ["VERIFY_RESULT"]
+          run_url = f"{server_url}/{repo}/actions/runs/{run_id}"
+
+          py_versions = ["3.9", "3.15"]
+          artifact_urls = {}
+          art_proc = subprocess.run(
+              ["gh", "api", f"repos/{repo}/actions/runs/{run_id}/artifacts"],
+              capture_output=True,
+              text=True,
+          )
+          if art_proc.returncode == 0 and art_proc.stdout.strip():
+              try:
+                  art_data = json.loads(art_proc.stdout)
+                  for item in art_data.get("artifacts", []):
+                      name = item.get("name")
+                      art_id = item.get("id")
+                      if isinstance(name, str) and art_id is not None:
+                          artifact_urls[name] = f"{run_url}/artifacts/{art_id}"
+              except ValueError:
+                  pass
+
+          reports = {}
+          task_order = []
+          task_statuses = {}
+          root = Path("downloaded-evidence")
+          for ver in py_versions:
+              art_name = f"evidence-py{ver}"
+              matches = sorted((root / art_name).glob("run.*/evidence.json"))
+              if not matches:
+                  reports[ver] = None
+                  continue
+              data = json.loads(matches[-1].read_text(encoding="utf-8"))
+              reports[ver] = data
+              for t in data.get("tasks", []):
+                  tid = t["task"]
+                  if tid not in task_statuses:
+                      task_order.append(tid)
+                      task_statuses[tid] = {}
+                  task_statuses[tid][ver] = t["status"]
+
+          lines = [
+              marker,
+              "## agent-crm verification evidence",
+              "",
+              f"- **Workflow run:** [{run_id}]({run_url}) (`verify`: `{verify_result}`)",
+          ]
+          for ver in py_versions:
+              art_name = f"evidence-py{ver}"
+              art_link = f"[{art_name}]({artifact_urls.get(art_name, run_url)})"
+              rep = reports.get(ver)
+              if rep is None:
+                  lines.append(f"- **Python {ver}:** FAIL (no evidence artifact produced) — artifact: {art_link}")
+              else:
+                  c = rep.get("counts", {})
+                  overall = rep.get("overall_status", "UNKNOWN")
+                  lines.append(
+                      f"- **Python {ver}:** **{overall}** "
+                      f"(pass={c.get('pass', 0)}, skip={c.get('skip', 0)}, "
+                      f"fail={c.get('fail', 0)}, not_run={c.get('not_run', 0)}) — artifact: {art_link}"
+                  )
+
+          lines.append("")
+          if task_order:
+              lines.append("| Task | Python 3.9 | Python 3.15 |")
+              lines.append("| --- | --- | --- |")
+              for tid in task_order:
+                  s39 = task_statuses[tid].get("3.9", "MISSING")
+                  s315 = task_statuses[tid].get("3.15", "MISSING")
+                  lines.append(f"| `{tid}` | {s39} | {s315} |")
+          else:
+              lines.append("No evidence task table was produced by the `verify` job.")
+
+          comment_file = Path("evidence-comment.md")
+          comment_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+          list_proc = subprocess.run(
+              ["gh", "api", "--paginate", f"repos/{repo}/issues/{pr_number}/comments"],
+              check=True,
+              capture_output=True,
+              text=True,
+          )
+          existing_id = None
+          decoder = json.JSONDecoder()
+          raw = list_proc.stdout
+          pos = 0
+          n = len(raw)
+          while pos < n and existing_id is None:
+              while pos < n and raw[pos].isspace():
+                  pos += 1
+              if pos >= n:
+                  break
+              parsed, pos = decoder.raw_decode(raw, pos)
+              items = parsed if isinstance(parsed, list) else [parsed]
+              for comment in items:
+                  author = (comment.get("user") or {}).get("login")
+                  if author == "github-actions[bot]" and marker in (comment.get("body") or ""):
+                      existing_id = comment["id"]
+                      break
+
+          if existing_id is not None:
+              subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "-X",
+                      "PATCH",
+                      f"repos/{repo}/issues/comments/{existing_id}",
+                      "-F",
+                      f"body=@{comment_file}",
+                  ],
+                  check=True,
+              )
+          else:
+              subprocess.run(
+                  [
+                      "gh",
+                      "api",
+                      "-X",
+                      "POST",
+                      f"repos/{repo}/issues/{pr_number}/comments",
+                      "-F",
+                      f"body=@{comment_file}",
+                  ],
+                  check=True,
+              )
+          PY
