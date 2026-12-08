@@ -890,10 +890,29 @@ def mut_verify_hashes_parsed_changes(src: str) -> str:
 
 
 def mut_verify_anchor_ignored(src: str) -> str:
-    return replace_once(
+    # Rejecting empty `anchors` without --anchor-new (ea7961e) turned a loop-skip alone
+    # into a fail-closed invalid_args error caught at verify_anchor_prefix_ok; bypass
+    # that empty-anchors guard too so the mutant stays fail-open (silently ignoring
+    # existing anchor lines) and exercises audit.verify_anchor_mismatch.
+    src = replace_once(
         src,
         '    for line_no, raw_line in enumerate(raw_lines, start=1):',
         '    for line_no, raw_line in enumerate([], start=1):',
+    )
+    return replace_once(
+        src,
+        '    if not anchors:\n'
+        '        if not anchor_new:\n'
+        '            raise CrmError(\n'
+        '                "invalid_args",\n'
+        '                "Anchor file is empty (pass --anchor-new to initialize it).",\n'
+        '            )',
+        '    if not anchors:\n'
+        '        if False:\n'
+        '            raise CrmError(\n'
+        '                "invalid_args",\n'
+        '                "Anchor file is empty (pass --anchor-new to initialize it).",\n'
+        '            )',
     )
 
 
