@@ -21,9 +21,13 @@ VERIFY_LOOP_PATH = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "scri
 
 REF_DEF_RE = re.compile(r"^\s*\[([^\]]+)\]:\s*(.+?)\s*$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
-FENCE_RE = re.compile(r"^\s*(`{3,}|~{3,})")
+FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
+FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
+LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
 FLAG_TOKEN_RE = re.compile(r"(?<![\w-])--[a-zA-Z0-9][a-zA-Z0-9-]*(?![\w-])")
 SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
+EXIT_CODE_TOKEN_RE = re.compile(r"(?:\breturns|\bor|,)\s+`([^`]+)`")
 
 URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
 DATE_SLASH_RE = re.compile(
@@ -32,12 +36,13 @@ DATE_SLASH_RE = re.compile(
 VERSION_REF_RE = re.compile(r"\b(?:Python|SQLite)\s+\d+(?:\.\d+)*\b", re.IGNORECASE)
 HARDCODED_COUNT_RE = re.compile(
     r"(?:"
-    r"(?<![/\w-])(?<!\d\.)\d+/\d+(?!\.\d)(?![/\w-])"
-    r"|\b\d+(?:/\d+)?\s+(?:[\w,-]+\s+){0,5}mutants\b"
-    r"|\b\d+(?:/\d+)?\s+(?:[\w,-]+\s+){0,4}tests\b(?!/)"
-    r"|\b\d+(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}loop\s+steps\b"
+    r"(?<![/\w-])(?<!\d\.)(?!50/50(?![/\w-]))(?:([2-9]|[1-9]\d+)/\1|[1-9]\d+/[1-9]\d+)(?!\.\d)(?![/\w-])"
+    r"|\b[1-9]\d+\s+of\s+[1-9]\d+\b"
+    r"|\b\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,5}(?:mutants|mutations)\b"
+    r"|\b\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,2}tests\b(?!/)"
+    r"|\b\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}(?:loop|mutation|mutant)\s+(?:steps|checks)\b"
+    r"|\b[1-9]\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}(?:steps|checks)\b"
     r"|\b\d+-step\s+(?:[\w,-]+\s+){0,2}loop\b"
-    r"|\b\d{2,}(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}steps\b"
     r"|\b\d+\s+(?:round-\d+|R\d+)\s*\+\s*\d+\s+(?:round-\d+|R\d+)\b"
     r")",
     re.IGNORECASE,
@@ -65,21 +70,126 @@ def _iter_non_fenced_lines(text: str) -> Iterator[Tuple[int, str]]:
     in_fence = False
     fence_char = ""
     fence_len = 0
+    can_start_indented_code = True
 
     for lineno, line in enumerate(text.splitlines(), start=1):
-        fence_match = FENCE_RE.match(line)
-        if fence_match:
-            marker = fence_match.group(1)
-            if not in_fence:
+        if in_fence:
+            close_match = FENCE_CLOSE_RE.match(line)
+            if close_match:
+                marker = close_match.group(1)
+                if marker[0] == fence_char and len(marker) >= fence_len:
+                    in_fence = False
+                    can_start_indented_code = True
+            continue
+
+        is_indented = line.startswith("    ") or line.startswith("\t")
+        if is_indented and can_start_indented_code:
+            continue
+
+        open_match = FENCE_OPEN_RE.match(line)
+        if open_match:
+            marker, info = open_match.group(1), open_match.group(2)
+            if not (marker[0] == "`" and "`" in info):
                 in_fence = True
                 fence_char = marker[0]
                 fence_len = len(marker)
-            elif marker[0] == fence_char and len(marker) >= fence_len:
-                in_fence = False
+                continue
+
+        if not line.strip():
+            can_start_indented_code = True
+            yield lineno, line
             continue
-        if in_fence:
-            continue
+
+        can_start_indented_code = bool(HEADING_RE.match(line))
         yield lineno, line
+
+
+def _iter_markdown_blocks(text: str) -> Iterator[Tuple[int, str]]:
+    """Yield (start_lineno, joined_text) with soft-wrapped lines joined per block."""
+    buf: List[str] = []
+    start_lineno = 0
+    prev_lineno = -1
+    in_blockquote = False
+
+    for lineno, line in _iter_non_fenced_lines(text):
+        stripped = line.strip()
+        if buf and lineno != prev_lineno + 1:
+            yield start_lineno, " ".join(buf)
+            buf = []
+            in_blockquote = False
+
+        if not stripped:
+            if buf:
+                yield start_lineno, " ".join(buf)
+                buf = []
+                in_blockquote = False
+            prev_lineno = lineno
+            continue
+
+        if (
+            HEADING_RE.match(line)
+            or REF_DEF_RE.match(line)
+            or stripped.startswith("|")
+            or HR_RE.match(line)
+        ):
+            if buf:
+                yield start_lineno, " ".join(buf)
+                buf = []
+                in_blockquote = False
+            yield lineno, line
+            prev_lineno = lineno
+            continue
+
+        is_bq = stripped.startswith(">")
+        if is_bq:
+            bq_text = re.sub(r"^\s*>\s?", "", line).strip()
+            if not bq_text:
+                if buf:
+                    yield start_lineno, " ".join(buf)
+                    buf = []
+                    in_blockquote = False
+                prev_lineno = lineno
+                continue
+            if not buf or not in_blockquote:
+                if buf:
+                    yield start_lineno, " ".join(buf)
+                start_lineno = lineno
+                buf = [bq_text]
+                in_blockquote = True
+            else:
+                buf.append(bq_text)
+            prev_lineno = lineno
+            continue
+
+        if in_blockquote:
+            yield start_lineno, " ".join(buf)
+            buf = []
+            in_blockquote = False
+
+        if LIST_ITEM_RE.match(line):
+            if buf:
+                yield start_lineno, " ".join(buf)
+            start_lineno = lineno
+            buf = [stripped]
+            prev_lineno = lineno
+            continue
+
+        if not buf:
+            start_lineno = lineno
+            buf = [stripped]
+        else:
+            buf.append(stripped)
+        prev_lineno = lineno
+
+    if buf:
+        yield start_lineno, " ".join(buf)
+
+
+def _strip_markdown_inline_formatting(text: str) -> str:
+    cleaned = text.replace("`", "")
+    cleaned = re.sub(r"\*+", "", cleaned)
+    cleaned = re.sub(r"(?<!\w)_+|_+(?!\w)", "", cleaned)
+    return cleaned
 
 
 def _github_slug(heading_text: str) -> str:
@@ -288,7 +398,7 @@ def _find_broken_links_in_text(
     targets: List[Tuple[int, str]] = []
     ref_uses: List[Tuple[int, str]] = []
 
-    for lineno, line in _iter_non_fenced_lines(text):
+    for lineno, line in _iter_markdown_blocks(text):
         ref_match = REF_DEF_RE.match(line)
         if ref_match:
             norm_label = _normalize_ref_label(ref_match.group(1))
@@ -362,13 +472,14 @@ def _find_broken_links_in_text(
 
 def _find_hardcoded_counts(text: str, rel_path: str) -> List[str]:
     violations: List[str] = []
-    for lineno, line in _iter_non_fenced_lines(text):
-        cleaned = URL_RE.sub(" ", line)
+    for lineno, block in _iter_markdown_blocks(text):
+        cleaned = URL_RE.sub(" ", block)
         cleaned = DATE_SLASH_RE.sub(" ", cleaned)
         cleaned = VERSION_REF_RE.sub(" ", cleaned)
+        cleaned = _strip_markdown_inline_formatting(cleaned)
         for m in HARDCODED_COUNT_RE.finditer(cleaned):
             violations.append(
-                f"{rel_path}:{lineno}: hard-coded count '{m.group(0)}' in line: {line.strip()!r}. "
+                f"{rel_path}:{lineno}: hard-coded count '{m.group(0)}' in line: {block.strip()!r}. "
                 f"Remove numeric mutant/step/test counts from {rel_path}."
             )
     return violations
@@ -413,6 +524,21 @@ def _command_tokens_from_cell(cmd_cell: str) -> Tuple[str, ...]:
     return tuple(tokens)
 
 
+def _strip_parentheticals(text: str) -> str:
+    out: List[str] = []
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+            if depth == 1:
+                out.append(" ")
+        elif ch == ")" and depth > 0:
+            depth -= 1
+        elif depth == 0:
+            out.append(ch)
+    return "".join(out)
+
+
 def _extract_exit_code_groups(readme_text: str) -> Dict[int, Set[str]]:
     match = re.search(r"^### JSON envelope and exit codes\s*$", readme_text, re.MULTILINE)
     if not match:
@@ -426,7 +552,10 @@ def _extract_exit_code_groups(readme_text: str) -> Dict[int, Set[str]]:
         if not m:
             continue
         exit_num = int(m.group(1))
-        tokens = set(re.findall(r"`([^`]+)`", m.group(2)))
+        body = _strip_parentheticals(m.group(2))
+        returns_match = re.search(r"\breturns\b", body)
+        tail = body[returns_match.start() :] if returns_match else ""
+        tokens = set(EXIT_CODE_TOKEN_RE.findall(tail))
         groups.setdefault(exit_num, set()).update(tokens)
     return groups
 
@@ -835,23 +964,68 @@ def _extract_verify_loop_invoked_args(script_path: Path) -> List[Tuple[Optional[
     return _extract_verify_loop_invoked_args_from_source(m.group(1), filename=str(script_path))
 
 
-def _extract_flags_from_invocation(
-    inv: Tuple[Optional[str], ...], cmd_tokens: Tuple[str, ...], spec: Any,
-) -> Set[str]:
-    n = len(cmd_tokens)
-    if len(inv) < n or inv[:n] != cmd_tokens:
-        return set()
+def _parse_valid_invocation(
+    inv: Tuple[Optional[str], ...], commands: Dict[Tuple[str, ...], Any],
+) -> Optional[Tuple[Tuple[str, ...], Set[str]]]:
+    """Return (cmd_tokens, driven_flags) if inv is a valid invocation, else None.
+
+    Ignores expected-failure invocations such as unknown subcommands, unknown --tokens
+    (not in spec.flags), -h, duplicate flags, missing flag values, or wrong positional counts.
+    """
+    matches = [k for k in commands if len(inv) >= len(k) and inv[: len(k)] == k]
+    if not matches:
+        return None
+    cmd_tokens = max(matches, key=len)
+    spec = commands[cmd_tokens]
     found: Set[str] = set()
-    idx = n
+    idx = len(cmd_tokens)
+    positional_count = 0
     while idx < len(inv):
         tok = inv[idx]
         if isinstance(tok, str) and tok in spec.flags:
+            if tok in found:
+                return None
             found.add(tok)
             if spec.flags[tok].takes_value:
+                if idx + 1 >= len(inv):
+                    return None
                 idx += 2
                 continue
+        elif isinstance(tok, str) and (tok.startswith("--") or tok == "-h"):
+            return None
+        else:
+            positional_count += 1
         idx += 1
-    return found
+    expected_positional = 1 if spec.positional else 0
+    if positional_count != expected_positional:
+        return None
+    return cmd_tokens, found
+
+
+def _check_verify_loop_coverage(
+    invocations: Sequence[Tuple[Optional[str], ...]],
+    commands: Dict[Tuple[str, ...], Any],
+) -> Tuple[List[str], List[str]]:
+    driven_commands: Set[Tuple[str, ...]] = set()
+    driven_flags_by_cmd: Dict[Tuple[str, ...], Set[str]] = {k: set() for k in commands}
+    for inv in invocations:
+        parsed = _parse_valid_invocation(inv, commands)
+        if parsed is None:
+            continue
+        cmd_tokens, flags = parsed
+        driven_commands.add(cmd_tokens)
+        driven_flags_by_cmd[cmd_tokens].update(flags)
+
+    missing_commands: List[str] = []
+    missing_flags: List[str] = []
+    for cmd_tokens, spec in commands.items():
+        if cmd_tokens not in driven_commands:
+            missing_commands.append(" ".join(cmd_tokens))
+            continue
+        for flag_name in spec.flags:
+            if flag_name not in driven_flags_by_cmd[cmd_tokens]:
+                missing_flags.append(f"{' '.join(cmd_tokens)} {flag_name}")
+    return missing_commands, missing_flags
 
 
 class DocsContractTest(unittest.TestCase):
@@ -899,19 +1073,46 @@ class DocsContractTest(unittest.TestCase):
             good_text = (
                 "See [`SKILL.md`](SKILL.md#limits) and [`SKILL.md`][skill-ref].\n"
                 "Nested label [a [b] c](SKILL.md#limits) and script [crm](crm).\n"
+                "Soft-wrapped [good\n"
+                "link](SKILL.md#limits) and [wrapped\n"
+                "ref][skill-ref].\n"
                 "Ignore inline code `[fake](missing.md)` and ``[`fake2`](missing2.md)`` and `[x][nope]`.\n"
                 "```md\n"
+                "```sh\n"
                 "[`fenced`](missing3.md#bad)\n"
                 "[fenced-ref]: missing4.md\n"
                 "[x][fenced-undef]\n"
                 "```\n\n"
+                "    [indented-code](missing-indented.md)\n"
+                "    [indented-ref][missing-indented-ref]\n\n"
                 "[skill-ref]: SKILL.md#limits\n"
             )
             self.assertEqual(
                 _find_broken_links_in_text(doc, good_text, repo_root=root),
                 [],
-                "Good code-label, nested-bracket, non-anchor script, and reference-style links should pass",
+                "Good code-label, nested-bracket, wrapped, fenced, indented, and reference-style links should pass",
             )
+
+            bad_wrapped_text = "See [a broken\nwrapped link](missing-wrapped.md) for details.\n"
+            bad_wrapped_failures = _find_broken_links_in_text(doc, bad_wrapped_text, repo_root=root)
+            self.assertEqual(len(bad_wrapped_failures), 1, f"Expected 1 wrapped-link failure, got {bad_wrapped_failures}")
+            self.assertIn("missing-wrapped.md", bad_wrapped_failures[0])
+
+            bad_wrapped_ref_text = "See [broken\nwrapped ref][undef-wrapped] for details.\n"
+            bad_wrapped_ref_failures = _find_broken_links_in_text(doc, bad_wrapped_ref_text, repo_root=root)
+            self.assertEqual(len(bad_wrapped_ref_failures), 1, f"Expected 1 wrapped-ref failure, got {bad_wrapped_ref_failures}")
+            self.assertIn("[undef-wrapped]", bad_wrapped_ref_failures[0])
+
+            bad_after_nested_fence = (
+                "```md\n"
+                "```sh\n"
+                "[still-fenced](ignored.md)\n"
+                "```\n\n"
+                "Outside [broken](after-fence.md).\n"
+            )
+            bad_after_fence_failures = _find_broken_links_in_text(doc, bad_after_nested_fence, repo_root=root)
+            self.assertEqual(len(bad_after_fence_failures), 1, f"Expected 1 post-fence failure, got {bad_after_fence_failures}")
+            self.assertIn("after-fence.md", bad_after_fence_failures[0])
 
             bad_path_text = "See [`SKILL.md`](does-not-exist.md) for details.\n"
             bad_path_failures = _find_broken_links_in_text(doc, bad_path_text, repo_root=root)
@@ -990,6 +1191,19 @@ class DocsContractTest(unittest.TestCase):
             f"Expected unknown error-code failure, got {code_problems}",
         )
 
+        # Prose identifiers (like anchor `db_id` or parenthetical mentions) must not fail as error codes.
+        prose_mention_readme = readme_text.replace(
+            "when chain or anchor verification fails",
+            "when chain or anchor verification fails (unlike `invalid_args` or `some_field`)",
+            1,
+        )
+        self.assertNotEqual(prose_mention_readme, readme_text)
+        self.assertEqual(
+            _check_readme_contract(prose_mention_readme, crm.COMMANDS, crm.ERROR_EXIT_CODES),
+            [],
+            "Parenthetical prose mentions in exit-code bullets should not trigger false positives",
+        )
+
     def test_verify_loop_drives_every_command(self) -> None:
         crm = _load_crm_module()
         invocations = _extract_verify_loop_invoked_args(VERIFY_LOOP_PATH)
@@ -999,20 +1213,7 @@ class DocsContractTest(unittest.TestCase):
             "Check that verify-loop.sh invokes commands via run_crm.",
         )
 
-        missing_commands: List[str] = []
-        missing_flags: List[str] = []
-        for cmd_tokens, spec in crm.COMMANDS.items():
-            n = len(cmd_tokens)
-            cmd_invocations = [inv for inv in invocations if len(inv) >= n and inv[:n] == cmd_tokens]
-            if not cmd_invocations:
-                missing_commands.append(" ".join(cmd_tokens))
-                continue
-            driven_flags: Set[str] = set()
-            for inv in cmd_invocations:
-                driven_flags.update(_extract_flags_from_invocation(inv, cmd_tokens, spec))
-            for flag_name in spec.flags:
-                if flag_name not in driven_flags:
-                    missing_flags.append(f"{' '.join(cmd_tokens)} {flag_name}")
+        missing_commands, missing_flags = _check_verify_loop_coverage(invocations, crm.COMMANDS)
 
         if missing_commands or missing_flags:
             display_path = (
@@ -1032,6 +1233,16 @@ class DocsContractTest(unittest.TestCase):
                     + ", ".join(missing_flags)
                 )
             self.fail("\n".join(parts))
+
+    def test_verify_loop_coverage_ignores_expected_failure_invocations(self) -> None:
+        crm = _load_crm_module()
+        invocations = _extract_verify_loop_invoked_args(VERIFY_LOOP_PATH)
+        # Drop all real backup invocations and leave only an invalid-flag expected failure.
+        only_bad_backup = [inv for inv in invocations if not inv or inv[0] != "backup"]
+        only_bad_backup.append(("backup", "--out", "/tmp/x.db", "--actor", "x"))
+        only_bad_backup.append(("contact", "delete", "1"))
+        missing_commands, _missing_flags = _check_verify_loop_coverage(only_bad_backup, crm.COMMANDS)
+        self.assertIn("backup", missing_commands)
 
     def test_verify_loop_extractor_handles_argv_keyword_loops_and_ignores_dead_branches(self) -> None:
         sample = (
@@ -1099,6 +1310,14 @@ class DocsContractTest(unittest.TestCase):
             "65 steps",
             "412 unit tests",
             "65-step loop",
+            "all 102 mutations are caught",
+            "`102` targeted mutants",
+            "**102** mutants",
+            "102 mutation checks",
+            "65 loop checks",
+            "catches 102 of 102",
+            "102 targeted\nmutants",
+            "400+ tests",
         ]
         for phrase in positive_cases:
             matches = _find_hardcoded_counts(f"Prose with {phrase} here.\n", "<positive>")
@@ -1111,6 +1330,12 @@ class DocsContractTest(unittest.TestCase):
             "See https://example.com/runs/102/102 for details.\n",
             "Updated on 2026/12/08 and 12/08/2026 (2026/12).\n",
             "Uses 200x concurrent-write consistency stress test.\n",
+            "We split 50/50 between read and write paths.\n",
+            "The service runs 24/7 in production.\n",
+            "Check exit codes 0/1 in the wrapper.\n",
+            "Wait 5 seconds before running tests.\n",
+            "Run chmod 600 the copy before the tests.\n",
+            "Creates files with `0600`/`0700` permissions.\n",
             "```sh\nRan 412 tests in 1.234s\n102/102\n```\n",
             "~~~\n102 targeted mutants\n~~~\n",
         ]
