@@ -2799,7 +2799,7 @@ class CrmCliTest(unittest.TestCase):
         )
         self.assertEqual(anchor_rw.read_text(encoding="utf-8"), base_anchor_text)
 
-        # 8. Trigger dropped and not recreated -> damaged -> db_error (D3).
+        # 8. Trigger dropped and not recreated -> damaged -> db_error.
         db_dmg = copy_db("dropped_trigger")
         conn = sqlite3.connect(db_dmg)
         conn.execute("DROP TRIGGER audit_entries_no_update")
@@ -2988,7 +2988,7 @@ class CrmCliTest(unittest.TestCase):
         )
         self.assertEqual(pref_anchor.read_text(encoding="utf-8"), f"{db_id}:3:{h3}:1:0\n")
 
-        # Round 6 invariant: repairing an old bad row at <= N cannot absorb a new break after N.
+        # Invariant: repairing an old bad row at <= N cannot absorb a new break after N.
         db_r6 = str(Path(self.tmpdir.name) / "round6.db")
         code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_r6})
         self.assertEqual(code, 0)

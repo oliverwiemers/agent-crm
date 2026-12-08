@@ -9,7 +9,7 @@ import re
 import sys
 import tempfile
 from types import ModuleType
-from typing import Any, Dict, Iterator, List, Optional, Sequence, Set, Tuple
+from typing import Any, Dict, FrozenSet, Iterator, List, Optional, Sequence, Set, Tuple
 import unittest
 from urllib.parse import unquote
 
@@ -18,35 +18,88 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 README_PATH = REPO_ROOT / "README.md"
 CRM_PATH = REPO_ROOT / "crm"
 VERIFY_LOOP_PATH = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "scripts" / "verify-loop.sh"
+MUTATION_CHECK_PATH = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "scripts" / "mutation-check.sh"
 
 REF_DEF_RE = re.compile(r"^\s*\[([^\]]+)\]:\s*(.+?)\s*$")
 HEADING_RE = re.compile(r"^(#{1,6})\s+(.+?)\s*#*\s*$")
 FENCE_OPEN_RE = re.compile(r"^\s*(`{3,}|~{3,})(.*)$")
 FENCE_CLOSE_RE = re.compile(r"^\s*(`{3,}|~{3,})\s*$")
-LIST_ITEM_RE = re.compile(r"^\s*(?:[-*+]|\d+\.)\s+")
+LIST_ITEM_RE = re.compile(r"^(\s*)(?:[-*+]|\d+[.)])(\s+)")
 HR_RE = re.compile(r"^\s*([-*_])(?:\s*\1){2,}\s*$")
 FLAG_TOKEN_RE = re.compile(r"(?<![\w-])--[a-zA-Z0-9][a-zA-Z0-9-]*(?![\w-])")
+FLAG_VALUE_NUM_RE = re.compile(r"(?<![\w-])--[a-zA-Z0-9][a-zA-Z0-9-]*\s+\d+\b")
 SNAKE_CASE_RE = re.compile(r"^[a-z][a-z0-9]*(?:_[a-z0-9]+)+$")
-EXIT_CODE_TOKEN_RE = re.compile(r"(?:\breturns|\bor|,)\s+`([^`]+)`")
+BACKTICK_TOKEN_RE = re.compile(r"`([^`]+)`")
 
 URL_RE = re.compile(r"https?://[^\s)>\]\"']+")
 DATE_SLASH_RE = re.compile(
     r"\b(?:\d{1,4}/\d{1,2}/\d{1,4}|(?:19|20)\d{2}/\d{1,2}|\d{1,2}/(?:19|20)\d{2})\b"
 )
 VERSION_REF_RE = re.compile(r"\b(?:Python|SQLite)\s+\d+(?:\.\d+)*\b", re.IGNORECASE)
+_COUNT_MODIFIER_RE = (
+    r"(?:unit|integration|regression|contract|targeted|loop|mutation|mutant|"
+    r"black-box|end-to-end|e2e|smoke|cli|doc|docs|skill|verification|verify|"
+    r"safety|guard|path-guard|total|new|existing|automated|passing|failing|"
+    r"distinct|named|r\d+|round-\d+)"
+)
 HARDCODED_COUNT_RE = re.compile(
     r"(?:"
     r"(?<![/\w-])(?<!\d\.)(?!50/50(?![/\w-]))(?:([2-9]|[1-9]\d+)/\1|[1-9]\d+/[1-9]\d+)(?!\.\d)(?![/\w-])"
     r"|\b[1-9]\d+\s+of\s+[1-9]\d+\b"
     r"|\b\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,5}(?:mutants|mutations)\b"
-    r"|\b\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,2}tests\b(?!/)"
-    r"|\b\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}(?:loop|mutation|mutant)\s+(?:steps|checks)\b"
-    r"|\b[1-9]\d+\+?(?:/\d+)?\s+(?:[\w,-]+\s+){0,3}(?:steps|checks)\b"
+    r"|\b\d+-mutants?\b"
+    r"|\b(?:mutants|mutations|steps|tests|checks|assertions)\s*[:(]\s*\d+\b"
+    r"|\b(?:mutant|mutation|step|test|check|assertion)\s+count\s*(?:is|=|:|of)?\s*\d+\b"
+    r"|\b[1-9]\d+\s+(?:are|were)\s+caught\b"
+    r"|\b[1-9]\d*\+?(?:/\d+)?\s+(?:" + _COUNT_MODIFIER_RE + r"\s+){0,2}(?:tests|checks|steps|assertions)\b(?!/)"
     r"|\b\d+-step\s+(?:[\w,-]+\s+){0,2}loop\b"
     r"|\b\d+\s+(?:round-\d+|R\d+)\s*\+\s*\d+\s+(?:round-\d+|R\d+)\b"
     r")",
     re.IGNORECASE,
 )
+
+# Recorded verify-loop.sh steps that intentionally lack a dedicated mutant entry in
+# mutation-check.sh (e.g. setup/happy-path/harness steps whose regressions fail an
+# earlier or adjacent step, or host-isolation checks). Removing a mutant for any
+# other step or adding a new loop step without a mutant fails the coverage test.
+STEPS_WITHOUT_DEDICATED_MUTANT: FrozenSet[str] = frozenset({
+    "audit.append_only.after_reset",
+    "audit.by_exact",
+    "audit.limit",
+    "audit.verify_anchor_foreign_db",
+    "audit.verify_clean",
+    "audit.verify_delete_middle",
+    "backup.real_outside",
+    "backup.refuse_dangling_symlink",
+    "backup.restore_write",
+    "contact.list.limit",
+    "contact.show.after_close",
+    "expect_mode.on_create",
+    "followup.add",
+    "followup.add.tiebreak",
+    "guard.missing_actor",
+    "guard.not_found_contact",
+    "guard.not_found_show",
+    "init.non_crm_file",
+    "init.parent_dirs",
+    "init.zero_byte",
+    "isolation.working_tree",
+    "legacy.reset_rebuilds",
+    "note.add.default",
+    "preinit.db_error_over_not_found",
+    "preinit.help_long",
+    "preinit.unknown_command",
+    "real.copied_into_data_refused",
+    "real.init_over_demo_refused",
+    "real.missing_or_relative_env_refused",
+    "real.reset_refused",
+    "real.zero_byte_refused",
+    "reset.execute",
+    "reset.guard_abbreviated_yes",
+    "reset.guard_db_intact",
+    "reset.guard_missing_actor",
+    "status.damaged_kind",
+})
 
 
 def _load_crm_module(crm_path: Optional[Path] = None) -> ModuleType:
@@ -66,11 +119,24 @@ def _load_crm_module(crm_path: Optional[Path] = None) -> ModuleType:
     return mod
 
 
+def _leading_indent(line: str) -> int:
+    col = 0
+    for ch in line:
+        if ch == " ":
+            col += 1
+        elif ch == "\t":
+            col += 4 - (col % 4)
+        else:
+            break
+    return col
+
+
 def _iter_non_fenced_lines(text: str) -> Iterator[Tuple[int, str]]:
     in_fence = False
     fence_char = ""
     fence_len = 0
     can_start_indented_code = True
+    list_indents: List[int] = []
 
     for lineno, line in enumerate(text.splitlines(), start=1):
         if in_fence:
@@ -82,9 +148,18 @@ def _iter_non_fenced_lines(text: str) -> Iterator[Tuple[int, str]]:
                     can_start_indented_code = True
             continue
 
-        is_indented = line.startswith("    ") or line.startswith("\t")
-        if is_indented and can_start_indented_code:
+        if not line.strip():
+            can_start_indented_code = True
+            yield lineno, line
             continue
+
+        indent = _leading_indent(line)
+        code_threshold = (list_indents[-1] + 4) if list_indents else 4
+        if can_start_indented_code and indent >= code_threshold:
+            continue
+
+        while list_indents and indent < list_indents[-1]:
+            list_indents.pop()
 
         open_match = FENCE_OPEN_RE.match(line)
         if open_match:
@@ -95,10 +170,13 @@ def _iter_non_fenced_lines(text: str) -> Iterator[Tuple[int, str]]:
                 fence_len = len(marker)
                 continue
 
-        if not line.strip():
-            can_start_indented_code = True
-            yield lineno, line
-            continue
+        list_match = LIST_ITEM_RE.match(line)
+        if list_match:
+            content_indent = _leading_indent(list_match.group(0)) + len(list_match.group(0).lstrip(" \t"))
+            if not list_indents or content_indent > list_indents[-1]:
+                list_indents.append(content_indent)
+            else:
+                list_indents[-1] = content_indent
 
         can_start_indented_code = bool(HEADING_RE.match(line))
         yield lineno, line
@@ -390,6 +468,12 @@ def _find_broken_links_in_text(
     repo_root: Path = REPO_ROOT,
     heading_cache: Optional[Dict[Path, Set[str]]] = None,
 ) -> List[str]:
+    """Find broken relative markdown links, reference links, and heading anchors.
+
+    Tracks list-item indentation so 4-space list-continuation paragraphs are checked
+    rather than skipped as indented code blocks. Raw HTML links (e.g. ``<a href>``)
+    and bare empty ``#`` anchors are not checked.
+    """
     cache = {} if heading_cache is None else heading_cache
     failures: List[str] = []
     rel_src = md_path.relative_to(repo_root) if repo_root in md_path.parents or md_path == repo_root else md_path
@@ -477,6 +561,7 @@ def _find_hardcoded_counts(text: str, rel_path: str) -> List[str]:
         cleaned = DATE_SLASH_RE.sub(" ", cleaned)
         cleaned = VERSION_REF_RE.sub(" ", cleaned)
         cleaned = _strip_markdown_inline_formatting(cleaned)
+        cleaned = FLAG_VALUE_NUM_RE.sub(" ", cleaned)
         for m in HARDCODED_COUNT_RE.finditer(cleaned):
             violations.append(
                 f"{rel_path}:{lineno}: hard-coded count '{m.group(0)}' in line: {block.strip()!r}. "
@@ -539,6 +624,25 @@ def _strip_parentheticals(text: str) -> str:
     return "".join(out)
 
 
+def _extract_crm_json_field_names(crm_path: Path = CRM_PATH) -> Set[str]:
+    """Extract snake_case JSON output field names from dict literals inside crm functions."""
+    tree = ast.parse(crm_path.read_text(encoding="utf-8"), filename=str(crm_path))
+    fields: Set[str] = set()
+    for node in tree.body:
+        if not isinstance(node, ast.FunctionDef):
+            continue
+        for sub in ast.walk(node):
+            if isinstance(sub, ast.Dict):
+                for key in sub.keys:
+                    if (
+                        isinstance(key, ast.Constant)
+                        and isinstance(key.value, str)
+                        and SNAKE_CASE_RE.match(key.value)
+                    ):
+                        fields.add(key.value)
+    return fields
+
+
 def _extract_exit_code_groups(readme_text: str) -> Dict[int, Set[str]]:
     match = re.search(r"^### JSON envelope and exit codes\s*$", readme_text, re.MULTILINE)
     if not match:
@@ -553,9 +657,7 @@ def _extract_exit_code_groups(readme_text: str) -> Dict[int, Set[str]]:
             continue
         exit_num = int(m.group(1))
         body = _strip_parentheticals(m.group(2))
-        returns_match = re.search(r"\breturns\b", body)
-        tail = body[returns_match.start() :] if returns_match else ""
-        tokens = set(EXIT_CODE_TOKEN_RE.findall(tail))
+        tokens = set(BACKTICK_TOKEN_RE.findall(body))
         groups.setdefault(exit_num, set()).update(tokens)
     return groups
 
@@ -564,11 +666,16 @@ def _check_readme_contract(
     readme_text: str,
     commands: Dict[Tuple[str, ...], Any],
     error_exit_codes: Dict[str, int],
+    known_field_names: Optional[Set[str]] = None,
 ) -> List[str]:
     """Check README command names, flag names (both directions), and error-code exit groups.
 
-    Flag defaults and numeric ranges (e.g. default 20, 1 to 500) are not checked here.
+    Flag defaults, numeric ranges (e.g. default 20, 1 to 500), and positional
+    argument placeholders (e.g. <id>) are not checked here.
     """
+    allowed_fields = (
+        _extract_crm_json_field_names() if known_field_names is None else set(known_field_names)
+    ) - set(error_exit_codes.keys())
     problems: List[str] = []
     rows = _extract_command_reference_rows(readme_text)
     if not rows:
@@ -659,7 +766,11 @@ def _check_readme_contract(
                     wrong_group.append(f"{code} listed under exit {other_exit} (crm uses {expected_exit})")
         for exit_num, tokens in sorted(exit_groups.items()):
             for token in sorted(tokens):
-                if SNAKE_CASE_RE.match(token) and token not in error_exit_codes:
+                if (
+                    SNAKE_CASE_RE.match(token)
+                    and token not in error_exit_codes
+                    and token not in allowed_fields
+                ):
                     unknown_codes.append(f"{token} (under exit {exit_num})")
         if missing_in_group:
             problems.append(
@@ -967,10 +1078,13 @@ def _extract_verify_loop_invoked_args(script_path: Path) -> List[Tuple[Optional[
 def _parse_valid_invocation(
     inv: Tuple[Optional[str], ...], commands: Dict[Tuple[str, ...], Any],
 ) -> Optional[Tuple[Tuple[str, ...], Set[str]]]:
-    """Return (cmd_tokens, driven_flags) if inv is a valid invocation, else None.
+    """Return (cmd_tokens, driven_flags) if inv has a valid argv shape, else None.
 
-    Ignores expected-failure invocations such as unknown subcommands, unknown --tokens
-    (not in spec.flags), -h, duplicate flags, missing flag values, or wrong positional counts.
+    Checks argv syntax only: ignores unknown subcommands, unknown --tokens (not in
+    spec.flags), -h, duplicate flags, missing flag values, and wrong positional counts.
+    Limit: runtime/semantic expected-failure invocations with a valid argv shape
+    (e.g. --limit 0, --limit 501, or backup --out /existing) are still counted as driven
+    because this static check does not inspect whether the caller asserts exit code 0.
     """
     matches = [k for k in commands if len(inv) >= len(k) and inv[: len(k)] == k]
     if not matches:
@@ -1026,6 +1140,179 @@ def _check_verify_loop_coverage(
             if flag_name not in driven_flags_by_cmd[cmd_tokens]:
                 missing_flags.append(f"{' '.join(cmd_tokens)} {flag_name}")
     return missing_commands, missing_flags
+
+
+def _extract_verify_loop_step_names_from_source(
+    source: str, filename: str = "<verify-loop>",
+) -> List[str]:
+    tree = ast.parse(source, filename=filename)
+    main_try: Optional[ast.Try] = None
+    for stmt in tree.body:
+        if isinstance(stmt, ast.Try):
+            if any(
+                isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "record_step"
+                for s in stmt.body
+                for n in _iter_live_nodes(s)
+            ):
+                main_try = stmt
+                break
+    if main_try is None:
+        return []
+
+    steps: List[str] = []
+    cur_step: Optional[str] = None
+    has_live_record = False
+    for stmt in main_try.body:
+        new_step: Optional[str] = None
+        if isinstance(stmt, ast.Assign):
+            for target in stmt.targets:
+                if (
+                    isinstance(target, ast.Tuple)
+                    and target.elts
+                    and isinstance(target.elts[0], ast.Name)
+                    and target.elts[0].id == "current_step"
+                    and isinstance(stmt.value, ast.Tuple)
+                    and stmt.value.elts
+                    and isinstance(stmt.value.elts[0], ast.Constant)
+                    and isinstance(stmt.value.elts[0].value, str)
+                ):
+                    new_step = stmt.value.elts[0].value
+                elif (
+                    isinstance(target, ast.Name)
+                    and target.id == "current_step"
+                    and isinstance(stmt.value, ast.Constant)
+                    and isinstance(stmt.value.value, str)
+                ):
+                    new_step = stmt.value.value
+        if new_step is not None:
+            if cur_step is not None and has_live_record:
+                steps.append(cur_step)
+            cur_step = new_step
+            has_live_record = False
+        if any(
+            isinstance(n, ast.Call) and isinstance(n.func, ast.Name) and n.func.id == "record_step"
+            for n in _iter_live_nodes(stmt)
+        ):
+            has_live_record = True
+    if cur_step is not None and has_live_record:
+        steps.append(cur_step)
+    return steps
+
+
+def _extract_verify_loop_step_names(script_path: Path = VERIFY_LOOP_PATH) -> List[str]:
+    text = script_path.read_text(encoding="utf-8")
+    m = re.search(r"<<'PY'\s*&\n(.*?)\nPY\n", text, re.DOTALL)
+    if not m:
+        raise AssertionError(f"Could not find embedded Python heredoc (<<'PY') in {script_path}")
+    return _extract_verify_loop_step_names_from_source(m.group(1), filename=str(script_path))
+
+
+def _extract_mutation_check_mutants_from_source(
+    source: str, filename: str = "<mutation-check>",
+) -> Tuple[List[Tuple[str, str, str, str]], Set[str]]:
+    tree = ast.parse(source, filename=filename)
+    defined_funcs = {
+        node.name for node in tree.body if isinstance(node, ast.FunctionDef)
+    }
+    mutants: List[Tuple[str, str, str, str]] = []
+    for node in tree.body:
+        target_name: Optional[str] = None
+        value_node: Optional[ast.AST] = None
+        if isinstance(node, ast.AnnAssign) and isinstance(node.target, ast.Name):
+            target_name = node.target.id
+            value_node = node.value
+        elif isinstance(node, ast.Assign) and len(node.targets) == 1 and isinstance(node.targets[0], ast.Name):
+            target_name = node.targets[0].id
+            value_node = node.value
+        if target_name != "MUTANTS" or not isinstance(value_node, (ast.List, ast.Tuple)):
+            continue
+        for elt in value_node.elts:
+            if not isinstance(elt, (ast.Tuple, ast.List)) or len(elt.elts) != 4:
+                raise AssertionError(f"Unexpected MUTANTS entry in {filename}: {ast.dump(elt)}")
+            g_node, n_node, s_node, f_node = elt.elts
+            if not (
+                isinstance(g_node, ast.Constant)
+                and isinstance(g_node.value, str)
+                and isinstance(n_node, ast.Constant)
+                and isinstance(n_node.value, str)
+                and isinstance(s_node, ast.Constant)
+                and isinstance(s_node.value, str)
+                and isinstance(f_node, ast.Name)
+            ):
+                raise AssertionError(f"Non-literal MUTANTS entry in {filename}: {ast.dump(elt)}")
+            mutants.append((g_node.value, n_node.value, s_node.value, f_node.id))
+        break
+    return mutants, defined_funcs
+
+
+def _extract_mutation_check_mutants(
+    script_path: Path = MUTATION_CHECK_PATH,
+) -> Tuple[List[Tuple[str, str, str, str]], Set[str]]:
+    text = script_path.read_text(encoding="utf-8")
+    m = re.search(r"<<'PY'\n(.*?)\nPY\n", text, re.DOTALL)
+    if not m:
+        raise AssertionError(f"Could not find embedded Python heredoc (<<'PY') in {script_path}")
+    return _extract_mutation_check_mutants_from_source(m.group(1), filename=str(script_path))
+
+
+def _check_mutant_step_coverage(
+    loop_steps: Sequence[str],
+    mutants: Sequence[Tuple[str, str, str, str]],
+    defined_funcs: Set[str],
+    allowlist: FrozenSet[str] = STEPS_WITHOUT_DEDICATED_MUTANT,
+) -> List[str]:
+    problems: List[str] = []
+    loop_set = set(loop_steps)
+    seen_names: Set[str] = set()
+    dup_names: List[str] = []
+    missing_funcs: List[str] = []
+    unknown_steps: List[str] = []
+    covered_steps: Set[str] = set()
+
+    for _group, name, expected_step, func_name in mutants:
+        if name in seen_names:
+            dup_names.append(name)
+        seen_names.add(name)
+        if func_name not in defined_funcs:
+            missing_funcs.append(f"{name} -> {func_name}")
+        if expected_step not in loop_set:
+            unknown_steps.append(f"{name} -> {expected_step}")
+        covered_steps.add(expected_step)
+
+    if not mutants:
+        problems.append("MUTANTS table in mutation-check.sh is empty.")
+    if dup_names:
+        problems.append("Duplicate mutant names in MUTANTS: " + ", ".join(sorted(dup_names)))
+    if missing_funcs:
+        problems.append("Mutators referenced in MUTANTS not defined: " + ", ".join(sorted(missing_funcs)))
+    if unknown_steps:
+        problems.append(
+            "Mutants targeting non-existent verify-loop.sh steps: " + ", ".join(sorted(unknown_steps))
+        )
+
+    uncovered_steps = sorted(loop_set - covered_steps - set(allowlist))
+    if uncovered_steps:
+        problems.append(
+            "verify-loop.sh steps missing any mutant in mutation-check.sh: "
+            + ", ".join(uncovered_steps)
+            + ". Add a mutant for each step (or document why it lacks one in STEPS_WITHOUT_DEDICATED_MUTANT)."
+        )
+
+    stale_allowlist_missing = sorted(set(allowlist) - loop_set)
+    if stale_allowlist_missing:
+        problems.append(
+            "STEPS_WITHOUT_DEDICATED_MUTANT contains steps not in verify-loop.sh: "
+            + ", ".join(stale_allowlist_missing)
+        )
+
+    stale_allowlist_covered = sorted(set(allowlist) & covered_steps)
+    if stale_allowlist_covered:
+        problems.append(
+            "STEPS_WITHOUT_DEDICATED_MUTANT contains steps that now have mutants: "
+            + ", ".join(stale_allowlist_covered)
+        )
+
+    return problems
 
 
 class DocsContractTest(unittest.TestCase):
@@ -1155,6 +1442,36 @@ class DocsContractTest(unittest.TestCase):
             self.assertTrue(any("missing-ref.md" in f for f in bad_ref_failures))
             self.assertTrue(any("#wrong-anchor" in f for f in bad_ref_failures))
 
+            bad_list_cont_text = "- item\n\n    See [x](missing-list-cont.md).\n"
+            bad_list_cont_failures = _find_broken_links_in_text(doc, bad_list_cont_text, repo_root=root)
+            self.assertEqual(
+                len(bad_list_cont_failures),
+                1,
+                f"Expected 1 list-continuation failure, got {bad_list_cont_failures}",
+            )
+            self.assertIn("missing-list-cont.md", bad_list_cont_failures[0])
+
+            bad_ordered_cont_text = "1. item\n\n    See [y](missing-ordered-cont.md).\n"
+            bad_ordered_cont_failures = _find_broken_links_in_text(doc, bad_ordered_cont_text, repo_root=root)
+            self.assertEqual(
+                len(bad_ordered_cont_failures),
+                1,
+                f"Expected 1 ordered list-continuation failure, got {bad_ordered_cont_failures}",
+            )
+            self.assertIn("missing-ordered-cont.md", bad_ordered_cont_failures[0])
+
+            good_indented_after_list = (
+                "- item\n\n"
+                "      [indented-code-in-list](ignored-in-list.md)\n\n"
+                "Normal paragraph.\n\n"
+                "    [indented-after-list](ignored-after-list.md)\n"
+            )
+            self.assertEqual(
+                _find_broken_links_in_text(doc, good_indented_after_list, repo_root=root),
+                [],
+                "True indented code blocks inside or after lists should remain ignored",
+            )
+
     def test_readme_documents_all_commands_and_error_codes(self) -> None:
         crm = _load_crm_module()
         readme_text = README_PATH.read_text(encoding="utf-8")
@@ -1179,19 +1496,44 @@ class DocsContractTest(unittest.TestCase):
         )
 
         exit_bullet_marker = "- Exit code `2` returns `invalid_args`"
-        bogus_code_readme = readme_text.replace(
-            exit_bullet_marker,
+        for bad_clause in (
             "- Exit code `2` returns `invalid_args`, `ghost_code`",
-            1,
-        )
-        self.assertNotEqual(bogus_code_readme, readme_text)
-        code_problems = _check_readme_contract(bogus_code_readme, crm.COMMANDS, crm.ERROR_EXIT_CODES)
-        self.assertTrue(
-            any("ghost_code" in p for p in code_problems),
-            f"Expected unknown error-code failure, got {code_problems}",
+            "- Exit code `2` returns `invalid_args` and `ghost_code`",
+            "- Exit code `2` returns `invalid_args` as well as `ghost_code`",
+        ):
+            bogus_code_readme = readme_text.replace(exit_bullet_marker, bad_clause, 1)
+            self.assertNotEqual(bogus_code_readme, readme_text)
+            code_problems = _check_readme_contract(bogus_code_readme, crm.COMMANDS, crm.ERROR_EXIT_CODES)
+            self.assertTrue(
+                any("ghost_code" in p for p in code_problems),
+                f"Expected unknown error-code failure for {bad_clause!r}, got {code_problems}",
+            )
+
+        # Known JSON output fields (like anchor `db_id`) in non-parenthetical exit-bullet text pass.
+        exit1_db_id_marker = "or anchor `db_id` / real anchor-path check fails"
+        self.assertIn(exit1_db_id_marker, readme_text)
+        self.assertEqual(
+            _check_readme_contract(readme_text, crm.COMMANDS, crm.ERROR_EXIT_CODES),
+            [],
+            "README with non-parenthetical known field `db_id` in exit-code bullet should pass",
         )
 
-        # Prose identifiers (like anchor `db_id` or parenthetical mentions) must not fail as error codes.
+        # Unknown non-parenthetical snake_case tokens fail even outside returns/or/comma clauses.
+        bogus_prose_token_readme = readme_text.replace(
+            exit1_db_id_marker,
+            "or anchor `db_id` / `bogus_field` check fails",
+            1,
+        )
+        self.assertNotEqual(bogus_prose_token_readme, readme_text)
+        bogus_prose_problems = _check_readme_contract(
+            bogus_prose_token_readme, crm.COMMANDS, crm.ERROR_EXIT_CODES
+        )
+        self.assertTrue(
+            any("bogus_field" in p for p in bogus_prose_problems),
+            f"Expected unknown non-parenthetical snake_case token failure, got {bogus_prose_problems}",
+        )
+
+        # Parenthetical mentions must not fail as error codes.
         prose_mention_readme = readme_text.replace(
             "when chain or anchor verification fails",
             "when chain or anchor verification fails (unlike `invalid_args` or `some_field`)",
@@ -1234,7 +1576,12 @@ class DocsContractTest(unittest.TestCase):
                 )
             self.fail("\n".join(parts))
 
-    def test_verify_loop_coverage_ignores_expected_failure_invocations(self) -> None:
+    def test_verify_loop_coverage_ignores_invalid_argv_shape_invocations(self) -> None:
+        """Syntactic argv-shape failures (unknown flags/subcommands) do not count as driven.
+
+        Note: runtime/semantic expected failures that use a valid argv shape (such as
+        --limit 0 or backup --out /existing) are not filtered out by this static check.
+        """
         crm = _load_crm_module()
         invocations = _extract_verify_loop_invoked_args(VERIFY_LOOP_PATH)
         # Drop all real backup invocations and leave only an invalid-flag expected failure.
@@ -1243,6 +1590,35 @@ class DocsContractTest(unittest.TestCase):
         only_bad_backup.append(("contact", "delete", "1"))
         missing_commands, _missing_flags = _check_verify_loop_coverage(only_bad_backup, crm.COMMANDS)
         self.assertIn("backup", missing_commands)
+
+    def test_mutation_check_covers_verify_loop_steps(self) -> None:
+        loop_steps = _extract_verify_loop_step_names(VERIFY_LOOP_PATH)
+        self.assertTrue(loop_steps, f"No recorded steps found in {VERIFY_LOOP_PATH}")
+        mutants, defined_funcs = _extract_mutation_check_mutants(MUTATION_CHECK_PATH)
+        problems = _check_mutant_step_coverage(loop_steps, mutants, defined_funcs)
+        if problems:
+            self.fail("\n".join(problems))
+
+    def test_mutant_step_coverage_rejects_deleted_mutant_and_stale_step(self) -> None:
+        loop_steps = _extract_verify_loop_step_names(VERIFY_LOOP_PATH)
+        mutants, defined_funcs = _extract_mutation_check_mutants(MUTATION_CHECK_PATH)
+
+        # Deleting the sole mutant for a covered step must fail.
+        without_status_demo = [m for m in mutants if m[2] != "status.demo"]
+        self.assertLess(len(without_status_demo), len(mutants))
+        deleted_problems = _check_mutant_step_coverage(loop_steps, without_status_demo, defined_funcs)
+        self.assertTrue(
+            any("status.demo" in p for p in deleted_problems),
+            f"Expected missing-mutant failure for status.demo, got {deleted_problems}",
+        )
+
+        # Pointing a mutant at a non-existent step must fail.
+        with_stale = list(mutants) + [("R1", "fake_mutant", "nonexistent.step", mutants[0][3])]
+        stale_problems = _check_mutant_step_coverage(loop_steps, with_stale, defined_funcs)
+        self.assertTrue(
+            any("nonexistent.step" in p for p in stale_problems),
+            f"Expected stale-step failure, got {stale_problems}",
+        )
 
     def test_verify_loop_extractor_handles_argv_keyword_loops_and_ignores_dead_branches(self) -> None:
         sample = (
@@ -1318,13 +1694,23 @@ class DocsContractTest(unittest.TestCase):
             "catches 102 of 102",
             "102 targeted\nmutants",
             "400+ tests",
+            "a 102-mutant suite",
+            "mutants: 102",
+            "mutants (102)",
+            "mutant count is 102",
+            "102 are caught",
+            "9 steps",
+            "all 9 checks",
+            "65 assertions",
+            "steps: 9",
+            "tests (412)",
+            "checks: 9",
         ]
         for phrase in positive_cases:
             matches = _find_hardcoded_counts(f"Prose with {phrase} here.\n", "<positive>")
             self.assertTrue(matches, f"Expected hard-coded count detector to catch {phrase!r}")
 
         negative_cases = [
-            "Follow these 6 steps to configure your environment.\n",
             "Python 3 tests pass cleanly.\n",
             "See 5 tests/test_crm.py for examples.\n",
             "See https://example.com/runs/102/102 for details.\n",
@@ -1336,6 +1722,11 @@ class DocsContractTest(unittest.TestCase):
             "Wait 5 seconds before running tests.\n",
             "Run chmod 600 the copy before the tests.\n",
             "Creates files with `0600`/`0700` permissions.\n",
+            "Exit code 1 means tests failed.\n",
+            "Returns 2 when tests are skipped.\n",
+            "Wait 10 seconds between checks.\n",
+            "Use --limit 500 checks sparingly.\n",
+            "Set mode 600 before the checks.\n",
             "```sh\nRan 412 tests in 1.234s\n102/102\n```\n",
             "~~~\n102 targeted mutants\n~~~\n",
         ]

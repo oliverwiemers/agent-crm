@@ -2,6 +2,8 @@
 
 Status: implemented (decided 2026-12-07).
 
+Phases referenced in verification scripts and tests: R1 schema v2 (`crm_meta`, `classify`, `status`, transactional `reset`), R2 audit chain (schema v3), R3 `verify-audit`, R4 real mode, R5 `backup`, R6 README checklist.
+
 ## Goal
 
 Turn "demo data only" from a README sentence into an enforced guard, and make the audit trail tamper-evident, so real contacts can enter later without a redesign. Real contacts wait until after the Grok for Builders application; this stage builds the guard and loads no real data.
@@ -25,6 +27,8 @@ Each concern has a single owner, and everything stays in one SQLite file driven 
 - **Transactional reset:** `reset` runs only on absent, `demo`, `legacy_v1`, or older `demo` files in one `BEGIN IMMEDIATE` transaction (drop children first, recreate schema, seed, log `reset`), rather than `os.replace`, because `os.replace` lost concurrent commits in testing.
 - **Online backup:** `backup --out` uses SQLite's online backup API (guarded by a concurrent-write unit test and a WAL-visibility loop check), claims `--out` with `O_CREAT|O_EXCL`, sets `0400`, refuses the source directory (both lexical and resolved parent) and existing destination sidecar names so `-journal`/`-wal`/`-shm` files cannot collide, and reads `head_hash` and `chain_ok` from the destination.
 - **Inspectable failure (`status`):** `status` is exempt from `AGENT_CRM_EXPECT_MODE` and real-mode path refusal and answers for every file kind it can open so callers can inspect `kind`, `path_ok`, and `expect_mode_ok` instead of hitting an opaque refusal.
+
+Every PR that changes DDL bumps the schema version.
 
 ## Shape B (rejected): mode comes from where the file is
 

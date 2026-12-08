@@ -39,7 +39,7 @@ To verify mutant detection after changing `verify-loop.sh` or `crm` (also accept
 
 ## Manual runs
 
-When driving recipes from [`features/README.md`](features/README.md) manually, isolate every run with `mktemp -d` under `/tmp` and fail closed before writing anything.
+When driving recipes from [`features/README.md`](features/README.md) manually, isolate every run with `mktemp -d` under `/tmp` and fail closed before writing anything. Run `cd "$WORK_DIR"` (or `cd "$DB_DIR"` in `AGENT_CRM_DB` mode) before any recipe.
 
 ### Launch
 
@@ -72,7 +72,8 @@ export VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR"
 cp crm demo.json "$WORK_DIR/"
 chmod +x "$WORK_DIR/crm"
 unset AGENT_CRM_DB AGENT_CRM_ACTOR AGENT_CRM_EXPECT_MODE
-(cd "$WORK_DIR" && ./crm init)
+cd "$WORK_DIR" || { return 1 2>/dev/null || exit 1; }
+./crm init
 ```
 
 Alternatively, point `AGENT_CRM_DB` inside a fresh `/tmp` directory created with `mktemp -d`:
@@ -109,7 +110,7 @@ export VERIFY_EVIDENCE_DIR="$EVIDENCE_DIR"
 
 ### Doctor
 
-Run this read-only check before driving feature recipes to verify Python 3.9+ and refuse targeting the working-tree `data/crm.db`:
+Run this read-only check before driving feature recipes to verify Python 3.9+ and refuse running from or targeting the working-tree `data/crm.db`; if Doctor fails, stop and fix isolation before running feature recipes:
 
 ```sh
 python3 -c '
@@ -127,12 +128,40 @@ raw_db = os.path.join(work, env_db) if (env_db and not os.path.isabs(env_db)) el
 db_path = os.path.realpath(raw_db)
 repo_db = os.path.realpath(os.path.join(repo, "data", "crm.db"))
 assert db_path != repo_db, f"Refusing to drive working tree DB: {db_path}"
+cwd = os.path.realpath(os.getcwd())
+assert cwd != repo and not cwd.startswith(repo + os.sep), f"Refusing to run from repo root: {cwd} (cd into $WORK_DIR or $DB_DIR first)"
 proc = subprocess.run([crm, "contact", "list", "--limit", "1"], cwd=work, capture_output=True, text=True, timeout=30)
 assert proc.returncode == 0, f"Doctor query failed ({proc.returncode}): {proc.stdout} {proc.stderr}"
 payload = json.loads(proc.stdout)
 assert payload.get("ok") is True and payload.get("command") == "contact.list", payload
 print(f"doctor ok: python={sys.version.split()[0]} db={db_path}")
 '
+```
+
+### Evidence
+
+Record each manual command with `log_cmd` (which writes replayable shell-quoted entries to `$EVIDENCE_DIR/transcript.log`), then write `$EVIDENCE_DIR/summary.json` and confirm `$REPO_DIR/data/crm.db` is unchanged (or still absent):
+
+```sh
+log_cmd() {
+  local feature_id="$1"; shift
+  local out err rc cmd_str
+  : "${EVIDENCE_DIR:?Export EVIDENCE_DIR before calling log_cmd}"
+  mkdir -p "$EVIDENCE_DIR" || return 1
+  out="$(mktemp)" || return 1
+  err="$(mktemp)" || { rm -f "$out"; return 1; }
+  "$@" >"$out" 2>"$err"; rc=$?
+  cmd_str="$(printf '%q ' "$@")"
+  {
+    printf '## [feature=%s] [entry=%s %s]\n' "$feature_id" "$1" "${2:-}"
+    printf '$ %s\nexit_code=%d\nstdout=%s\n' "${cmd_str% }" "$rc" "$(cat "$out")"
+    [ -s "$err" ] && printf 'stderr=%s\n' "$(cat "$err")"
+    printf '\n'
+  } >> "$EVIDENCE_DIR/transcript.log" || { rm -f "$out" "$err"; return 1; }
+  cat "$out"
+  rm -f "$out" "$err"
+  return "$rc"
+}
 ```
 
 ### Cleanup
@@ -169,7 +198,7 @@ test -s "$EVIDENCE_DIR/transcript.log" || [ -n "$(find "$EVIDENCE_DIR" -maxdepth
 
 ## Limits
 
-- **Scope:** `verify-loop.sh` drives a subset of the `README.md` contract; `tests/test_crm.py` covers more. Known untested include: `--channel call` / `--channel meeting` acceptance, `--limit 500` saturation at 501 rows, and `status` `mode=ro`-first open. `mutation-check.sh` provides targeted regression detection, not exhaustive contract coverage. When `README.md` adds a promise, add a loop step and a mutant, or list it here as a known limit.
+- **Scope:** `verify-loop.sh` drives a subset of the `README.md` contract; `tests/test_crm.py` covers more. Known untested include: `--channel call` / `--channel meeting` acceptance, `--limit 500` saturation at 501 rows, and `status` `mode=ro`-first open. `mutation-check.sh` provides targeted regression detection, not exhaustive contract coverage. When `README.md` adds a promise, add a loop step and a mutant, or list it here as a known limit. The mutant set only grows: never delete a mutant without a replacement.
 - **Same-user path races (TOCTOU):** post-open re-checks on real-mode opens and `fchmod`/`lstat` checks on `backup --out` narrow the race window (`backup` reports `db_error`, never false success), but a concurrent same-user process swapping paths during check-to-open or racing SQLite's by-name open can still win. The guards target mistakes, not an adversary with write access.
 - **Trigger removal:** anyone with write access can drop triggers; dropping one without recreating it marks the DB `damaged`, so every command except `status` (including `verify-audit`) returns `db_error`.
 - **Anchor-file integrity:** an anchor file detects truncated tails and full rewrites only if the user who can rewrite the DB cannot also rewrite or truncate the anchor file.
