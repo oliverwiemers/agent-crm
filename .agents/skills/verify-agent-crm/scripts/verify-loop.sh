@@ -2494,7 +2494,20 @@ try:
     rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(in_repo_dir_link / "via_link.db"))
     check_error(rc, res, 1, "refused", "init", "init --mode real via in-repo dir symlink")
     check(not (real_root / "via_link.db").exists(), "in-repo dir symlink created real DB outside")
-    record_step(current_step, current_feature, current_entry, True, "in-repo file and dir symlinks refused (bytes unchanged, no file created) while status reported path_ok=false")
+    in_repo_sym_target = Path(work_dir) / "in_repo_sym_target.db"
+    shutil.copy2(real_loop_db, in_repo_sym_target)
+    in_repo_sym_bytes = in_repo_sym_target.read_bytes()
+    out_to_in_repo_link = real_root / "outside_to_in_repo.db"
+    os.symlink(str(in_repo_sym_target), str(out_to_in_repo_link))
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(out_to_in_repo_link))
+    check_error(rc, res, 1, "refused", "contact.list", "contact list via outside symlink to in-repo real DB")
+    check(in_repo_sym_target.read_bytes() == in_repo_sym_bytes, "in-repo real DB bytes changed via outside symlink")
+    rc, st_out_sym = run_crm(current_step, current_feature, ["status"], db_env=str(out_to_in_repo_link))
+    check(
+        rc == 0 and st_out_sym.get("ok") is True and st_out_sym.get("mode") == "real" and st_out_sym["data"]["path_ok"] is False,
+        f"status should report path_ok=false on outside symlink to in-repo real DB: {st_out_sym}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "in-repo file/dir symlinks and outside symlink pointing to in-repo real DB refused (bytes unchanged, no file created) while status reported path_ok=false")
 
     current_step, current_feature, current_entry = "real.hardlink_refused", "real-mode-path-guard", "./crm contact list"
     hl_a = real_root / "hl_a.db"
@@ -2588,6 +2601,52 @@ try:
     check_error(rc, res, 1, "refused", "verify-audit", "in-repo anchor symlink for real DB")
     check(real_anchor_out.read_bytes() == real_anchor_bytes, "outside anchor bytes changed via refused in-repo symlink")
     record_step(current_step, current_feature, current_entry, True, "verify-audit --anchor-file inside repo (new, existing, and symlink) refused for real DB with no error.details and files unchanged")
+
+    current_step, current_feature, current_entry = "real.volfs_path_refused", "real-mode-path-guard", "./crm init"
+    work_data_dir = Path(work_dir) / "data"
+    work_data_st = os.stat(work_data_dir)
+    volfs_data_dir = f"/.vol/{work_data_st.st_dev}/{work_data_st.st_ino}"
+    volfs_available = (
+        sys.platform == "darwin"
+        and os.path.isdir("/.vol")
+        and os.path.isdir(volfs_data_dir)
+        and os.path.samefile(volfs_data_dir, str(work_data_dir))
+    )
+    if not volfs_available:
+        record_step(
+            current_step, current_feature, current_entry, True,
+            "skipped: macOS /.vol volfs paths are unavailable on this host",
+            skipped=True,
+        )
+    else:
+        volfs_new_db = f"{volfs_data_dir}/volfs_real.db"
+        rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=volfs_new_db)
+        check_error(rc, res, 1, "refused", "init", "init --mode real via /.vol path into repo/data")
+        check(not (work_data_dir / "volfs_real.db").exists(), "volfs path created real DB inside repo/data")
+        volfs_existing = work_data_dir / "volfs_existing_real.db"
+        shutil.copy2(real_loop_db, volfs_existing)
+        volfs_existing_bytes = volfs_existing.read_bytes()
+        volfs_existing_alias = f"{volfs_data_dir}/volfs_existing_real.db"
+        rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=volfs_existing_alias)
+        check_error(rc, res, 1, "refused", "contact.list", "contact list via /.vol path into repo/data")
+        check(volfs_existing.read_bytes() == volfs_existing_bytes, "volfs real DB bytes changed")
+        rc, st_vol = run_crm(current_step, current_feature, ["status"], db_env=volfs_existing_alias)
+        check(
+            rc == 0 and st_vol.get("ok") is True and st_vol.get("mode") == "real" and st_vol["data"]["path_ok"] is False,
+            f"status should report path_ok=false on /.vol in-repo path: {st_vol}",
+        )
+        volfs_anchor = f"{volfs_data_dir}/volfs.anchor"
+        rc, res = run_crm(
+            current_step, current_feature, ["verify-audit", "--anchor-file", volfs_anchor, "--anchor-new"],
+            db_env=str(real_loop_db),
+        )
+        check_error(rc, res, 1, "refused", "verify-audit", "verify-audit --anchor-file via /.vol path into repo/data")
+        check("details" not in res["error"], f"unexpected error.details on refused volfs anchor: {res}")
+        check(not (work_data_dir / "volfs.anchor").exists(), "volfs anchor file was created inside repo/data")
+        record_step(
+            current_step, current_feature, current_entry, True,
+            "/.vol/<dev>/<ino> in-repo DB and anchor paths refused (bytes unchanged, no files created) while status reported path_ok=false",
+        )
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"

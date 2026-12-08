@@ -1035,7 +1035,7 @@ def mut_anchor_empty_rebaselines(src: str) -> str:
     )
 
 
-# --- R4 mutants (7) ---
+# --- R4 mutants (9) ---
 
 def mut_real_path_check_removed(src: str) -> str:
     return replace_once(
@@ -1056,8 +1056,8 @@ def mut_real_symlink_check_removed(src: str) -> str:
 def mut_real_case_folding_removed(src: str) -> str:
     return replace_once(
         src,
-        '            if os.path.samefile(cur, repo_dir):',
-        '            if os.path.realpath(cur) == repo_dir:',
+        '        return os.path.samefile(path, repo_dir)',
+        '        return os.path.realpath(path) == repo_dir',
     )
 
 
@@ -1084,8 +1084,11 @@ def mut_real_file_mode_umask(src: str) -> str:
     return replace_once(
         src,
         '        _makedirs_0700(os.path.dirname(db_path) or ".")\n'
-        '        _precreate_real_file(db_path)',
-        '        os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)',
+        '        created_key = _precreate_real_file(db_path)',
+        '        os.makedirs(os.path.dirname(db_path) or ".", exist_ok=True)\n'
+        '        open(db_path, "ab").close()\n'
+        '        _mst = os.stat(db_path)\n'
+        '        created_key = (_mst.st_dev, _mst.st_ino)',
     )
 
 
@@ -1094,6 +1097,29 @@ def mut_real_anchor_outside_repo_removed(src: str) -> str:
         src,
         '    if anchor_path is not None and info.mode == "real" and not outside_repo(anchor_path):',
         '    if False:',
+    )
+
+
+def mut_outside_repo_no_realpath(src: str) -> str:
+    return replace_once(
+        src,
+        '    resolved = os.path.realpath(path)\n'
+        '    if _ancestor_matches_dir(resolved, repo_dir) or _physical_ancestor_matches_dir(resolved, repo_dir):\n'
+        '        return False\n',
+        '',
+    )
+
+
+def mut_outside_repo_lexical_only(src: str) -> str:
+    src = replace_once(
+        src,
+        '    if _physical_ancestor_matches_dir(path, repo_dir):\n        return False\n',
+        '',
+    )
+    return replace_once(
+        src,
+        '    if _ancestor_matches_dir(resolved, repo_dir) or _physical_ancestor_matches_dir(resolved, repo_dir):',
+        '    if _ancestor_matches_dir(resolved, repo_dir):',
     )
 
 
@@ -1193,7 +1219,7 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r3-new", "verify_anchor_ignores_r", "audit.verify_anchor_redacted", mut_verify_anchor_ignores_r),
     ("r3-new", "anchor_n_by_row_id", "audit.verify_anchor_gap_baseline", mut_anchor_n_by_row_id),
     ("r3-new", "anchor_empty_rebaselines", "audit.verify_anchor_missing_file", mut_anchor_empty_rebaselines),
-    # 7 R4 mutants
+    # 9 R4 mutants
     ("r4-new", "real_path_check_removed", "real.in_repo_path_refused", mut_real_path_check_removed),
     ("r4-new", "real_symlink_check_removed", "real.in_repo_symlink_refused", mut_real_symlink_check_removed),
     ("r4-new", "real_case_folding_removed", "real.case_variant_refused", mut_real_case_folding_removed),
@@ -1201,6 +1227,8 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r4-new", "real_init_seeds_demo", "real.loop", mut_real_init_seeds_demo),
     ("r4-new", "real_file_mode_umask", "real.file_mode", mut_real_file_mode_umask),
     ("r4-new", "real_anchor_outside_repo_removed", "real.anchor_in_repo_refused", mut_real_anchor_outside_repo_removed),
+    ("r4-new", "outside_repo_no_realpath", "real.in_repo_symlink_refused", mut_outside_repo_no_realpath),
+    ("r4-new", "outside_repo_lexical_only", "real.volfs_path_refused", mut_outside_repo_lexical_only),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
