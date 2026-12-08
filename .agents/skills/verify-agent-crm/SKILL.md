@@ -1,6 +1,6 @@
 ---
 name: verify-agent-crm
-description: "Drive the ./crm CLI in agent-crm against an isolated temp copy or temp AGENT_CRM_DB, assert JSON output and side effects, and preserve evidence transcripts. Use before shipping changes to crm, demo.json, or CLI behavior."
+description: "Drive the ./crm CLI in agent-crm against an isolated temp copy, assert JSON output and side effects, and preserve evidence transcripts. Use before shipping changes to crm, demo.json, or CLI behavior."
 ---
 
 # Verify agent-crm
@@ -23,7 +23,6 @@ Then run the verification loop (optionally passing an alternate repo directory a
 
 ```sh
 .agents/skills/verify-agent-crm/scripts/verify-loop.sh
-.agents/skills/verify-agent-crm/scripts/verify-loop.sh /path/to/repo-copy
 ```
 
 To verify mutant detection after changing `verify-loop.sh` or `crm` (also accepts an optional `[SOURCE_DIR]` argument):
