@@ -303,5 +303,7 @@ See [Does not guarantee](docs/design-real-data-and-audit.md#does-not-guarantee-t
 
 ## Verify
 
-Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` to exercise the CLI loop on an isolated temp copy and save the transcript under `/tmp`.
+Run `.agents/skills/verify-agent-crm/scripts/verify-loop.sh` to drive `./crm` on an isolated `/tmp` copy and write `transcript.log`, `summary.json`, `evidence.md`, and `evidence.json` under `/tmp` (or `VERIFY_EVIDENCE_DIR`).
+The agent-facing feature map in [`.agents/skills/verify-agent-crm/features/README.md`](.agents/skills/verify-agent-crm/features/README.md) ties every CLI task to its `verify-loop.sh` proof step.
+CI runs unit tests and `verify-loop.sh` on Python 3.9 and 3.15 and posts the evidence table as a sticky comment on every PR.
 See [`.agents/skills/verify-agent-crm/SKILL.md`](.agents/skills/verify-agent-crm/SKILL.md) for usage, environment variables, and verification limits.

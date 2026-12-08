@@ -3023,4 +3023,14 @@ CHILD_PID=$!
 wait "$CHILD_PID"
 RC=$?
 CHILD_PID=""
-exit "$RC"
+
+EVIDENCE_MD="$EVIDENCE_DIR/evidence.md"
+REPORT_RC=0
+"$PYTHON_BIN" "$SCRIPT_DIR/evidence_report.py" --evidence-dir "$EVIDENCE_DIR"
+REPORT_RC=$?
+echo "Evidence report: $EVIDENCE_MD"
+
+if [ "$RC" -ne 0 ]; then
+    exit "$RC"
+fi
+exit "$REPORT_RC"
