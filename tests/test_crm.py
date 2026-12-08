@@ -3091,7 +3091,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res["error"]["details"]["new_bad_ids"][0], 2)
         self.assertEqual(res["error"]["details"]["new_bad_ids"][-1], 101)
 
-        # Forged id <= 0 row against N=0 empty-chain anchor is caught as anchor_mismatch (not skipped).
+        # Forged id <= 0 row after N=0 empty-chain anchor is at position 1 > 0 -> caught as new_break (not skipped).
         db_neg = str(Path(self.tmpdir.name) / "neg_id.db")
         code, _, _ = self.run_crm("init", env_extra={"AGENT_CRM_DB": db_neg})
         self.assertEqual(code, 0)
@@ -3116,8 +3116,171 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res["error"]["code"], "audit_broken")
         self.assertEqual(
             res["error"]["details"],
-            {"reason": "anchor_mismatch", "anchor_entries": 0, "line": 1},
+            {
+                "reason": "new_break",
+                "first_bad_id": -1,
+                "bad_count": 1,
+                "bad_ids": [-1],
+                "known_bad": 0,
+                "new_bad_ids": [-1],
+            },
         )
+
+    def test_r3_anchor_gap_baseline_by_position(self) -> None:
+        self.init_db()
+        for i in range(1, 6):
+            self.create_contact(name=f"Gap Contact {i}", actor=f"gap-{i}")
+
+        code, st5, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        db_id = st5["data"]["db_id"]
+        h5 = st5["data"]["head_hash"]
+
+        # Delete id 2 via plain sqlite (drop+recreate delete trigger).
+        # Remaining rows in id order: ids [1, 3, 4, 5] (4 entries; 4th entry is id 5 with hash h5).
+        self._tamper_audit(
+            self.db_path,
+            ("audit_entries_no_delete",),
+            lambda c: c.execute("DELETE FROM audit_entries WHERE id = 2"),
+        )
+
+        # Unanchored verify-audit reports audit_broken for the known id_gap at id 3.
+        code, res, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "id_gap", "first_bad_id": 3, "bad_count": 1, "bad_ids": [3]},
+        )
+
+        # Baseline with --anchor-new writes N=4 (entry count), H=h5 (4th entry in id order), B=1, R=0.
+        gap_anchor = Path(self.tmpdir.name) / "gap.anchor"
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(gap_anchor), "--anchor-new")
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 4)
+        self.assertEqual(res["data"]["head_hash"], h5)
+        self.assertEqual(res["data"]["bad_count"], 1)
+        self.assertEqual(res["data"]["bad_ids"], [3])
+        self.assertEqual(res["data"]["first_bad_id"], 3)
+        self.assertEqual(res["data"]["known_bad"], 1)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(gap_anchor.read_text(encoding="utf-8"), f"{db_id}:4:{h5}:1:0\n")
+
+        # Immediate re-verify against the anchor passes (idempotent, no anchor failure).
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(gap_anchor))
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 4)
+        self.assertEqual(res["data"]["bad_count"], 1)
+        self.assertEqual(res["data"]["bad_ids"], [3])
+        self.assertEqual(res["data"]["known_bad"], 1)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(gap_anchor.read_text(encoding="utf-8").splitlines(), [f"{db_id}:4:{h5}:1:0"])
+
+        # Append a new entry via CLI (creates id 6, position 5).
+        self.create_contact(name="Gap Contact 6", actor="gap-6")
+        code, st6, _ = self.run_crm("status")
+        self.assertEqual(code, 0)
+        h6 = st6["data"]["head_hash"]
+
+        # Unanchored verify-audit is still audit_broken for the known gap.
+        code, res, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(res["error"]["details"]["reason"], "id_gap")
+
+        # Anchored re-verify passes with no anchor failure and appends line 2 (N=5, H=h6, B=1, R=0).
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(gap_anchor))
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 5)
+        self.assertEqual(res["data"]["head_hash"], h6)
+        self.assertEqual(res["data"]["bad_count"], 1)
+        self.assertEqual(res["data"]["bad_ids"], [3])
+        self.assertEqual(res["data"]["known_bad"], 1)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(
+            gap_anchor.read_text(encoding="utf-8").splitlines(),
+            [f"{db_id}:4:{h5}:1:0", f"{db_id}:5:{h6}:1:0"],
+        )
+
+        # Re-verify again with both anchor lines present: passes, no new anchor failure, idempotent.
+        code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(gap_anchor))
+        self.assertEqual(code, 0)
+        self.assertEqual(res["data"]["entries"], 5)
+        self.assertEqual(res["data"]["known_bad"], 1)
+        self.assertEqual(res["data"]["new_bad_ids"], [])
+        self.assertEqual(
+            gap_anchor.read_text(encoding="utf-8").splitlines(),
+            [f"{db_id}:4:{h5}:1:0", f"{db_id}:5:{h6}:1:0"],
+        )
+
+        # Prefix B/R checks and new_bad_ids use position N=4 (ids 1, 3, 4, 5), not row_id <= 4.
+        # Editing id=5 (position 4 <= 4, row_id=5 > 4) fails prefix B check on line 1 (anchor_mismatch).
+        db_pos_b = str(Path(self.tmpdir.name) / "gap_pos_b.db")
+        shutil.copy2(self.db_path, db_pos_b)
+        self._tamper_audit(
+            db_pos_b,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-5' WHERE id = 5"),
+        )
+        pos_b_anchor = Path(self.tmpdir.name) / "gap_pos_b.anchor"
+        pos_b_anchor.write_text(f"{db_id}:4:{h5}:1:0\n", encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(pos_b_anchor), env_extra={"AGENT_CRM_DB": db_pos_b},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "anchor_mismatch", "anchor_entries": 4, "line": 1},
+        )
+
+        # Redacting id=5 (position 4 <= 4, row_id=5 > 4) fails prefix R check on line 1 (anchor_mismatch).
+        db_pos_r = str(Path(self.tmpdir.name) / "gap_pos_r.db")
+        shutil.copy2(self.db_path, db_pos_r)
+        self._tamper_audit(
+            db_pos_r,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET changes = '{\"redacted\":true}' WHERE id = 5"),
+        )
+        pos_r_anchor = Path(self.tmpdir.name) / "gap_pos_r.anchor"
+        pos_r_anchor.write_text(f"{db_id}:4:{h5}:1:0\n", encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(pos_r_anchor), env_extra={"AGENT_CRM_DB": db_pos_r},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {"reason": "anchor_mismatch", "anchor_entries": 4, "line": 1},
+        )
+
+        # Editing id=6 (position 5 > 4) fails with new_break and new_bad_ids=[6].
+        db_pos_nb = str(Path(self.tmpdir.name) / "gap_pos_nb.db")
+        shutil.copy2(self.db_path, db_pos_nb)
+        self._tamper_audit(
+            db_pos_nb,
+            ("audit_entries_no_update",),
+            lambda c: c.execute("UPDATE audit_entries SET actor = 'tampered-6' WHERE id = 6"),
+        )
+        pos_nb_anchor = Path(self.tmpdir.name) / "gap_pos_nb.anchor"
+        pos_nb_anchor.write_text(f"{db_id}:4:{h5}:1:0\n", encoding="utf-8")
+        code, res, _ = self.run_crm(
+            "verify-audit", "--anchor-file", str(pos_nb_anchor), env_extra={"AGENT_CRM_DB": db_pos_nb},
+        )
+        self.assertEqual(code, 1)
+        self.assertEqual(res["error"]["code"], "audit_broken")
+        self.assertEqual(
+            res["error"]["details"],
+            {
+                "reason": "new_break",
+                "first_bad_id": 3,
+                "bad_count": 2,
+                "bad_ids": [3, 6],
+                "known_bad": 1,
+                "new_bad_ids": [6],
+            },
+        )
+        self.assertEqual(pos_nb_anchor.read_text(encoding="utf-8"), f"{db_id}:4:{h5}:1:0\n")
 
     def test_r3_verify_10k_entries_perf_under_2s(self) -> None:
         crm_mod = self._load_crm_module()

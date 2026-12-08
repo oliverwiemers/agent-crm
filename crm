@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from datetime import datetime, timezone
 import hashlib
 import json
@@ -255,8 +255,8 @@ class ChainResult:
     first_bad_id: Optional[int]
     first_reason: Optional[str]
     breaks: Tuple[ChainBreak, ...]
-    hashes_by_id: Dict[int, str] = field(default_factory=dict)
-    redacted_ids: Tuple[int, ...] = ()
+    hashes_by_pos: Tuple[Optional[str], ...] = ()
+    redacted_positions: Tuple[int, ...] = ()
     break_positions: Tuple[int, ...] = ()
 
 
@@ -770,8 +770,8 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
     bad_count = 0
     bad_ids: List[Optional[int]] = []
     breaks: List[ChainBreak] = []
-    hashes_by_id: Dict[int, str] = {}
-    redacted_ids: List[int] = []
+    hashes_by_pos: List[Optional[str]] = []
+    redacted_positions: List[int] = []
     break_positions: List[int] = []
 
     def record_break(row_id: Optional[int], reason: str) -> None:
@@ -831,18 +831,17 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
             prev_hash = _decode_strict_text(vals[8], t[8])
         except Exception:
             record_break(row_id, "type_error")
-            if row_id is not None and stored_hash is not None:
-                hashes_by_id[row_id] = stored_hash
+            hashes_by_pos.append(stored_hash)
             expected_id = (row_id + 1) if row_id is not None else (expected_id + 1)
             expected_prev_bytes = stored_hash_bytes
             head_hash = stored_hash if stored_hash is not None else ""
             continue
 
-        hashes_by_id[row_id] = stored_hash
+        hashes_by_pos.append(stored_hash)
         is_tombstone = changes == TOMBSTONE_CHANGES
         if is_tombstone:
             redacted += 1
-            redacted_ids.append(row_id)
+            redacted_positions.append(entries)
 
         reason: Optional[str] = None
         if row_id != expected_id:
@@ -887,8 +886,8 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
         first_bad_id=first_bad_id,
         first_reason=first_reason,
         breaks=tuple(breaks),
-        hashes_by_id=hashes_by_id,
-        redacted_ids=tuple(redacted_ids),
+        hashes_by_pos=tuple(hashes_by_pos),
+        redacted_positions=tuple(redacted_positions),
         break_positions=tuple(break_positions),
     )
 
@@ -957,13 +956,9 @@ def evaluate_anchors(
                 f"Anchor line {line_no} expects {anchor.n} entries, but chain has only {chain.entries}.",
                 details={"reason": "anchor_beyond_tail", "anchor_entries": anchor.n, "line": line_no},
             )
-        actual_hash: Optional[str] = genesis if anchor.n == 0 else chain.hashes_by_id.get(anchor.n)
-        bad_le_n = sum(
-            1
-            for brk, pos in zip(chain.breaks, chain.break_positions)
-            if (brk.id if brk.id is not None else pos) <= anchor.n
-        )
-        redacted_le_n = sum(1 for rid in chain.redacted_ids if rid <= anchor.n)
+        actual_hash: Optional[str] = genesis if anchor.n == 0 else chain.hashes_by_pos[anchor.n - 1]
+        bad_le_n = sum(1 for pos in chain.break_positions if pos <= anchor.n)
+        redacted_le_n = sum(1 for pos in chain.redacted_positions if pos <= anchor.n)
 
         if actual_hash != anchor.hash:
             raise CrmError(
@@ -1018,8 +1013,7 @@ def evaluate_anchors(
     last = anchors[-1]
     new_bad_ids: List[Optional[int]] = []
     for brk, pos in zip(chain.breaks, chain.break_positions):
-        eff_id = brk.id if brk.id is not None else pos
-        if eff_id > last.n:
+        if pos > last.n:
             if len(new_bad_ids) < BAD_IDS_CAP:
                 new_bad_ids.append(brk.id)
 
