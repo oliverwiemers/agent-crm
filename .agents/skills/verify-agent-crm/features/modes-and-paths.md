@@ -6,7 +6,7 @@ Modes and paths enforces the boundary between `demo` and `real` databases: `init
 
 - `real-mode-init-and-loop` creates an empty `real` database (zero seed rows) at an explicit outside-repo path, supports the full CRM loop (`contact add`, `note add`, `followup add`, `followup due`, `contact show`, `followup close`, `audit`, `verify-audit`) with top-level `mode: "real"`, refuses `init --mode real` over an existing zero-byte file (with a hint to remove it) or an existing `demo` database, and refuses `init --mode demo` over an existing `real` database.
 - `real-mode-file-permissions` creates new parent directories for `init --mode real` with mode `0700` and pre-creates the database file with `O_CREAT|O_EXCL` and mode `0600`, leaving pre-existing parent directories untouched.
-- `real-mode-path-guard` refuses `init --mode real` and every command other than `status` on a `real` database when `AGENT_CRM_DB` is unset or relative, inside the checkout running `crm` (including case-variant paths on case-insensitive volumes and in-repo symlinks), hardlinked (`st_nlink > 1`), or copied into `data/`, and refuses `verify-audit --anchor-file` inside the repository for a `real` database, leaving file bytes unchanged while `status` answers with `path_ok: false`.
+- `real-mode-path-guard` refuses `init --mode real` and every command other than `status` on a `real` database when `AGENT_CRM_DB` is unset or relative, inside the checkout running `crm` (including case-variant paths on case-insensitive volumes, in-repo symlinks, outside symlinks pointing to an in-repo real DB, and macOS `/.vol` paths into the repo), hardlinked (`st_nlink > 1`), or copied into `data/`, and refuses `verify-audit --anchor-file` inside the repository (including `/.vol` paths) for a `real` database, leaving file bytes unchanged while `status` answers with `path_ok: false`.
 
 ## How to get to it (user POV)
 
@@ -30,7 +30,8 @@ Preconditions:
 - **Refuse paths inside the repo, case-variants, symlinks, and hardlinks.**
   - Run `AGENT_CRM_DB="$WORK_DIR/inside.db" ./crm init --mode real`: exits `1` with `"refused"` and creates no file.
   - On a case-insensitive volume (recorded as skipped on a case-sensitive volume), run `AGENT_CRM_DB="<case-variant-of-WORK_DIR>/case.db" ./crm init --mode real`: exits `1` with `"refused"` and creates no file.
-  - Create a symlink `ln -s "$REAL_DIR/loop.db" "$WORK_DIR/link.db"`: `contact list` and `init --mode real` exit `1` with `"refused"` leaving target bytes unchanged, while `status` exits `0` with `data.path_ok: false`.
+  - Create a symlink `ln -s "$REAL_DIR/loop.db" "$WORK_DIR/link.db"` and an outside symlink pointing to an in-repo real DB copy `ln -s "$WORK_DIR/in_repo_sym_target.db" "$REAL_DIR/outside_to_in_repo.db"`: `contact list` and `init --mode real` exit `1` with `"refused"` leaving target bytes unchanged, while `status` exits `0` with `data.path_ok: false`.
+  - On macOS when `/.vol` is available (recorded as skipped otherwise), address `$WORK_DIR/data` as `/.vol/<st_dev>/<st_ino>`: `init --mode real`, `contact list`, and `verify-audit --anchor-file` via that `/.vol` prefix all exit `1` with `"refused"` leaving bytes unchanged and creating no files, while `status` exits `0` with `data.path_ok: false`.
   - Hardlink a copy (`ln "$REAL_DIR/hl_a.db" "$REAL_DIR/hl_b.db"`): `contact list` and `init` exit `1` with `"refused"` leaving bytes unchanged, while `status` exits `0` with `data.path_ok: false`.
 - **Refuse a `real` database copied into `data/`.** Copy `$REAL_DIR/loop.db` to `$WORK_DIR/data/crm.db`. With `AGENT_CRM_DB` unset, every command other than `status` exits `1` with `"refused"` and leaves bytes unchanged, while `./crm status` exits `0` with `mode: "real"`, `data.kind: "current"`, and `data.path_ok: false`.
 - **Refuse mode switch on existing databases.** Run `AGENT_CRM_DB="$REAL_DIR/existing_demo.db" ./crm init --mode real` against a `demo` DB and `AGENT_CRM_DB="$REAL_DIR/loop.db" ./crm init --mode demo` against a `real` DB. Both exit `1` with `"refused"` and leave file bytes unchanged.
@@ -41,5 +42,6 @@ Preconditions:
 
 - "Inside the repo" means inside the checkout running `crm` (in `verify-loop.sh`, `$WORK_DIR`). Another clone or temporary directory outside `$WORK_DIR` counts as outside.
 - `init --mode real` on an existing zero-byte file is `refused` (with a hint to remove it), whereas `demo` `init` treats a zero-byte file as absent and seeds it.
-- On a case-sensitive filesystem, the case-variant path check cannot apply and `verify-loop.sh` records it as skipped.
+- On a case-sensitive filesystem, the case-variant path check cannot apply and `verify-loop.sh` records it as skipped; similarly, `real.volfs_path_refused` is recorded as skipped when macOS `/.vol` paths are unavailable.
+- A concurrent same-user process swapping path components during the check-to-open window (TOCTOU) can still win despite post-open re-checks; the guard targets mistakes, not an adversary with write access (who can edit the file anyway).
 - `status` is exempt from both `AGENT_CRM_EXPECT_MODE` and real-mode path refusal so callers can inspect `data.path_ok` and `data.expect_mode_ok` directly.

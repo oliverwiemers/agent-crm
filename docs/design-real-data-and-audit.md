@@ -61,7 +61,7 @@ def classify(conn) -> FileKind     # never returns 'absent': open_db decides abs
                                    # read-only; for writes, run on the same connection inside the transaction
                                    # manifest per schema version by object name + type (not SQL text), filtering sqlite_ with substr(name,1,7) <> 'sqlite_'
                                    # treats any db_id other than 32 lowercase hex chars as 'damaged'
-def outside_repo(path) -> bool     # absolute + samefile walk on lexical and resolved nearest existing ancestor
+def outside_repo(path) -> bool     # absolute + samefile walk on lexical, physical parent (cur + "/.."), and resolved ancestors
 def open_db(target: Target, write: bool) -> ContextManager[Tuple[Connection, DbInfo]]
 def create_schema(conn, mode: Mode, db_id: str) -> None # init and reset only
 def append_audit(conn, actor, action, entity_type, entity_id, changes) -> int
@@ -225,5 +225,6 @@ Round 6 (R1 review 3, 3 minors/nits). Fixed: `new_break` fires on any bad id gre
 - Distinguishing a legitimate redaction from a tamper tombstone: anchors cannot tell them apart, so a legitimate redaction requires starting a new anchor file and keeping the old one.
 - Advancing an existing anchor file after a `new_break`: a `new_break` freezes that anchor file by design so the break is never absorbed into `B`; after investigating a `new_break`, start a new anchor file (`--anchor-new`) and keep the old one (this is also how a known bad row gets `B > 0`).
 - B is a count of bad entries within the first N entries, not the set; tampering a known-bad row, or moving a break while keeping the count, is not detected by the prefix check.
-- Case-variant path checks on case-sensitive volumes, where that step is recorded as skipped.
+- Case-variant path checks on case-sensitive volumes, where that step is recorded as skipped, and macOS `/.vol` volfs path checks where `/.vol` is unavailable (recorded as skipped).
+- Defending the real-mode path check against a concurrent same-user process swapping path components during the check-to-open window (TOCTOU): post-open re-checks (`O_RDONLY|O_NOFOLLOW` `fstat` vs `os.stat(path)` dev/ino, `st_nlink <= 1`, and `outside_repo(path)`) narrow the window, but a concurrent same-user process can still win; the guard targets mistakes, not an adversary with write access (who can edit the file anyway).
 - Encryption at rest.
