@@ -1,32 +1,53 @@
 {
+  "tiers": [
+    {
+      "id": 1,
+      "name": "key",
+      "cadence_days": 3
+    },
+    {
+      "id": 2,
+      "name": "weekly",
+      "cadence_days": 7
+    },
+    {
+      "id": 3,
+      "name": "monthly",
+      "cadence_days": 30
+    }
+  ],
   "contacts": [
     {
       "id": 1,
       "kind": "organization",
       "name": "Northwind Foundry",
       "email": "hello@northwind.example.com",
-      "created_at": "2025-01-10T09:00:00Z"
+      "created_at": "2025-01-10T09:00:00Z",
+      "tier_id": null
     },
     {
       "id": 2,
       "kind": "person",
       "name": "Mina Patel",
       "email": "mina.patel@northwind.example.com",
-      "created_at": "2025-01-12T11:15:00Z"
+      "created_at": "2025-01-12T11:15:00Z",
+      "tier_id": 1
     },
     {
       "id": 3,
       "kind": "organization",
       "name": "Bramble Logistics",
       "email": null,
-      "created_at": "2025-02-03T14:00:00Z"
+      "created_at": "2025-02-03T14:00:00Z",
+      "tier_id": 3
     },
     {
       "id": 4,
       "kind": "person",
       "name": "Jonas Lindholm",
       "email": "jonas.lindholm@bramble.example.com",
-      "created_at": "2025-02-04T16:30:00Z"
+      "created_at": "2025-02-04T16:30:00Z",
+      "tier_id": 2
     }
   ],
   "notes": [

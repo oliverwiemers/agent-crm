@@ -43,9 +43,9 @@ If `/tmp/agent-crm-install-check` already exists from an earlier run, use a new 
 Expected output, one line per `./crm` command in order (`git clone` prints only `Cloning into '/tmp/agent-crm-install-check/agent-crm'...` on stderr):
 
 ```json
-{"ok": true, "command": "init", "mode": "demo", "data": {"db_path": "/tmp/agent-crm-install-check/selfcheck.db", "created": true, "contacts": 4, "notes": 3, "followups": 4, "audit_entries": 0}}
-{"ok": true, "command": "contact.add", "mode": "demo", "data": {"contact": {"id": 5, "kind": "person", "name": "Demo Check", "email": "check@example.com", "created_at": "2026-12-09T12:49:07Z"}, "audit_id": 1}}
-{"ok": true, "command": "contact.show", "mode": "demo", "data": {"contact": {"id": 5, "kind": "person", "name": "Demo Check", "email": "check@example.com", "created_at": "2026-12-09T12:49:07Z"}, "notes": [], "followups": []}}
+{"ok": true, "command": "init", "mode": "demo", "data": {"db_path": "/tmp/agent-crm-install-check/selfcheck.db", "created": true, "contacts": 4, "notes": 3, "followups": 4, "tiers": 3, "audit_entries": 0}}
+{"ok": true, "command": "contact.add", "mode": "demo", "data": {"contact": {"id": 5, "kind": "person", "name": "Demo Check", "email": "check@example.com", "created_at": "2026-12-09T12:49:07Z", "tier": null}, "audit_id": 1}}
+{"ok": true, "command": "contact.show", "mode": "demo", "data": {"contact": {"id": 5, "kind": "person", "name": "Demo Check", "email": "check@example.com", "created_at": "2026-12-09T12:49:07Z", "tier": null}, "notes": [], "followups": []}}
 {"ok": true, "command": "verify-audit", "mode": "demo", "data": {"entries": 1, "head_hash": "b2b4aaccaf543117a0aa54f32619a0351b60b154460f0a652942965b99d8baf8", "redacted": 0, "bad_count": 0, "bad_ids": [], "first_bad_id": null}}
 ```
 
@@ -55,7 +55,7 @@ The install works if every command exits 0, every envelope has `"ok": true`, `co
 
 ## Run the CRM loop
 
-Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `audit`, `verify-audit`, `status`, and `backup`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
+Every write command (`contact add`, `contact tier`, `note add`, `followup add`, `followup close`, `tier add`, `tier set`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `tier list`, `audit`, `verify-audit`, `status`, and `backup`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
 
 Run these commands top to bottom after `./crm init`:
 
@@ -88,24 +88,29 @@ Pass `--actor` after the subcommand on write commands; passing `--actor` before 
 
 | Command | Arguments and defaults | Notes |
 | --- | --- | --- |
-| `init` | `--mode <demo\|real>` (optional) | Without `--mode`, creates a schema v3 `demo` database from `demo.json` if absent or zero bytes, or leaves an existing database untouched keeping its mode. With `--mode real`, creates an empty schema v3 `real` database (no seed rows, file mode `0600`, new parent directories `0700`) only at an explicit absolute `AGENT_CRM_DB` path outside the repository with `st_nlink <= 1` and no existing file (an existing zero-byte file is `refused` with a hint to remove it). Asking an existing database for the other mode returns `refused`. |
+| `init` | `--mode <demo\|real>` (optional) | Without `--mode`, creates a schema v4 `demo` database from `demo.json` if absent or zero bytes, or leaves an existing database untouched keeping its mode. With `--mode real`, creates an empty schema v4 `real` database (no seed rows, file mode `0600`, new parent directories `0700`) only at an explicit absolute `AGENT_CRM_DB` path outside the repository with `st_nlink <= 1` and no existing file (an existing zero-byte file is `refused` with a hint to remove it). Asking an existing database for the other mode returns `refused`. |
 | `status` | None | Inspects a database path and never creates a database file (`mode=ro`, retrying `mode=rw` on a regular file for hot-journal or WAL recovery; opening a WAL database may create SQLite `-wal`/`-shm` sidecars, and the `mode=rw` retry rolls back a hot journal). Answers for every file kind it can open; a path that is not a readable regular file is `db_error`. Reports `kind`, `mode`, `schema_version`, `db_id`, `head_hash` (for `current` only; `null` if the head hash is undecodable or for other file kinds), table counts, `expect_mode_ok`, and `path_ok` (`true` for `demo`, whether the path satisfies the real-mode path rule for `real`, or `null` otherwise). Exempt from `AGENT_CRM_EXPECT_MODE` and real-mode path refusal (`status` exits `0` even when `path_ok` or `expect_mode_ok` is `false`, so callers must read those fields). |
-| `reset` | `--yes` (required), `--actor <name>` | Allowed only for absent, `demo`, legacy v1, or older `demo` databases (`refused` for `real` databases). Rebuilds schema v3 in one transaction with a new `db_id` and new audit chain, reloads `demo.json`, and writes one `reset` audit entry. |
+| `reset` | `--yes` (required), `--actor <name>` | Allowed only for absent, `demo`, legacy v1, or older `demo` databases (`refused` for `real` databases). Rebuilds schema v4 in one transaction with a new `db_id` and new audit chain, reloads `demo.json`, and writes one `reset` audit entry. |
 | `contact add` | `--kind` (`person` or `organization`, required), `--name` (required), `--email` (optional, default `null`), `--actor` | Duplicates are allowed. `id` is the only identity. |
 | `contact list` | `--name <substring>` (optional, case-insensitive substring match; `%` and `_` match literally, not as SQL wildcards), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns contacts ordered by `id` ascending. No pagination in v1. |
 | `contact show <id>` | Positional `<id>` (required) | Returns contact, notes (`id` ascending), and follow-ups (`due_at` then `id` ascending). |
+| `contact tier <id>` | Positional `<id>` (required), exactly one of `--tier <name>` or `--clear`, `--actor` | Puts the contact in a tier or takes it out. Passing both or neither flag returns `invalid_args`; an unknown contact or tier returns `not_found`. Returns `changed: false` and `audit_id: null` with no audit entry when the contact already has that tier (or none). |
 | `note add` | `--contact <id>` (required), `--body` (required), `--channel` (`note`, `call`, `email`, or `meeting`, default `note`), `--actor` | Fails with `not_found` if contact is absent. |
 | `followup add` | `--contact <id>` (required), `--summary` (required), `--due <ts>` (required), `--actor` | Fails with `not_found` if contact is absent. |
 | `followup due` | `--as-of <ts>` (optional, default current UTC time) | Returns open follow-ups with `due_at <= as_of`, ordered by `due_at` then `id` ascending. |
 | `followup close <id>` | Positional `<id>` (required), `--actor` | Fails with `not_found` if absent or `already_closed` if closed. |
+| `tier list` | None | Returns tiers with `contacts` (number of contacts in the tier), ordered by `cadence_days` then `name` ascending. |
+| `tier add` | `--name <name>` (required), `--cadence-days <n>` (required, `1` to `366`), `--actor` | Creates a tier. An existing name returns `invalid_args` with `error.details.reason` set to `"tier_exists"`. |
+| `tier set` | `--name <name>` (required), `--cadence-days <n>` (required, `1` to `366`), `--actor` | Changes an existing tier's cadence. A missing name returns `not_found` and creates nothing. Returns `changed: false` and `audit_id: null` with no audit entry when the cadence is unchanged. |
 | `audit` | `--by <actor>` (optional exact match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns entries newest first (`id` descending). No pagination in v1. |
 | `verify-audit` | `--anchor-file <path>` (optional), `--anchor-new` (optional, requires `--anchor-file`) | Verifies the full audit hash chain from genesis and continues past breaks. Reads the DB and writes only the anchor file. For a `real` database, `--anchor-file` must also be outside the repository (`refused` otherwise). Fails with `audit_broken` (with `error.details`) on chain or anchor errors, or `refused` on a foreign anchor `db_id` or in-repo real anchor path. |
 | `backup` | `--out <path>` (required) | Refuses writing into the same directory as the source database or its symlink target or when an existing SQLite sidecar (`<out>-journal`, `<out>-wal`, `<out>-shm`) is present (`refused`), claims `--out` with `O_CREAT\|O_EXCL` (refusing any existing file, directory, or symlink including dangling symlinks), fails with `db_error` if the parent directory is missing, not a directory, or unwritable (never creating parent directories), copies with SQLite's online backup API (waiting about 5 seconds to open plus about 5 seconds for the copy), sets the backup file read-only (`0400`), and removes any partial file on failure. For a `real` database, `--out` must be outside the repository (`refused` otherwise). Reads `mode`, `db_id`, counts, `head_hash`, and `chain_ok` from the destination; a broken chain is still backed up and reported with `chain_ok: false`. |
 
 Shared validation rules apply across all commands:
 
-- Passed text arguments (`--name`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, `--by`, `--anchor-file`, and `--out`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
+- Passed text arguments (`--name` on `contact add` and `contact list`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, `--by`, `--anchor-file`, and `--out`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
 - All IDs (`<id>` and `--contact`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`. Oversized positive integers pass syntax validation and return `not_found` (exit `1`) on an initialized database rather than `invalid_args`.
+- Tier names (`--name` on `tier add` and `tier set`, `--tier` on `contact tier`) must be 1 to 40 characters from `a-z`, `0-9`, and `-`, are not trimmed, and otherwise return `invalid_args`. `--cadence-days` accepts a base-10 integer from `1` to `366`; other values return `invalid_args`.
 - `--limit` accepts a base-10 integer from `1` to `500`, with a default of `20`. Non-integer or out-of-range values return `invalid_args`. Both `contact list` and `audit` cap at 500 with no pagination in v1.
 - Timestamps (`--due` and `--as-of`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
 - A date-only `--due` such as `2026-12-07` stores `2026-12-07T00:00:00Z`. A date-only `--as-of` such as `2026-12-07` evaluates as `2026-12-07T23:59:59Z`.
@@ -114,22 +119,25 @@ Shared validation rules apply across all commands:
 
 ### Data shape
 
-The database stores four record types. All timestamps use UTC ISO 8601 format (`YYYY-MM-DDTHH:MM:SSZ`).
+The database stores five record types. All timestamps use UTC ISO 8601 format (`YYYY-MM-DDTHH:MM:SSZ`).
 
 | Record | Fields |
 | --- | --- |
-| `contact` | `id` integer, `kind` `"person"` or `"organization"`, `name` string, `email` string or `null`, `created_at` string |
+| `contact` | `id` integer, `kind` `"person"` or `"organization"`, `name` string, `email` string or `null`, `created_at` string, `tier` tier name string or `null` |
 | `note` | `id` integer, `contact_id` integer, `channel` `"note"`, `"call"`, `"email"`, or `"meeting"`, `body` string, `created_at` string |
 | `followup` | `id` integer, `contact_id` integer, `summary` string, `due_at` string, `status` `"open"` or `"closed"`, `created_at` string, `closed_at` string or `null` |
-| `audit_entry` | `id` integer (or `null` if undecodable), `actor` string (or `null`), `action` string (or `null`), `entity_type` `"contact"`, `"note"`, `"followup"`, or `"database"` (or `null`), `entity_id` integer or `null`, `changes` object or `null`, `created_at` string (or `null`), `undecodable` boolean |
+| `tier` | `id` integer, `name` string, `cadence_days` integer from `1` to `366` |
+| `audit_entry` | `id` integer (or `null` if undecodable), `actor` string (or `null`), `action` string (or `null`), `entity_type` `"contact"`, `"note"`, `"followup"`, `"tier"`, or `"database"` (or `null`), `entity_id` integer or `null`, `changes` object or `null`, `created_at` string (or `null`), `undecodable` boolean |
 
 Each item in `followup.due` includes all `followup` fields plus an embedded `contact` object with `id`, `kind`, and `name`.
 
 The `audit_entry.changes` object has a fixed shape per action:
 
-- `contact.add`, `note.add`, and `followup.add` store the created record object.
+- `contact.add`, `note.add`, `followup.add`, and `tier.add` store the created record object (`contact.add` includes `"tier": null`).
+- `tier.set` stores `{"cadence_days": {"from": <int>, "to": <int>}}`.
+- `contact.tier` stores `{"tier": {"from": <name or null>, "to": <name or null>}}`, with `entity_type` set to `"contact"`.
 - `followup.close` stores `{"status": {"from": "open", "to": "closed"}, "closed_at": {"from": null, "to": "<timestamp>"}}`.
-- `reset` stores integer counts loaded from `demo.json` as `{"contacts": <int>, "notes": <int>, "followups": <int>}`, with `entity_type` set to `"database"` and `entity_id` set to `null`.
+- `reset` stores integer counts loaded from `demo.json` as `{"contacts": <int>, "notes": <int>, "followups": <int>, "tiers": <int>}`, with `entity_type` set to `"database"` and `entity_id` set to `null`.
 
 ### JSON envelope and exit codes
 
@@ -143,21 +151,25 @@ On success, the process exits `0`, sets `ok` to `true`, includes a top-level `mo
 
 Each command returns fixed keys inside `data`:
 
-- `init` returns `db_path` (string), `created` (boolean), and integer row counts `contacts`, `notes`, `followups`, and `audit_entries`.
-- `status` returns `db_path` (string), `kind` (`"absent"`, `"legacy_v1"`, `"current"`, `"older"`, `"newer"`, `"damaged"`, or `"foreign"`), `mode` (string or `null`), `schema_version` (integer or `null`), `db_id` (string or `null`), `head_hash` (64-char hex string for `current` — genesis hash when the chain is empty — or `null` if the head hash is undecodable or for other file kinds), table counts `contacts`, `notes`, `followups`, and `audit_entries` (integers or `null`), `expect_mode_ok` (boolean or `null` when `mode` is `null`), and `path_ok` (boolean — `true` for `demo`, whether the real-mode path rule holds for `real` — or `null` when `mode` is `null` or unknown).
-- `reset` returns `db_path` (string), integer row counts `contacts`, `notes`, `followups`, and `audit_entries`, and `audit_id` (integer).
+- `init` returns `db_path` (string), `created` (boolean), and integer row counts `contacts`, `notes`, `followups`, `tiers`, and `audit_entries`.
+- `status` returns `db_path` (string), `kind` (`"absent"`, `"legacy_v1"`, `"current"`, `"older"`, `"newer"`, `"damaged"`, or `"foreign"`), `mode` (string or `null`), `schema_version` (integer or `null`), `db_id` (string or `null`), `head_hash` (64-char hex string for `current` — genesis hash when the chain is empty — or `null` if the head hash is undecodable or for other file kinds), table counts `contacts`, `notes`, `followups`, `tiers`, and `audit_entries` (integers or `null`; `tiers` is `null` for `legacy_v1`), `expect_mode_ok` (boolean or `null` when `mode` is `null`), and `path_ok` (boolean — `true` for `demo`, whether the real-mode path rule holds for `real` — or `null` when `mode` is `null` or unknown).
+- `reset` returns `db_path` (string), integer row counts `contacts`, `notes`, `followups`, `tiers`, and `audit_entries`, and `audit_id` (integer).
 - `contact.add` returns `contact` and `audit_id`.
 - `contact.list` returns `contacts`.
 - `contact.show` returns `contact`, `notes`, and `followups`.
+- `contact.tier` returns `contact_id` (integer), `tier` (name or `null`), `changed` (boolean), and `audit_id` (integer, or `null` when `changed` is `false`).
 - `note.add` returns `note` and `audit_id`.
 - `followup.add` returns `followup` and `audit_id`.
 - `followup.due` returns `as_of` and `followups`.
 - `followup.close` returns `followup` and `audit_id`.
+- `tier.list` returns `tiers`, each with `id`, `name`, `cadence_days`, and `contacts`.
+- `tier.add` returns `tier` and `audit_id`.
+- `tier.set` returns `tier`, `changed` (boolean), and `audit_id` (integer, or `null` when `changed` is `false`).
 - `audit` returns `entries`.
 - `verify-audit` returns `entries`, `head_hash` (genesis hash when the chain is empty), `redacted`, `bad_count` (total, uncapped), `bad_ids` (at most 100), and `first_bad_id` (integer or `null`). With `--anchor-file`, it also returns `known_bad` (`B` of the last anchor line, or the recorded baseline `B` on a fresh `--anchor-new` file) and `new_bad_ids` (bad IDs of entries after position `N` of the last anchor line, capped at 100).
-- `backup` returns `path` (string), `mode` (`"demo"` or `"real"`), `db_id` (string), integer row counts `contacts`, `notes`, `followups`, and `audit_entries`, `head_hash` (64-char hex string — genesis hash when the chain is empty — or `null` if the head hash is undecodable), and `chain_ok` (boolean), all read from the destination file.
+- `backup` returns `path` (string), `mode` (`"demo"` or `"real"`), `db_id` (string), integer row counts `contacts`, `notes`, `followups`, `tiers`, and `audit_entries`, `head_hash` (64-char hex string — genesis hash when the chain is empty — or `null` if the head hash is undecodable), and `chain_ok` (boolean), all read from the destination file.
 
-On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message` (plus optional `details`, which appears only on `audit_broken`). `error.message` wording is not part of the contract; branch on exit code and `error.code`:
+On error, the process exits non-zero, sets `ok` to `false`, and returns `error` with `code` and `message` (plus optional `details`, which appears only on `audit_broken` and on the `invalid_args` from `tier add` for an existing name). `error.message` wording is not part of the contract; branch on exit code and `error.code`:
 
 ```json
 {"ok": false, "command": "contact.add", "error": {"code": "missing_actor", "message": "Provide --actor or set AGENT_CRM_ACTOR."}}
@@ -167,8 +179,8 @@ If the subcommand is missing, unknown, or unparseable, `command` is `null`.
 
 Error codes map to two non-zero exit codes:
 
-- Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, `--anchor-new` without `--anchor-file`, a missing or empty `--anchor-file` without `--anchor-new`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
-- Exit code `1` returns `not_found` for a missing contact or follow-up ID, `already_closed` when closing a closed follow-up, `refused` when a mode rule, real-mode path rule, `AGENT_CRM_EXPECT_MODE` check, backup target rule, or anchor `db_id` / real anchor-path check fails (such as `reset` on a `real` database, `init --mode real` without an explicit absolute outside-repo `AGENT_CRM_DB` or on an existing zero-byte or `demo` file, any command other than `status` on a `real` database failing the path rule, `verify-audit --anchor-file` or `backup --out` inside the repo for a `real` database, `backup --out` targeting an existing file, directory, symlink including a dangling symlink, an existing SQLite sidecar path (`<out>-journal`, `<out>-wal`, `<out>-shm`), or the same directory as the source database (or its symlink target), an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value, or an anchor line belonging to another database), `audit_broken` (from `verify-audit` only, with `error.details`) when chain or anchor verification fails, or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a missing, non-directory, or unwritable parent directory on `backup --out`, a SQLite busy timeout (5 seconds on open or query; `backup` waits about 5 seconds to open plus about 5 seconds for the copy), or another filesystem or SQLite I/O failure.
+- Exit code `2` returns `invalid_args` for bad or abbreviated flags, unknown subcommands, missing `--yes` on `reset`, both or neither of `--tier` and `--clear` on `contact tier`, an invalid tier name or `--cadence-days`, an existing tier name on `tier add`, `--anchor-new` without `--anchor-file`, a missing or empty `--anchor-file` without `--anchor-new`, invalid IDs, invalid timestamps, invalid or out-of-range `--limit`, or empty text. It also returns `missing_actor` when a write command has no non-empty actor, including an explicitly empty `--actor`.
+- Exit code `1` returns `not_found` for a missing contact or follow-up ID or tier name, `already_closed` when closing a closed follow-up, `refused` when a mode rule, real-mode path rule, `AGENT_CRM_EXPECT_MODE` check, backup target rule, or anchor `db_id` / real anchor-path check fails (such as `reset` on a `real` database, `init --mode real` without an explicit absolute outside-repo `AGENT_CRM_DB` or on an existing zero-byte or `demo` file, any command other than `status` on a `real` database failing the path rule, `verify-audit --anchor-file` or `backup --out` inside the repo for a `real` database, `backup --out` targeting an existing file, directory, symlink including a dangling symlink, an existing SQLite sidecar path (`<out>-journal`, `<out>-wal`, `<out>-shm`), or the same directory as the source database (or its symlink target), an `AGENT_CRM_EXPECT_MODE` mismatch or invalid value, or an anchor line belonging to another database), `audit_broken` (from `verify-audit` only, with `error.details`) when chain or anchor verification fails, or `db_error` for a missing database before `init`, a non-`agent-crm`, legacy v1, older, newer, unknown-mode, or damaged target file, missing or invalid `demo.json`, a missing, non-directory, or unwritable parent directory on `backup --out`, a SQLite busy timeout (5 seconds on open or query; `backup` waits about 5 seconds to open plus about 5 seconds for the copy), or another filesystem or SQLite I/O failure.
 
 When multiple errors apply, checks run in this order:
 
@@ -176,13 +188,13 @@ When multiple errors apply, checks run in this order:
 2. Actor resolution returns `missing_actor`.
 3. Database, anchor-file I/O, and `demo.json` checks return `db_error`.
 4. Mode, real-mode path, `AGENT_CRM_EXPECT_MODE`, backup target/path, and anchor `db_id` / real anchor-path rules return `refused`.
-5. Record lookup, state, and chain/anchor verification checks return `not_found`, `already_closed`, or `audit_broken`.
+5. Record lookup, state, and chain/anchor verification checks return `not_found`, `already_closed`, `audit_broken`, or `invalid_args` for an existing tier name on `tier add`.
 
 ## Audit trail
 
-Write commands append one `audit_entry` whose `action` is `contact.add`, `note.add`, `followup.add`, `followup.close`, or `reset`. `./crm init` seeds `demo.json` with zero audit entries; `./crm reset --yes` starts a new chain with a new `db_id` and records `reset` as entry `1`.
+Write commands append one `audit_entry` whose `action` is `contact.add`, `contact.tier`, `note.add`, `followup.add`, `followup.close`, `tier.add`, `tier.set`, or `reset`. `tier set` and `contact tier` append nothing when they change nothing. `./crm init` seeds `demo.json` with zero audit entries; `./crm reset --yes` starts a new chain with a new `db_id` and records `reset` as entry `1`.
 
-Schema v3 protects `audit_entries` with SQLite triggers and a SHA-256 hash chain:
+Since schema v3, `audit_entries` is protected by SQLite triggers and a SHA-256 hash chain:
 
 - SQLite triggers block `UPDATE` and `DELETE` on `audit_entries` (`audit_entries is append-only`) and block `INSERT` (including `INSERT OR REPLACE` and omitted IDs) unless `id = max(id) + 1` and `prev_hash` matches `crm_meta.genesis_hash` on an empty chain or the current tail row's `hash` otherwise.
 - Each row stores `changes_hash` (`sha256` of the exact stored `changes` text, never parsed, so duplicate-key JSON rewrites break the digest), `prev_hash` (the genesis hash `sha256("agent-crm-audit/1|" + db_id + "|" + mode)` for row `1`, or the previous row's `hash`), and `hash` (`sha256` of `json.dumps(["agent-crm-audit/1", id, actor, action, entity_type, entity_id, changes_hash, created_at, prev_hash])` with default ASCII escaping). All three hash columns are `NOT NULL` with no default and `CHECK (typeof(col) = 'text')`. The insert trigger cannot check `hash` itself, so another SQLite client can append a linked row with a garbage hash (one bad ID; an undecodable hash yields two bad IDs if followed by a row whose `prev_hash` copies those bytes). If the current head hash is undecodable (for example invalid UTF-8 inserted by a plain SQLite client), write commands other than `reset` fail with `db_error` instead of appending until another client appends a row with a decodable hash.
@@ -225,11 +237,23 @@ An `audit` call returns entries in this shape:
 {"ok": true, "command": "audit", "mode": "demo", "data": {"entries": [{"id": 1, "actor": "outreach-agent", "action": "contact.add", "entity_type": "contact", "entity_id": 3, "changes": {"id": 3, "kind": "person", "name": "Ada Lovelace", "email": "ada@example.com", "created_at": "2026-12-07T15:00:00Z"}, "created_at": "2026-12-07T15:00:00Z", "undecodable": false}]}}
 ```
 
+## Relationship tiers
+
+Schema v4 adds relationship tiers for a cadence-based outreach loop (the 5/25/150 idea: a few key people contacted several times a week, then weekly, then monthly). A tier has a unique `name` and a `cadence_days` from `1` to `366`; each contact is in at most one tier or none. The demo seed has `key` (3 days), `weekly` (7 days), and `monthly` (30 days). Tiers cannot be renamed or deleted. `tier add` creates and `tier set` only updates, so a typo in `tier set` returns `not_found` instead of creating a tier.
+
+```sh
+./crm tier list
+./crm tier add --name quarterly --cadence-days 90 --actor outreach-agent
+./crm contact tier 1 --tier quarterly --actor outreach-agent
+```
+
+`tier set` and `contact tier` return `changed: false`, `audit_id: null`, and write no audit entry when nothing changes. `followup close` differs on purpose: it returns `already_closed`, because closing is a state change an agent should notice. A planned `cadence due` read command will list who is overdue; see [Design: relationship cadence](docs/design-relationship-cadence.md).
+
 ## Storage and reset
 
 By default, the database lives at `data/crm.db` and demo seed data lives at `demo.json`, both resolved relative to the directory containing the `crm` script. Git ignores `data/` and `*.db`. Set `AGENT_CRM_DB` to use an alternate SQLite file path for tests or isolated runs. A relative `AGENT_CRM_DB` path resolves from the current working directory. `init` and `reset` create missing parent directories for the database path. Do not store real personal data in the default in-repo database. Follow [Using real data](#using-real-data) before storing real contacts.
 
-A zero-byte database file counts as absent for `demo` `init`, `reset`, and `status` (a non-empty SQLite file with zero tables returns `db_error` untouched on every command except `status`, which reports kind `foreign`). Schema v3 stores `schema_version` (`3`), `mode` (`demo` or `real`), `db_id` (32 lowercase hex characters), `created_at`, and `genesis_hash` in `crm_meta`, protected by SQLite triggers that block inserting a second row (including `INSERT OR REPLACE`), changing `mode`/`db_id`/`id`/`created_at`/`genesis_hash`, or deleting the row, plus append-only hash-chain triggers on `audit_entries`.
+A zero-byte database file counts as absent for `demo` `init`, `reset`, and `status` (a non-empty SQLite file with zero tables returns `db_error` untouched on every command except `status`, which reports kind `foreign`). Schema v4 stores `schema_version` (`4`), `mode` (`demo` or `real`), `db_id` (32 lowercase hex characters), `created_at`, and `genesis_hash` in `crm_meta`, protected by SQLite triggers that block inserting a second row (including `INSERT OR REPLACE`), changing `mode`/`db_id`/`id`/`created_at`/`genesis_hash`, or deleting the row, plus append-only hash-chain triggers on `audit_entries`.
 
 Real-mode databases are created with `init --mode real` and enforce a strict path guard on creation and on every subsequent command except `status`:
 
@@ -241,11 +265,11 @@ Real-mode databases are created with `init --mode real` and enforce a strict pat
 
 Set `AGENT_CRM_EXPECT_MODE` to `demo` or `real` to require that the target database matches that mode. An empty `AGENT_CRM_EXPECT_MODE` counts as unset. On commands that create a database (`init` or `reset` on an absent file, or `reset` on a legacy v1 file), the check compares against the mode about to be created (`demo`, or `real` for `init --mode real`). A mismatch or any non-empty value other than `demo` or `real` returns `refused` (exit `1`) without modifying or creating the file. `status` is exempt from `AGENT_CRM_EXPECT_MODE` refusal and reports `expect_mode_ok` instead (`null` when `mode` is `null`).
 
-Commands other than `init`, `reset`, and `status` require a current schema v3 `agent-crm` database and fail closed with `db_error` when the file is absent, foreign, legacy v1, older (such as schema v2), newer, unknown-mode, or damaged (for example, missing or extra schema objects, missing audit or meta triggers, zero-row or wrong-typed `crm_meta`, invalid `db_id`, tampered `genesis_hash`, or `schema_version` disagreeing with the objects present). Legacy v1 and older `demo` files return `db_error` with a hint to run `./crm reset --yes`; older `real` files return `db_error` noting migration is needed (never resettable); newer and unknown-mode files tell you to upgrade `crm`; damaged and foreign files fail closed without modification.
+Commands other than `init`, `reset`, and `status` require a current schema v4 `agent-crm` database and fail closed with `db_error` when the file is absent, foreign, legacy v1, older (such as schema v2 or v3), newer, unknown-mode, or damaged (for example, missing or extra schema objects, missing audit or meta triggers, zero-row or wrong-typed `crm_meta`, invalid `db_id`, tampered `genesis_hash`, or `schema_version` disagreeing with the objects present). Legacy v1 and older `demo` files return `db_error` with a hint to run `./crm reset --yes`; older `real` files return `db_error` noting migration is needed (never resettable); newer and unknown-mode files tell you to upgrade `crm`; damaged and foreign files fail closed without modification.
 
 `./crm status` opens an existing file read-only (`file://...?mode=ro`), retrying once with `mode=rw` on a regular file if needed to recover a hot journal or open a WAL file. It never creates a database file; opening a WAL database may create SQLite `-wal`/`-shm` sidecars, and the `mode=rw` retry rolls back a hot journal. It answers for every file kind it can open (`absent`, `legacy_v1`, `current`, `older`, `newer`, `damaged`, `foreign`); a path that is not a readable regular file is `db_error`. For kinds other than `current`, `older`, and `newer`, `mode`, `schema_version`, and `db_id` are `null`; `head_hash` is reported for `current` only (genesis hash when empty, or `null` if the head hash is undecodable) and `null` otherwise; counts are reported for `current` and `legacy_v1` and `null` otherwise; `expect_mode_ok` is `null` when `mode` is `null`; `path_ok` is `true` for `demo`, reports whether the real-mode path rule holds for `real` (answering with `path_ok: false` instead of refusing), and is `null` when `mode` is `null` or unknown.
 
-`./crm reset` is allowed only on an absent, `demo`, legacy v1, or older `demo` database. On a `real` database it returns `refused` (exit `1`) before any DDL with the file bytes unchanged; on foreign, damaged, newer, or unknown-mode files it returns `db_error` unchanged. When allowed, `reset` runs inside one `BEGIN IMMEDIATE` transaction, refuses unknown objects, drops tables children first, recreates schema v3 in `demo` mode with a new `db_id` and new audit chain, loads `demo.json`, and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
+`./crm reset` is allowed only on an absent, `demo`, legacy v1, or older `demo` database. On a `real` database it returns `refused` (exit `1`) before any DDL with the file bytes unchanged; on foreign, damaged, newer, or unknown-mode files it returns `db_error` unchanged. When allowed, `reset` runs inside one `BEGIN IMMEDIATE` transaction, refuses unknown objects, drops tables children first, recreates schema v4 in `demo` mode with a new `db_id` and new audit chain, loads `demo.json`, and records one `reset` audit entry for the actor who ran it. It requires `--yes` and an actor:
 
 ```sh
 ./crm reset --yes --actor "triage-agent"
@@ -314,7 +338,7 @@ Follow this checklist in order to store real contacts. Replace `/path/outside/re
    ./crm verify-audit --anchor-file /path/outside/repo/anchors/crm.anchor
    ```
 
-6. Enter contacts through the existing write commands (`contact add`, `note add`, `followup add`, and `followup close`). There is no import command and no delete command, and the audit trail is append-only, so do not paste example rows into the real database. Replace `<contact-name>` with a real contact name in quotes. Replace `<actor>` with an actor name, or omit `--actor` and export `AGENT_CRM_ACTOR`. Replace `<contact-id>` with `data.contact.id` from `contact add`, and replace `<followup-id>` with `data.followup.id` from `followup add`:
+6. Enter contacts through the existing write commands (`contact add`, `contact tier`, `note add`, `followup add`, `followup close`, `tier add`, and `tier set`). There is no import command and no delete command, and the audit trail is append-only, so do not paste example rows into the real database. Replace `<contact-name>` with a real contact name in quotes. Replace `<actor>` with an actor name, or omit `--actor` and export `AGENT_CRM_ACTOR`. Replace `<contact-id>` with `data.contact.id` from `contact add`, and replace `<followup-id>` with `data.followup.id` from `followup add`:
 
    ```sh
    ./crm contact add --kind person --name <contact-name> --actor <actor>
@@ -334,7 +358,7 @@ This list is not complete. This stage does not guarantee the following:
 - Integrity of `contacts`, `notes`, or `followups` rows. The hash chain covers audit entries only.
 - Detecting a truncated audit tail or a full database rewrite without an anchor file kept outside the database.
 - Anchor-file integrity. An anchor file only helps if the same user who can rewrite the database cannot also rewrite or truncate the anchor file.
-- Migrating real databases. No migration command ships yet, so older `real` databases return `db_error` and cannot be reset.
+- Migrating real databases. No migration command ships yet, so older `real` databases (including schema v3) return `db_error` and cannot be reset.
 
 See [Does not guarantee](docs/design-real-data-and-audit.md#does-not-guarantee-this-stage) and the verification limits in [`.agents/skills/verify-agent-crm/SKILL.md`](.agents/skills/verify-agent-crm/SKILL.md#limits) for the full list.
 

@@ -32,7 +32,7 @@ BUSY_TIMEOUT_MS = 5000
 BACKUP_BUSY_SLEEP_S = 0.05
 SQLITE_DONE = getattr(sqlite3, "SQLITE_DONE", 101)
 SQLITE_MAX_INT = (1 << 63) - 1
-SCHEMA_VERSION = 3
+SCHEMA_VERSION = 4
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
 TOMBSTONE_CHANGES = '{"redacted":true}'
 BAD_IDS_CAP = 100
@@ -42,6 +42,7 @@ MAX_PHYSICAL_WALK_STEPS = 4096
 VALID_KINDS = ("person", "organization")
 VALID_CHANNELS = ("note", "call", "email", "meeting")
 VALID_MODES = ("demo", "real")
+TIER_CADENCE_MAX_DAYS = 366
 
 Mode = Literal["demo", "real"]
 FileKind = Literal["absent", "legacy_v1", "current", "older", "newer", "damaged", "foreign"]
@@ -79,15 +80,24 @@ V3_OBJECTS: FrozenSet[Tuple[str, str]] = V2_OBJECTS | frozenset({
     ("trigger", "audit_entries_no_delete"),
     ("trigger", "audit_entries_append_only"),
 })
+V4_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
+    **V3_TABLE_COLUMNS,
+    "contacts": V1_TABLE_COLUMNS["contacts"] | frozenset({"tier_id"}),
+    "tiers": frozenset({"id", "name", "cadence_days"}),
+}
+V4_OBJECTS: FrozenSet[Tuple[str, str]] = V3_OBJECTS | frozenset({("table", "tiers")})
 SCHEMA_MANIFESTS: Dict[int, FrozenSet[Tuple[str, str]]] = {
     2: V2_OBJECTS,
     3: V3_OBJECTS,
+    4: V4_OBJECTS,
 }
 SCHEMA_TABLE_COLUMNS: Dict[int, Dict[str, FrozenSet[str]]] = {
     2: V2_TABLE_COLUMNS,
     3: V3_TABLE_COLUMNS,
+    4: V4_TABLE_COLUMNS,
 }
-CRM_OBJECT_NAMES: FrozenSet[str] = frozenset(name for _, name in V3_OBJECTS)
+CRM_OBJECT_NAMES: FrozenSet[str] = frozenset(name for _, name in V4_OBJECTS)
+COUNT_TABLES: Tuple[str, ...] = ("contacts", "notes", "followups", "tiers", "audit_entries")
 
 ERROR_EXIT_CODES: Dict[str, int] = {
     "invalid_args": 2,
@@ -100,12 +110,20 @@ ERROR_EXIT_CODES: Dict[str, int] = {
 }
 
 SCHEMA_STMTS: Tuple[str, ...] = (
+    """CREATE TABLE tiers (
+        id INTEGER PRIMARY KEY,
+        name TEXT NOT NULL UNIQUE
+            CHECK (typeof(name) = 'text' AND length(name) BETWEEN 1 AND 40 AND name NOT GLOB '*[^a-z0-9-]*'),
+        cadence_days INTEGER NOT NULL
+            CHECK (typeof(cadence_days) = 'integer' AND cadence_days BETWEEN 1 AND 366)
+    )""",
     """CREATE TABLE contacts (
         id INTEGER PRIMARY KEY,
         kind TEXT NOT NULL CHECK (kind IN ('person', 'organization')),
         name TEXT NOT NULL,
         email TEXT,
-        created_at TEXT NOT NULL
+        created_at TEXT NOT NULL,
+        tier_id INTEGER REFERENCES tiers(id)
     )""",
     """CREATE TABLE notes (
         id INTEGER PRIMARY KEY,
@@ -127,8 +145,11 @@ SCHEMA_STMTS: Tuple[str, ...] = (
     """CREATE TABLE audit_entries (
         id INTEGER PRIMARY KEY,
         actor TEXT NOT NULL,
-        action TEXT NOT NULL CHECK (action IN ('contact.add', 'note.add', 'followup.add', 'followup.close', 'reset')),
-        entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
+        action TEXT NOT NULL CHECK (action IN (
+            'contact.add', 'note.add', 'followup.add', 'followup.close', 'reset',
+            'tier.add', 'tier.set', 'contact.tier'
+        )),
+        entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database', 'tier')),
         entity_id INTEGER,
         changes TEXT NOT NULL,
         created_at TEXT NOT NULL,
@@ -196,6 +217,16 @@ UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z
 BASE10_INT_RE = re.compile(r"^[0-9]+$")
 NONNEG_INT_RE = re.compile(r"^(?:0|[1-9][0-9]{0,17})$")
 DB_ID_RE = re.compile(r"^[0-9a-f]{32}$")
+TIER_NAME_RE = re.compile(r"[a-z0-9-]{1,40}")
+
+# Contact rows as returned by contact add/list/show. The LEFT JOIN keeps a contact whose tier_id
+# no longer matches a tier (possible only through a direct SQLite edit) and reports its tier as null.
+CONTACT_SELECT_SQL = (
+    "SELECT id, kind, name, email, created_at, tier FROM ("
+    "SELECT c.id AS id, c.kind AS kind, c.name AS name, c.email AS email, "
+    "c.created_at AS created_at, t.name AS tier "
+    "FROM contacts c LEFT JOIN tiers t ON t.id = c.tier_id) AS contact_rows"
+)
 
 
 class CrmError(Exception):
@@ -296,6 +327,7 @@ class CommandSpec:
     requires_actor: bool
     usage: str
     handler: Callable[[Dict[str, Any], Optional[str], Target], Tuple[Optional[str], Dict[str, Any]]]
+    check_args: Optional[Callable[[Dict[str, Any]], None]] = None
 
 
 def now_utc() -> str:
@@ -629,6 +661,19 @@ def parse_limit(raw: str, _label: str) -> int:
     return int(digits)
 
 
+def parse_tier_name(raw: str, label: str) -> str:
+    if not TIER_NAME_RE.fullmatch(raw):
+        raise CrmError("invalid_args", f"{label} must be 1 to 40 characters from a-z, 0-9, and '-'.")
+    return raw
+
+
+def parse_cadence_days(raw: str, label: str) -> int:
+    digits = raw.lstrip("0")
+    if not BASE10_INT_RE.fullmatch(raw) or not digits or len(digits) > 3 or int(digits) > TIER_CADENCE_MAX_DAYS:
+        raise CrmError("invalid_args", f"{label} must be an integer from 1 to {TIER_CADENCE_MAX_DAYS}.")
+    return int(digits)
+
+
 def parse_text(raw: str, label: str) -> str:
     trimmed = check_utf8(raw, label).strip()
     if not trimmed:
@@ -671,6 +716,8 @@ def load_demo_seed(seed_path: Path = DEMO_SEED_PATH) -> Dict[str, List[Dict[str,
         not isinstance(payload.get(key), list) for key in ("contacts", "notes", "followups")
     ):
         raise CrmError("db_error", "demo.json must contain 'contacts', 'notes', and 'followups' lists.")
+    if not isinstance(payload.setdefault("tiers", []), list):
+        raise CrmError("db_error", "demo.json 'tiers' must be a list when present.")
     return payload
 
 
@@ -906,14 +953,16 @@ def create_schema(conn: sqlite3.Connection, mode: Mode, db_id: str) -> None:
 
 
 def drop_crm_tables(conn: sqlite3.Connection) -> None:
-    for table in ("followups", "notes", "contacts", "audit_entries", "crm_meta"):
+    for table in ("followups", "notes", "contacts", "tiers", "audit_entries", "crm_meta"):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
 
 
-def query_counts(conn: sqlite3.Connection) -> Dict[str, int]:
+def query_counts(conn: sqlite3.Connection) -> Dict[str, Optional[int]]:
+    # A legacy v1 file has no tiers table; its tiers count is null rather than an error.
+    present = {row[0] for row in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
     return {
-        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0]
-        for table in ("contacts", "notes", "followups", "audit_entries")
+        table: conn.execute(f"SELECT COUNT(*) FROM {table}").fetchone()[0] if table in present else None
+        for table in COUNT_TABLES
     }
 
 
@@ -929,8 +978,15 @@ def fetch_by_id(conn: sqlite3.Connection, sql: str, row_id: int, label: str) -> 
 def insert_seed_rows(conn: sqlite3.Connection, seed: Dict[str, List[Dict[str, Any]]]) -> None:
     try:
         conn.executemany(
-            "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, ?, ?, ?, ?)",
-            [(c["id"], c["kind"], c["name"], c.get("email"), c["created_at"]) for c in seed["contacts"]],
+            "INSERT INTO tiers (id, name, cadence_days) VALUES (?, ?, ?)",
+            [(t["id"], t["name"], t["cadence_days"]) for t in seed.get("tiers", [])],
+        )
+        conn.executemany(
+            "INSERT INTO contacts (id, kind, name, email, created_at, tier_id) VALUES (?, ?, ?, ?, ?, ?)",
+            [
+                (c["id"], c["kind"], c["name"], c.get("email"), c["created_at"], c.get("tier_id"))
+                for c in seed["contacts"]
+            ],
         )
         conn.executemany(
             "INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (?, ?, ?, ?, ?)",
@@ -1606,6 +1662,7 @@ def handle_reset(_args: Dict[str, Any], actor: Optional[str], target: Target) ->
         create_schema(conn, "demo", uuid.uuid4().hex)
         insert_seed_rows(conn, seed)
         changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}
+        changes["tiers"] = len(seed.get("tiers", []))
         audit_id = append_audit(conn, actor, "reset", "database", None, changes, now_utc())
         counts = query_counts(conn)
         conn.execute("COMMIT")
@@ -1639,12 +1696,7 @@ def _inspect_status(target: Target, uri_mode: str) -> Tuple[Optional[str], Dict[
         schema_version: Optional[int] = None
         db_id: Optional[str] = None
         head_hash: Optional[str] = None
-        counts: Dict[str, Optional[int]] = {
-            "contacts": None,
-            "notes": None,
-            "followups": None,
-            "audit_entries": None,
-        }
+        counts: Dict[str, Optional[int]] = {table: None for table in COUNT_TABLES}
 
         if kind in ("current", "older"):
             info = read_db_info(conn)
@@ -1685,10 +1737,7 @@ def handle_status(_args: Dict[str, Any], _actor: Optional[str], target: Target) 
             "schema_version": None,
             "db_id": None,
             "head_hash": None,
-            "contacts": None,
-            "notes": None,
-            "followups": None,
-            "audit_entries": None,
+            **{table: None for table in COUNT_TABLES},
             "expect_mode_ok": expect_mode_ok(None),
             "path_ok": status_path_ok(None, target),
         }
@@ -1711,7 +1760,7 @@ def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Targe
         )
         contact = {
             "id": int(cursor.lastrowid), "kind": args["kind"],
-            "name": args["name"], "email": args["email"], "created_at": created_at,
+            "name": args["name"], "email": args["email"], "created_at": created_at, "tier": None,
         }
         audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)
     return info.mode, {"contact": contact, "audit_id": audit_id}
@@ -1719,7 +1768,7 @@ def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Targe
 
 def handle_contact_list(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     with open_db(target, write=False) as (conn, info):
-        sql = "SELECT id, kind, name, email, created_at FROM contacts"
+        sql = CONTACT_SELECT_SQL
         params: List[Any] = []
         if args["name"] is not None:
             conn.create_function("contains_ci", 2, lambda text, sub: sub.casefold() in text.casefold())
@@ -1733,7 +1782,7 @@ def handle_contact_show(args: Dict[str, Any], _actor: Optional[str], target: Tar
     contact_id = args["id"]
     with open_db(target, write=False) as (conn, info):
         row = fetch_by_id(
-            conn, "SELECT id, kind, name, email, created_at FROM contacts WHERE id = ?", contact_id, "Contact",
+            conn, CONTACT_SELECT_SQL + " WHERE id = ?", contact_id, "Contact",
         )
         note_rows = conn.execute(
             "SELECT id, contact_id, channel, body, created_at FROM notes WHERE contact_id = ? ORDER BY id ASC",
@@ -1828,6 +1877,85 @@ def handle_followup_close(args: Dict[str, Any], actor: Optional[str], target: Ta
         changes = {"status": {"from": "open", "to": "closed"}, "closed_at": {"from": None, "to": closed_at}}
         audit_id = append_audit(conn, actor, "followup.close", "followup", followup["id"], changes, closed_at)
     return info.mode, {"followup": followup, "audit_id": audit_id}
+
+
+def _fetch_tier(conn: sqlite3.Connection, name: str) -> Optional[Dict[str, Any]]:
+    row = conn.execute("SELECT id, name, cadence_days FROM tiers WHERE name = ?", (name,)).fetchone()
+    return dict(row) if row is not None else None
+
+
+def handle_tier_list(_args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    with open_db(target, write=False) as (conn, info):
+        rows = conn.execute(
+            "SELECT t.id, t.name, t.cadence_days, "
+            "(SELECT COUNT(*) FROM contacts c WHERE c.tier_id = t.id) AS contacts "
+            "FROM tiers t ORDER BY t.cadence_days ASC, t.name ASC"
+        ).fetchall()
+    return info.mode, {"tiers": [dict(row) for row in rows]}
+
+
+def handle_tier_add(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    assert actor is not None
+    with open_db(target, write=True) as (conn, info):
+        if _fetch_tier(conn, args["name"]) is not None:
+            raise CrmError(
+                "invalid_args",
+                f"Tier '{args['name']}' already exists; use 'crm tier set' to change its cadence.",
+                details={"reason": "tier_exists"},
+            )
+        cursor = conn.execute(
+            "INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", (args["name"], args["cadence_days"]),
+        )
+        tier = {"id": int(cursor.lastrowid), "name": args["name"], "cadence_days": args["cadence_days"]}
+        audit_id = append_audit(conn, actor, "tier.add", "tier", tier["id"], tier)
+    return info.mode, {"tier": tier, "audit_id": audit_id}
+
+
+def handle_tier_set(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    assert actor is not None
+    with open_db(target, write=True) as (conn, info):
+        current = _fetch_tier(conn, args["name"])
+        if current is None:
+            raise CrmError("not_found", f"Tier '{args['name']}' was not found; use 'crm tier add' to create it.")
+        old_days = current["cadence_days"]
+        new_days = args["cadence_days"]
+        if old_days == new_days:
+            return info.mode, {"tier": current, "changed": False, "audit_id": None}
+        conn.execute("UPDATE tiers SET cadence_days = ? WHERE id = ?", (new_days, current["id"]))
+        tier = {**current, "cadence_days": new_days}
+        changes = {"cadence_days": {"from": old_days, "to": new_days}}
+        audit_id = append_audit(conn, actor, "tier.set", "tier", tier["id"], changes)
+    return info.mode, {"tier": tier, "changed": True, "audit_id": audit_id}
+
+
+def check_contact_tier_args(args: Dict[str, Any]) -> None:
+    if (args["tier"] is None) == (not args["clear"]):
+        raise CrmError("invalid_args", "contact.tier requires exactly one of --tier <name> or --clear.")
+
+
+def handle_contact_tier(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    assert actor is not None
+    contact_id = args["id"]
+    with open_db(target, write=True) as (conn, info):
+        row = fetch_by_id(
+            conn,
+            "SELECT c.id, c.tier_id, t.name AS tier FROM contacts c LEFT JOIN tiers t ON t.id = c.tier_id WHERE c.id = ?",
+            contact_id,
+            "Contact",
+        )
+        new_tier_id: Optional[int] = None
+        new_name: Optional[str] = None
+        if not args["clear"]:
+            tier = _fetch_tier(conn, args["tier"])
+            if tier is None:
+                raise CrmError("not_found", f"Tier '{args['tier']}' was not found.")
+            new_tier_id, new_name = tier["id"], tier["name"]
+        if row["tier_id"] == new_tier_id:
+            return info.mode, {"contact_id": contact_id, "tier": new_name, "changed": False, "audit_id": None}
+        conn.execute("UPDATE contacts SET tier_id = ? WHERE id = ?", (new_tier_id, contact_id))
+        changes = {"tier": {"from": row["tier"], "to": new_name}}
+        audit_id = append_audit(conn, actor, "contact.tier", "contact", contact_id, changes)
+    return info.mode, {"contact_id": contact_id, "tier": new_name, "changed": True, "audit_id": audit_id}
 
 
 def _reject_json_constant(token: str) -> Any:
@@ -2161,6 +2289,18 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
     ("contact", "show"): CommandSpec(
         "contact.show", "id", {}, False, "crm contact show <id>", handle_contact_show,
     ),
+    ("contact", "tier"): CommandSpec(
+        "contact.tier", "id",
+        {
+            "--tier": FlagSpec("tier", parse_tier_name),
+            "--clear": FlagSpec("clear", default=False, takes_value=False),
+            "--actor": ACTOR_FLAG,
+        },
+        True,
+        "crm contact tier <id> (--tier <name> | --clear) [--actor <name>]",
+        handle_contact_tier,
+        check_contact_tier_args,
+    ),
     ("note", "add"): CommandSpec(
         "note.add", None,
         {
@@ -2194,6 +2334,31 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
         "followup.close", "id", {"--actor": ACTOR_FLAG},
         True, "crm followup close <id> [--actor <name>]", handle_followup_close,
     ),
+    ("tier", "list"): CommandSpec(
+        "tier.list", None, {}, False, "crm tier list", handle_tier_list,
+    ),
+    ("tier", "add"): CommandSpec(
+        "tier.add", None,
+        {
+            "--name": FlagSpec("name", parse_tier_name, required=True),
+            "--cadence-days": FlagSpec("cadence_days", parse_cadence_days, required=True),
+            "--actor": ACTOR_FLAG,
+        },
+        True,
+        "crm tier add --name <name> --cadence-days <1..366> [--actor <name>]",
+        handle_tier_add,
+    ),
+    ("tier", "set"): CommandSpec(
+        "tier.set", None,
+        {
+            "--name": FlagSpec("name", parse_tier_name, required=True),
+            "--cadence-days": FlagSpec("cadence_days", parse_cadence_days, required=True),
+            "--actor": ACTOR_FLAG,
+        },
+        True,
+        "crm tier set --name <name> --cadence-days <1..366> [--actor <name>]",
+        handle_tier_set,
+    ),
     ("audit",): CommandSpec(
         "audit", None,
         {"--by": FlagSpec("by", parse_text), "--limit": FlagSpec("limit", parse_limit, default=20)},
@@ -2214,7 +2379,7 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
     ),
 }
 
-COMMAND_GROUPS = {"contact", "note", "followup"}
+COMMAND_GROUPS = {"contact", "note", "followup", "tier"}
 
 
 def format_help(prefix: Optional[Tuple[str, ...]] = None) -> str:
@@ -2298,6 +2463,8 @@ def validate_command_args(
         raw_val = raw_flags[flag_name]
         validated[flag_spec.dest] = flag_spec.parse(raw_val, flag_name) if flag_spec.parse else raw_val
 
+    if spec.check_args is not None:
+        spec.check_args(validated)
     return validated
 
 

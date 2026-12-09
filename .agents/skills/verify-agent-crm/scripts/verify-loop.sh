@@ -271,7 +271,7 @@ def parse_single_json(stdout: str, stderr: str) -> Dict[str, Any]:
 def derive_entry_point(argv: List[str]) -> str:
     if not argv:
         return "./crm"
-    if argv[0] in ("contact", "note", "followup") and len(argv) > 1 and not argv[1].startswith("-"):
+    if argv[0] in ("contact", "note", "followup", "tier") and len(argv) > 1 and not argv[1].startswith("-"):
         return f"./crm {argv[0]} {argv[1]}"
     return f"./crm {argv[0]}"
 
@@ -408,7 +408,14 @@ try:
         "contacts": len(seed["contacts"]),
         "notes": len(seed["notes"]),
         "followups": len(seed["followups"]),
+        "tiers": len(seed.get("tiers", [])),
     }
+    seed_tier_names = {t["id"]: t["name"] for t in seed.get("tiers", [])}
+
+    def expected_contact_output(seed_contact: Dict[str, Any]) -> Dict[str, Any]:
+        out = {k: v for k, v in seed_contact.items() if k != "tier_id"}
+        out["tier"] = seed_tier_names.get(seed_contact.get("tier_id"))
+        return out
 
     source_db = Path(source_dir) / "data" / "crm.db"
     source_db_before = stat_file(source_db)
@@ -446,7 +453,7 @@ try:
     current_step, current_feature, current_entry = "preinit.missing_subcommand", "error-unknown-command", "./crm"
     rc, res = run_crm(current_step, current_feature, [])
     check_error(rc, res, 2, "invalid_args", None, "no args")
-    for grp in ("contact", "note", "followup"):
+    for grp in ("contact", "note", "followup", "tier"):
         rc, res = run_crm(current_step, current_feature, [grp])
         check_error(rc, res, 2, "invalid_args", None, f"bare group {grp}")
     record_step(current_step, current_feature, current_entry, True, "no-args and bare group commands exited 2 with invalid_args and command=null")
@@ -565,10 +572,16 @@ try:
     check(contact["kind"] == "person", f"unexpected kind: {contact}")
     check(contact["name"] == "Ada Lovelace", f"name was not trimmed: {contact}")
     check(contact["email"] == "ada@example.com", f"email was not trimmed: {contact}")
+    check("tier" in contact and contact["tier"] is None, f"expected tier=null on contact add: {contact}")
     check_utc_recent(contact["created_at"], before_add, after_add, "contact.created_at")
     check(res["data"]["audit_id"] == 1, f"expected audit_id=1, got {res['data']}")
     audit_windows[1] = (before_add, after_add)
-    record_step(current_step, current_feature, current_entry, True, f"created trimmed contact id={contact_id} with current created_at, audit_id=1")
+    rc, res_add_show = run_crm(current_step, current_feature, ["contact", "show", str(contact_id)])
+    check(
+        rc == 0 and res_add_show.get("ok") is True and res_add_show["data"]["contact"] == contact,
+        f"contact show after add must return the added contact including tier=null: {res_add_show}",
+    )
+    record_step(current_step, current_feature, current_entry, True, f"created trimmed contact id={contact_id} with current created_at, tier=null, audit_id=1")
 
     def check_audit_append_only(db_path: Path, label: str) -> None:
         aconn = sqlite3.connect(str(db_path))
@@ -1260,7 +1273,7 @@ try:
     record_step(current_step, current_feature, current_entry, True, f"reset reloaded demo counts {expected_seed_counts} with audit_id=1")
 
     current_step, current_feature, current_entry = "reset.full_readback", "reset-wipe-and-audit", "./crm contact list"
-    expected_contacts = sorted(seed["contacts"], key=lambda c: c["id"])
+    expected_contacts = [expected_contact_output(c) for c in sorted(seed["contacts"], key=lambda c: c["id"])]
     rc, res = run_crm(current_step, current_feature, ["contact", "list", "--limit", "500"])
     check(rc == 0 and res.get("ok") is True, f"contact list after reset failed: {res}")
     check(res["data"]["contacts"] == expected_contacts, f"reset contacts mismatch: got {res['data']['contacts']!r}, expected {expected_contacts!r}")
@@ -1273,7 +1286,7 @@ try:
         expected_fups = sorted([f for f in seed["followups"] if f["contact_id"] == cid], key=lambda f: (f["due_at"], f["id"]))
         check(show_res["data"]["notes"] == expected_notes, f"reset notes for contact {cid} mismatch: got {show_res['data']['notes']!r}, expected {expected_notes!r}")
         check(show_res["data"]["followups"] == expected_fups, f"reset followups for contact {cid} mismatch: got {show_res['data']['followups']!r}, expected {expected_fups!r}")
-    record_step(current_step, current_feature, current_entry, True, "full-row read-back after reset matched every contact, note, and followup in demo.json")
+    record_step(current_step, current_feature, current_entry, True, "full-row read-back after reset matched every contact (with its seeded tier name), note, and followup in demo.json")
 
     current_step, current_feature, current_entry = "reset.audit_verify", "reset-wipe-and-audit", "./crm audit"
     rc, res = run_crm(current_step, current_feature, ["audit"])
@@ -1305,7 +1318,7 @@ try:
     st_data = res["data"]
     check(st_data["kind"] == "current", f"expected kind='current', got {st_data}")
     check(st_data["mode"] == "demo", f"expected data.mode='demo', got {st_data}")
-    check(st_data["schema_version"] == 3, f"expected schema_version=3, got {st_data}")
+    check(st_data["schema_version"] == 4, f"expected schema_version=4, got {st_data}")
     check(isinstance(st_data["db_id"], str) and bool(re.fullmatch(r"[0-9a-f]{32}", st_data["db_id"])), f"invalid db_id: {st_data}")
     check(isinstance(st_data["head_hash"], str) and bool(re.fullmatch(r"[0-9a-f]{64}", st_data["head_hash"])), f"invalid head_hash: {st_data}")
     for key, count in expected_seed_counts.items():
@@ -1326,6 +1339,7 @@ try:
         and abs_data["contacts"] is None
         and abs_data["notes"] is None
         and abs_data["followups"] is None
+        and abs_data["tiers"] is None
         and abs_data["audit_entries"] is None
         and abs_data["expect_mode_ok"] is None
         and abs_data["path_ok"] is None,
@@ -1345,7 +1359,7 @@ try:
             rc_ex == 0 and res_ex.get("ok") is True and res_ex["data"]["kind"] == "current" and res_ex["data"]["expect_mode_ok"] is False,
             f"status should stay exempt for AGENT_CRM_EXPECT_MODE={em_val!r}: {res_ex}",
         )
-    record_step(current_step, current_feature, current_entry, True, "status reported demo schema_version=3 with db_id and head_hash, absent kind without creating file, and EXPECT_MODE exemption")
+    record_step(current_step, current_feature, current_entry, True, "status reported demo schema_version=4 with db_id and head_hash, absent kind without creating file, and EXPECT_MODE exemption")
 
     current_step, current_feature, current_entry = "legacy.refused", "legacy-v1-and-real-guard", "./crm contact list"
     legacy_db = Path(work_dir) / "legacy_v1.db"
@@ -1410,7 +1424,8 @@ try:
         and st_v1["data"]["db_id"] is None
         and st_v1["data"]["head_hash"] is None
         and st_v1["data"]["expect_mode_ok"] is None
-        and st_v1["data"]["contacts"] == 1,
+        and st_v1["data"]["contacts"] == 1
+        and st_v1["data"]["tiers"] is None,
         f"unexpected legacy v1 status: {st_v1}",
     )
     check(legacy_db.read_bytes() == v1_bytes, "legacy v1 bytes changed after status")
@@ -1429,14 +1444,14 @@ try:
         and st_rebuilt.get("mode") == "demo"
         and st_rebuilt["data"]["kind"] == "current"
         and st_rebuilt["data"]["mode"] == "demo"
-        and st_rebuilt["data"]["schema_version"] == 3
+        and st_rebuilt["data"]["schema_version"] == 4
         and isinstance(st_rebuilt["data"]["db_id"], str)
         and bool(re.fullmatch(r"[0-9a-f]{32}", st_rebuilt["data"]["db_id"]))
         and isinstance(st_rebuilt["data"]["head_hash"], str)
         and bool(re.fullmatch(r"[0-9a-f]{64}", st_rebuilt["data"]["head_hash"])),
         f"unexpected status after legacy reset: {st_rebuilt}",
     )
-    record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v3 demo with demo counts, db_id, and head_hash")
+    record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v4 demo with demo counts, db_id, and head_hash")
 
     current_step, current_feature, current_entry = "meta.insert_or_replace_blocked", "meta-triggers", "sqlite3"
     meta_db = Path(work_dir) / "meta_probe.db"
@@ -1477,12 +1492,20 @@ try:
     real_conn = sqlite3.connect(str(real_db))
     real_conn.executescript(
         f"""
+        CREATE TABLE tiers (
+            id INTEGER PRIMARY KEY,
+            name TEXT NOT NULL UNIQUE
+                CHECK (typeof(name) = 'text' AND length(name) BETWEEN 1 AND 40 AND name NOT GLOB '*[^a-z0-9-]*'),
+            cadence_days INTEGER NOT NULL
+                CHECK (typeof(cadence_days) = 'integer' AND cadence_days BETWEEN 1 AND 366)
+        );
         CREATE TABLE contacts (
             id INTEGER PRIMARY KEY,
             kind TEXT NOT NULL CHECK (kind IN ('person', 'organization')),
             name TEXT NOT NULL,
             email TEXT,
-            created_at TEXT NOT NULL
+            created_at TEXT NOT NULL,
+            tier_id INTEGER REFERENCES tiers(id)
         );
         CREATE TABLE notes (
             id INTEGER PRIMARY KEY,
@@ -1504,8 +1527,11 @@ try:
         CREATE TABLE audit_entries (
             id INTEGER PRIMARY KEY,
             actor TEXT NOT NULL,
-            action TEXT NOT NULL CHECK (action IN ('contact.add', 'note.add', 'followup.add', 'followup.close', 'reset')),
-            entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database')),
+            action TEXT NOT NULL CHECK (action IN (
+                'contact.add', 'note.add', 'followup.add', 'followup.close', 'reset',
+                'tier.add', 'tier.set', 'contact.tier'
+            )),
+            entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database', 'tier')),
             entity_id INTEGER,
             changes TEXT NOT NULL,
             created_at TEXT NOT NULL,
@@ -1567,7 +1593,7 @@ try:
             SELECT RAISE(ABORT, 'audit_entries is append-only');
         END;
         INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash)
-        VALUES (1, 3, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z', '{real_genesis}');
+        VALUES (1, 4, 'real', '11111111111111111111111111111111', '2026-01-01T00:00:00Z', '{real_genesis}');
         INSERT INTO contacts (id, kind, name, email, created_at)
         VALUES (1, 'person', 'Real Contact', 'real@example.com', '2026-01-01T00:00:00Z');
         """
@@ -2275,6 +2301,7 @@ try:
             "contacts": 0,
             "notes": 0,
             "followups": 0,
+            "tiers": 0,
             "audit_entries": 0,
         },
         f"real init failed: {res}",
@@ -2672,6 +2699,7 @@ try:
             "contacts": demo_st_bak["data"]["contacts"],
             "notes": demo_st_bak["data"]["notes"],
             "followups": demo_st_bak["data"]["followups"],
+            "tiers": demo_st_bak["data"]["tiers"],
             "audit_entries": demo_st_bak["data"]["audit_entries"],
             "head_hash": demo_st_bak["data"]["head_hash"],
             "chain_ok": True,
@@ -2814,6 +2842,7 @@ try:
             "contacts": real_st_bak["data"]["contacts"],
             "notes": real_st_bak["data"]["notes"],
             "followups": real_st_bak["data"]["followups"],
+            "tiers": real_st_bak["data"]["tiers"],
             "audit_entries": real_st_bak["data"]["audit_entries"],
             "head_hash": real_st_bak["data"]["head_hash"],
             "chain_ok": True,
@@ -2994,6 +3023,181 @@ try:
         f"restored post-write anchor advance failed: {rest_va_after}",
     )
     record_step(current_step, current_feature, current_entry, True, "restore recipe (copy, chmod 600, verify-audit matching head_hash, status preserving mode/db_id, new anchor, contact add + readback) succeeded")
+
+    # Phase 7c: Relationship tiers on a fresh demo DB (tier list/add/set, contact tier, audit entries).
+    cadence_db = Path(work_dir) / "cadence" / "crm.db"
+
+    def cadence_audit_count() -> int:
+        rc_c, st_c = run_crm(current_step, current_feature, ["status"], db_env=str(cadence_db))
+        check(rc_c == 0 and st_c.get("ok") is True, f"cadence status failed: {st_c}")
+        return st_c["data"]["audit_entries"]
+
+    def cadence_latest_audit() -> Dict[str, Any]:
+        rc_a, res_a = run_crm(current_step, current_feature, ["audit", "--limit", "1"], db_env=str(cadence_db))
+        check(rc_a == 0 and res_a.get("ok") is True and len(res_a["data"]["entries"]) == 1, f"cadence audit failed: {res_a}")
+        return res_a["data"]["entries"][0]
+
+    def cadence_tier_list() -> List[Dict[str, Any]]:
+        rc_l, res_l = run_crm(current_step, current_feature, ["tier", "list"], db_env=str(cadence_db))
+        check(rc_l == 0 and res_l.get("ok") is True and res_l.get("command") == "tier.list", f"tier list failed: {res_l}")
+        return res_l["data"]["tiers"]
+
+    current_step, current_feature, current_entry = "cadence.demo_tiers_seeded", "cadence-tiers", "./crm tier list"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True and res["data"]["tiers"] == expected_seed_counts["tiers"], f"cadence init failed: {res}")
+    rc, res = run_crm(current_step, current_feature, ["tier", "list"], db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "tier.list" and res.get("mode") == "demo", f"tier list failed: {res}")
+    seed_tier_counts = {t["id"]: 0 for t in seed.get("tiers", [])}
+    for c in seed["contacts"]:
+        if c.get("tier_id") in seed_tier_counts:
+            seed_tier_counts[c["tier_id"]] += 1
+    expected_seed_tiers = [
+        {**t, "contacts": seed_tier_counts[t["id"]]}
+        for t in sorted(seed.get("tiers", []), key=lambda t: (t["cadence_days"], t["name"]))
+    ]
+    check(res["data"] == {"tiers": expected_seed_tiers}, f"seeded tiers mismatch: got {res['data']}, expected {expected_seed_tiers}")
+    record_step(current_step, current_feature, current_entry, True, f"tier list returned the seeded tiers by cadence ascending with contact counts: {expected_seed_tiers}")
+
+    current_step, current_feature, current_entry = "cadence.tier_add", "cadence-tiers", "./crm tier add"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["tier", "add", "--name", "vip", "--cadence-days", "2", "--actor", "cadence-agent"], db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "tier.add", f"tier add failed: {res}")
+    vip = res["data"]["tier"]
+    check(vip["name"] == "vip" and vip["cadence_days"] == 2 and isinstance(vip["id"], int), f"unexpected tier row: {vip}")
+    check(res["data"]["audit_id"] == before_count + 1 and cadence_audit_count() == before_count + 1, f"tier add did not append one audit entry: {res}")
+    entry = cadence_latest_audit()
+    check(
+        entry["id"] == res["data"]["audit_id"] and entry["actor"] == "cadence-agent" and entry["action"] == "tier.add"
+        and entry["entity_type"] == "tier" and entry["entity_id"] == vip["id"] and entry["changes"] == vip,
+        f"unexpected tier.add audit entry: {entry}",
+    )
+    record_step(current_step, current_feature, current_entry, True, f"tier add created {vip} with tier.add audit entry id={entry['id']}")
+
+    current_step, current_feature, current_entry = "cadence.tier_add_exists", "cadence-tiers", "./crm tier add"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["tier", "add", "--name", "vip", "--cadence-days", "9"], actor_env="cadence-agent", db_env=str(cadence_db))
+    check_error(rc, res, 2, "invalid_args", "tier.add", current_step)
+    check(res["error"].get("details") == {"reason": "tier_exists"}, f"expected details.reason=tier_exists: {res}")
+    check(cadence_audit_count() == before_count, "tier add on an existing name wrote an audit entry")
+    check([t for t in cadence_tier_list() if t["name"] == "vip"][0]["cadence_days"] == 2, "tier add on an existing name changed its cadence")
+    record_step(current_step, current_feature, current_entry, True, "tier add on an existing name exited 2 with invalid_args, details.reason=tier_exists, nothing written")
+
+    current_step, current_feature, current_entry = "cadence.tier_set_update", "cadence-tiers", "./crm tier set"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["tier", "set", "--name", "key", "--cadence-days", "2", "--actor", "cadence-agent"], db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "tier.set", f"tier set failed: {res}")
+    check(res["data"]["tier"]["name"] == "key" and res["data"]["tier"]["cadence_days"] == 2 and res["data"]["changed"] is True, f"unexpected tier set data: {res}")
+    check(res["data"]["audit_id"] == before_count + 1 and cadence_audit_count() == before_count + 1, f"tier set did not append one audit entry: {res}")
+    entry = cadence_latest_audit()
+    check(
+        entry["id"] == res["data"]["audit_id"] and entry["action"] == "tier.set" and entry["entity_type"] == "tier"
+        and entry["entity_id"] == res["data"]["tier"]["id"] and entry["changes"] == {"cadence_days": {"from": 3, "to": 2}},
+        f"unexpected tier.set audit entry: {entry}",
+    )
+    check([t for t in cadence_tier_list() if t["name"] == "key"][0]["cadence_days"] == 2, "tier set change not persisted")
+    record_step(current_step, current_feature, current_entry, True, "tier set key 3 -> 2 returned changed=true with tier.set audit changes from 3 to 2")
+
+    current_step, current_feature, current_entry = "cadence.tier_set_missing", "cadence-tiers", "./crm tier set"
+    before_count = cadence_audit_count()
+    before_tiers = cadence_tier_list()
+    rc, res = run_crm(current_step, current_feature, ["tier", "set", "--name", "weekyl", "--cadence-days", "7", "--actor", "cadence-agent"], db_env=str(cadence_db))
+    check_error(rc, res, 1, "not_found", "tier.set", current_step)
+    check(cadence_tier_list() == before_tiers and cadence_audit_count() == before_count, "tier set on a missing name created a tier or wrote an audit entry")
+    record_step(current_step, current_feature, current_entry, True, "tier set on a typo name exited 1 with not_found and created no tier or audit entry")
+
+    current_step, current_feature, current_entry = "cadence.tier_set_noop", "cadence-tiers", "./crm tier set"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["tier", "set", "--name", "key", "--cadence-days", "2", "--actor", "cadence-agent"], db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True, f"tier set no-op failed: {res}")
+    check(res["data"]["changed"] is False and res["data"]["audit_id"] is None and res["data"]["tier"]["cadence_days"] == 2, f"unexpected no-op tier set data: {res}")
+    check(cadence_audit_count() == before_count, "tier set no-op wrote an audit entry")
+    record_step(current_step, current_feature, current_entry, True, "tier set to the current cadence returned changed=false, audit_id=null, and wrote no audit entry")
+
+    current_step, current_feature, current_entry = "cadence.tier_invalid", "cadence-tiers", "./crm tier add"
+    before_count = cadence_audit_count()
+    before_tiers = cadence_tier_list()
+    for bad_argv in (
+        ["tier", "add", "--name", "bad", "--cadence-days", "0"],
+        ["tier", "add", "--name", "bad", "--cadence-days", "367"],
+        ["tier", "add", "--name", "bad", "--cadence-days", "abc"],
+        ["tier", "add", "--name", "Key", "--cadence-days", "3"],
+        ["tier", "add", "--name", "a b", "--cadence-days", "3"],
+        ["tier", "set", "--name", "key", "--cadence-days", "0"],
+    ):
+        rc, res = run_crm(current_step, current_feature, bad_argv, actor_env="cadence-agent", db_env=str(cadence_db))
+        check_error(rc, res, 2, "invalid_args", f"tier.{bad_argv[1]}", f"{current_step} {bad_argv}")
+    check(cadence_tier_list() == before_tiers and cadence_audit_count() == before_count, "invalid tier input changed tiers or audit entries")
+    record_step(current_step, current_feature, current_entry, True, "cadence 0, 367, abc and names Key, 'a b' exited 2 with invalid_args and wrote nothing")
+
+    current_step, current_feature, current_entry = "cadence.tier_list_order", "cadence-tiers", "./crm tier list"
+    rc, res = run_crm(current_step, current_feature, ["tier", "add", "--name", "aa-close", "--cadence-days", "30"], actor_env="cadence-agent", db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True, f"tie-break tier add failed: {res}")
+    listed = [(t["name"], t["cadence_days"]) for t in cadence_tier_list()]
+    expected_order = sorted(listed, key=lambda t: (t[1], t[0]))
+    check(listed == expected_order, f"tier list not ordered by cadence_days then name: {listed}")
+    check(listed.index(("aa-close", 30)) < listed.index(("monthly", 30)), f"newer tier with an earlier name must sort first on a cadence tie: {listed}")
+    record_step(current_step, current_feature, current_entry, True, f"tier list ordered by cadence_days then name: {listed}")
+
+    seed_untiered = [c["id"] for c in sorted(seed["contacts"], key=lambda c: c["id"]) if c.get("tier_id") is None]
+    tier_probe_cid = seed_untiered[0] if seed_untiered else None
+    if tier_probe_cid is None:
+        rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Tier Probe"], actor_env="cadence-agent", db_env=str(cadence_db))
+        check(rc == 0 and res.get("ok") is True, f"tier probe contact add failed: {res}")
+        tier_probe_cid = res["data"]["contact"]["id"]
+
+    current_step, current_feature, current_entry = "cadence.contact_tier_set", "cadence-contact-tier", "./crm contact tier"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(tier_probe_cid), "--tier", "monthly", "--actor", "cadence-agent"], db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "contact.tier", f"contact tier failed: {res}")
+    check(
+        res["data"]["contact_id"] == tier_probe_cid and res["data"]["tier"] == "monthly" and res["data"]["changed"] is True
+        and res["data"]["audit_id"] == before_count + 1,
+        f"unexpected contact tier data: {res}",
+    )
+    entry = cadence_latest_audit()
+    check(
+        entry["id"] == res["data"]["audit_id"] and entry["action"] == "contact.tier" and entry["entity_type"] == "contact"
+        and entry["entity_id"] == tier_probe_cid and entry["changes"] == {"tier": {"from": None, "to": "monthly"}},
+        f"unexpected contact.tier audit entry: {entry}",
+    )
+    rc, res_show = run_crm(current_step, current_feature, ["contact", "show", str(tier_probe_cid)], db_env=str(cadence_db))
+    check(rc == 0 and res_show["data"]["contact"]["tier"] == "monthly", f"contact show did not report the new tier: {res_show}")
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(tier_probe_cid), "--tier", "monthly"], actor_env="cadence-agent", db_env=str(cadence_db))
+    check(rc == 0 and res["data"] == {"contact_id": tier_probe_cid, "tier": "monthly", "changed": False, "audit_id": None}, f"unexpected no-op contact tier: {res}")
+    check(cadence_audit_count() == before_count, "contact tier no-op wrote an audit entry")
+    record_step(current_step, current_feature, current_entry, True, f"contact tier {tier_probe_cid} --tier monthly audited from null to monthly; repeating it returned changed=false with no audit entry")
+
+    current_step, current_feature, current_entry = "cadence.contact_tier_clear", "cadence-contact-tier", "./crm contact tier"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(tier_probe_cid), "--clear", "--actor", "cadence-agent"], db_env=str(cadence_db))
+    check(rc == 0 and res.get("ok") is True, f"contact tier --clear failed: {res}")
+    check(res["data"]["tier"] is None and res["data"]["changed"] is True and res["data"]["audit_id"] == before_count + 1, f"unexpected clear data: {res}")
+    entry = cadence_latest_audit()
+    check(entry["action"] == "contact.tier" and entry["changes"] == {"tier": {"from": "monthly", "to": None}}, f"unexpected clear audit entry: {entry}")
+    rc, res_list = run_crm(current_step, current_feature, ["contact", "list", "--limit", "500"], db_env=str(cadence_db))
+    check(rc == 0 and [c["tier"] for c in res_list["data"]["contacts"] if c["id"] == tier_probe_cid] == [None], f"contact list did not report tier=null after clear: {res_list}")
+    record_step(current_step, current_feature, current_entry, True, f"contact tier {tier_probe_cid} --clear audited from monthly to null and contact list shows tier=null")
+
+    current_step, current_feature, current_entry = "cadence.contact_tier_unknown", "cadence-contact-tier", "./crm contact tier"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(tier_probe_cid), "--tier", "nope"], actor_env="cadence-agent", db_env=str(cadence_db))
+    check_error(rc, res, 1, "not_found", "contact.tier", "unknown tier")
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", "999999", "--tier", "key"], actor_env="cadence-agent", db_env=str(cadence_db))
+    check_error(rc, res, 1, "not_found", "contact.tier", "unknown contact")
+    check(cadence_audit_count() == before_count, "unknown contact or tier wrote an audit entry")
+    record_step(current_step, current_feature, current_entry, True, "contact tier with an unknown tier or contact exited 1 with not_found and wrote nothing")
+
+    current_step, current_feature, current_entry = "cadence.contact_tier_both", "cadence-contact-tier", "./crm contact tier"
+    before_count = cadence_audit_count()
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(tier_probe_cid), "--tier", "key", "--clear"], actor_env="cadence-agent", db_env=str(cadence_db))
+    check_error(rc, res, 2, "invalid_args", "contact.tier", "both --tier and --clear")
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(tier_probe_cid)], actor_env="cadence-agent", db_env=str(cadence_db))
+    check_error(rc, res, 2, "invalid_args", "contact.tier", "neither --tier nor --clear")
+    check(cadence_audit_count() == before_count, "contact tier with both or neither flag wrote an audit entry")
+    rc, va = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(cadence_db))
+    check(rc == 0 and va.get("ok") is True and va["data"]["bad_count"] == 0 and va["data"]["entries"] == before_count, f"audit chain broken after tier writes: {va}")
+    record_step(current_step, current_feature, current_entry, True, "contact tier with both or neither of --tier/--clear exited 2 with invalid_args; verify-audit clean after all tier writes")
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"

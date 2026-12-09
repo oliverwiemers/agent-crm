@@ -1179,6 +1179,124 @@ def mut_backup_raw_file_copy(src: str) -> str:
 
 
 # (group, name, expected_failed_step, mutator)
+# --- Cadence tier mutants ---
+
+def mut_contact_tier_unaudited(src: str) -> str:
+    return replace_once(
+        src,
+        '        audit_id = append_audit(conn, actor, "contact.tier", "contact", contact_id, changes)',
+        '        audit_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM audit_entries").fetchone()[0]',
+    )
+
+
+def mut_tier_set_unaudited(src: str) -> str:
+    return replace_once(
+        src,
+        '        audit_id = append_audit(conn, actor, "tier.set", "tier", tier["id"], changes)',
+        '        audit_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM audit_entries").fetchone()[0]',
+    )
+
+
+def mut_tier_add_unaudited(src: str) -> str:
+    return replace_once(
+        src,
+        '        audit_id = append_audit(conn, actor, "tier.add", "tier", tier["id"], tier)',
+        '        audit_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM audit_entries").fetchone()[0]',
+    )
+
+
+def mut_noop_writes_audit(src: str) -> str:
+    return replace_once(
+        src,
+        '            return info.mode, {"tier": current, "changed": False, "audit_id": None}',
+        '            append_audit(conn, actor, "tier.set", "tier", current["id"], {"cadence_days": {"from": old_days, "to": new_days}})\n'
+        '            return info.mode, {"tier": current, "changed": False, "audit_id": None}',
+    )
+
+
+def mut_contact_tier_noop_writes_audit(src: str) -> str:
+    return replace_once(
+        src,
+        '            return info.mode, {"contact_id": contact_id, "tier": new_name, "changed": False, "audit_id": None}',
+        '            append_audit(conn, actor, "contact.tier", "contact", contact_id, {"tier": {"from": row["tier"], "to": new_name}})\n'
+        '            return info.mode, {"contact_id": contact_id, "tier": new_name, "changed": False, "audit_id": None}',
+    )
+
+
+def mut_tier_set_creates_missing(src: str) -> str:
+    return replace_once(
+        src,
+        '            raise CrmError("not_found", f"Tier \'{args[\'name\']}\' was not found; use \'crm tier add\' to create it.")',
+        '            cur = conn.execute("INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", (args["name"], args["cadence_days"]))\n'
+        '            current = {"id": int(cur.lastrowid), "name": args["name"], "cadence_days": args["cadence_days"]}',
+    )
+
+
+def mut_tier_add_exists_db_error(src: str) -> str:
+    return replace_once(
+        src,
+        '        if _fetch_tier(conn, args["name"]) is not None:',
+        '        if False:',
+    )
+
+
+def mut_cadence_days_parser_unbounded(src: str) -> str:
+    return replace_once(
+        src,
+        '    if not BASE10_INT_RE.fullmatch(raw) or not digits or len(digits) > 3 or int(digits) > TIER_CADENCE_MAX_DAYS:',
+        '    if not BASE10_INT_RE.fullmatch(raw) or not digits:',
+    )
+
+
+def mut_tier_list_cadence_desc(src: str) -> str:
+    return replace_once(
+        src,
+        '"FROM tiers t ORDER BY t.cadence_days ASC, t.name ASC"',
+        '"FROM tiers t ORDER BY t.cadence_days DESC, t.name ASC"',
+    )
+
+
+def mut_tier_list_tiebreak_id(src: str) -> str:
+    return replace_once(
+        src,
+        '"FROM tiers t ORDER BY t.cadence_days ASC, t.name ASC"',
+        '"FROM tiers t ORDER BY t.cadence_days ASC, t.id ASC"',
+    )
+
+
+def mut_contact_outputs_drop_tier(src: str) -> str:
+    return replace_once(
+        src,
+        '    "SELECT id, kind, name, email, created_at, tier FROM ("',
+        '    "SELECT id, kind, name, email, created_at FROM ("',
+    )
+
+
+def mut_contact_tier_clear_noop(src: str) -> str:
+    return replace_once(
+        src,
+        '        if row["tier_id"] == new_tier_id:',
+        '        if args["clear"] or row["tier_id"] == new_tier_id:',
+    )
+
+
+def mut_contact_tier_unknown_db_error(src: str) -> str:
+    return replace_once(
+        src,
+        '            if tier is None:\n'
+        '                raise CrmError("not_found", f"Tier \'{args[\'tier\']}\' was not found.")\n',
+        '',
+    )
+
+
+def mut_contact_tier_both_accepted(src: str) -> str:
+    return replace_once(
+        src,
+        '        handle_contact_tier,\n        check_contact_tier_args,\n',
+        '        handle_contact_tier,\n',
+    )
+
+
 MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     # 17 round-1 previously-missed mutants
     ("round1-missed", "writes_accepted_without_actor", "preinit.missing_actor_over_db_error", mut_writes_no_actor),
@@ -1291,6 +1409,21 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("r5-new", "backup_chmod_0400_skipped", "backup.readonly_mode", mut_backup_chmod_0400_skipped),
     ("r5-new", "backup_head_hash_from_source", "backup.demo", mut_backup_head_hash_from_source),
     ("r5-new", "backup_raw_file_copy", "backup.demo", mut_backup_raw_file_copy),
+    # Cadence tier mutants
+    ("cadence-new", "contact_outputs_drop_tier", "contact.add", mut_contact_outputs_drop_tier),
+    ("cadence-new", "tier_list_cadence_desc", "cadence.demo_tiers_seeded", mut_tier_list_cadence_desc),
+    ("cadence-new", "tier_add_unaudited", "cadence.tier_add", mut_tier_add_unaudited),
+    ("cadence-new", "tier_add_exists_db_error", "cadence.tier_add_exists", mut_tier_add_exists_db_error),
+    ("cadence-new", "tier_set_unaudited", "cadence.tier_set_update", mut_tier_set_unaudited),
+    ("cadence-new", "tier_set_creates_missing", "cadence.tier_set_missing", mut_tier_set_creates_missing),
+    ("cadence-new", "noop_writes_audit", "cadence.tier_set_noop", mut_noop_writes_audit),
+    ("cadence-new", "cadence_days_parser_unbounded", "cadence.tier_invalid", mut_cadence_days_parser_unbounded),
+    ("cadence-new", "tier_list_tiebreak_id", "cadence.tier_list_order", mut_tier_list_tiebreak_id),
+    ("cadence-new", "contact_tier_unaudited", "cadence.contact_tier_set", mut_contact_tier_unaudited),
+    ("cadence-new", "contact_tier_noop_writes_audit", "cadence.contact_tier_set", mut_contact_tier_noop_writes_audit),
+    ("cadence-new", "contact_tier_clear_noop", "cadence.contact_tier_clear", mut_contact_tier_clear_noop),
+    ("cadence-new", "contact_tier_unknown_db_error", "cadence.contact_tier_unknown", mut_contact_tier_unknown_db_error),
+    ("cadence-new", "contact_tier_both_accepted", "cadence.contact_tier_both", mut_contact_tier_both_accepted),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
