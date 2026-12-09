@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { isAbsolute, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 import { canonicalJson, sha256Hex } from '../src/core/json.ts';
 import { randomIds, seededIds } from '../src/core/ids.ts';
 import { exitCodeFor, AcrmError } from '../src/core/errors.ts';
@@ -45,4 +46,4 @@ test('createRuntime defaults mail to a failing gateway and honours overrides', a
   const rt2 = createRuntime({ ACRM_HOME: '/tmp/x' }, { clock: { now: () => 'fixed' } });
   assert.equal(rt2.deps.clock.now(), 'fixed');
 });
-test('launcher prints one JSON object', () => { const out = execFileSync('bin/acrm', ['version'], { encoding: 'utf8' }); assert.equal(JSON.parse(out).ok, true); });
+test('launcher prints one JSON object', () => { const out = execFileSync(fileURLToPath(new URL('../bin/acrm', import.meta.url)), ['version'], { encoding: 'utf8' }); assert.equal(JSON.parse(out).ok, true); });
