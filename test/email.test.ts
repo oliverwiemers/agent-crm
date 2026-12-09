@@ -778,14 +778,67 @@ test('do_not_email puts the address on the suppression list; clearing the flag d
   assert.ok((await send(r, d.id)).ok);
 });
 
-test('the do_not_email block names the next command', async (t) => {
+test('the do_not_email block names suppression remove, and so does the suppressed block', async (t) => {
   const r = await rig(t);
   const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test' });
   mutate(r.env, 'UPDATE people SET do_not_email = 1 WHERE id = ?', person.id);
   const d = await draft(r, { to: ['dee@x.test'] });
   const e = failure(await send(r, d.id));
   assert.equal((e.details as { reason: string }).reason, 'do_not_email');
-  assert.ok(e.hint.includes(`acrm person update ${person.id} --do-not-email false`), e.hint);
+  assert.match(e.hint, /acrm suppression remove dee@x\.test/);
+  assert.match(e.hint, /attest-human/);
+});
+
+test('an approved lift stays lifted: attested remove, then a name edit, and the send is allowed; the remove lists the flags it cleared', async (t) => {
+  const r = await rig(t);
+  const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test', do_not_email: true });
+  const d = await draft(r, { to: ['dee@x.test'] });
+  assert.equal(failure(await send(r, d.id)).code, 'policy_blocked');
+  const lifted = await r.env.ok('suppression remove', { address: 'dee@x.test' }, ATTEST);
+  assert.deepEqual(lifted.cleared_do_not_email, [person.id]);
+  assert.equal(lifted.removed, true);
+  assert.equal((await r.env.ok('person get', { id: person.id })).do_not_email, false);
+  await r.env.ok('person update', { id: person.id, name: 'Dee Dee' });
+  assert.equal(rows(r.env, 'SELECT COUNT(*) AS n FROM suppressions')[0].n, 0, 'a name edit brings nothing back');
+  assert.ok((await send(r, d.id)).ok);
+});
+
+test('suppression remove on an address that is only flagged clears the flag; on an unknown address it is not_found', async (t) => {
+  const r = await rig(t);
+  const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test' });
+  mutate(r.env, 'UPDATE people SET do_not_email = 1 WHERE id = ?', person.id);
+  const lifted = await r.env.ok('suppression remove', { address: 'DEE@x.test' }, ATTEST);
+  assert.deepEqual(lifted, { address: 'dee@x.test', removed: false, cleared_do_not_email: [person.id] });
+  assert.equal((await r.env.ok('person get', { id: person.id })).do_not_email, false);
+  assert.equal(failure(await r.env.run('suppression remove', { address: 'nobody@x.test' }, ATTEST)).code, 'not_found');
+  assert.match(r.env.registry.get('suppression remove')!.summary, /do_not_email/);
+});
+
+test('an edit after resolve failed clears the Message-ID; a late sent for the old version parks the email as unknown, with no activity', async (t) => {
+  const held = heldMail();
+  const r = await rig(t, { mail: held.mail as ReturnType<typeof fakeMail> });
+  await r.env.ok('person add', { name: 'Ada', email: 'ada@example.com' });
+  await r.env.ok('person add', { name: 'Bo', email: 'bo@example.com' });
+  const d = await draft(r);
+  const first = send(r, d.id);
+  await held.called(1);
+  r.env.clock.advance(121_000);
+  await r.env.ok('email resolve', { id: d.id, outcome: 'failed' }, ATTEST);
+  assert.ok((await r.env.ok('email get', { id: d.id })).message_id_header);
+  const edited = await r.env.ok('email update', { id: d.id, to: ['bo@example.com'], person_id: null });
+  assert.equal(edited.message_id_header, null);
+  held.pending[0]!.answer(SENT_ANSWER);
+  const late = failure(await first);
+  assert.equal(late.code, 'provider_error');
+  assert.match(late.hint, /Sent folder/);
+  const got = await r.env.ok('email get', { id: d.id });
+  assert.equal(got.status, 'unknown');
+  assert.match(got.error, /earlier version/);
+  assert.equal(rows(r.env, 'SELECT COUNT(*) AS n FROM activities')[0].n, 0);
+  const again = failure(await send(r, d.id));
+  assert.equal(again.code, 'conflict');
+  assert.match(again.hint, /email resolve/);
+  assert.equal(held.mail.calls.length, 1);
 });
 
 test('help for email send and email record says the activity needs a link', async (t) => {

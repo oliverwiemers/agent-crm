@@ -128,6 +128,7 @@ const subjects = fc.oneof(
   fc.string({ unit: 'grapheme-ascii', maxLength: 998 }),
   fc.array(fc.constantFrom('word', 'é', '🎉', ' ', '  ', '=?', '?=', 'x'.repeat(40), 'ü'.repeat(30), '😀'.repeat(12), ' tail'), { maxLength: 40 }).map((a) => a.join('')),
   fc.array(fc.oneof(longTokens, fc.constantFrom('word', ' ', 'a b c')), { minLength: 1, maxLength: 6 }).map((a) => a.join(' ').slice(0, 998)),
+  fc.tuple(fc.nat(200), fc.nat(200), fc.constantFrom('a', 'word', 'x'.repeat(40))).map(([lead, run, word]) => `${' '.repeat(lead)}${word}${' '.repeat(run)}${word}${' '.repeat(run)}`),
 ).filter((s) => !hasLoneSurrogate(s) && !/[\r\n]/.test(s));
 
 test('a 998-character subject in one token goes through encoded words: every Subject line is at most 78 characters', () => {
@@ -150,4 +151,13 @@ test('property: any Unicode subject up to 998 characters decodes back, encoded w
     for (const physical of subjectLines) assert.ok(physical.length <= 78, `Subject line of ${physical.length}: ${physical}`);
     for (const physical of mime.split('\r\n')) assert.ok(physical.length <= 998, `message line of ${physical.length}`);
   }), { numRuns: RUNS * 5 });
+});
+
+test('runs of spaces never make a continuation line of only whitespace', () => {
+  for (const subject of [`a${' '.repeat(70)}b`, `${' '.repeat(80)}a`, `a${' '.repeat(200)}`, `${'a'.repeat(30)} ${' '.repeat(75)}b`]) {
+    const mime = buildMime({ ...MSG, subject });
+    const { headers, rawHeaders } = parse(mime);
+    for (const line of rawHeaders.split('\r\n')) assert.notEqual(line.trim(), '', 'a line of only whitespace');
+    assert.equal(decodeWords(headers.find((h) => h.startsWith('Subject: '))!.slice(9)), subject);
+  }
 });

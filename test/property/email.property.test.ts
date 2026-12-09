@@ -359,7 +359,13 @@ async function runSequence(seq: Sequence): Promise<Outcome> {
         if (envelope.ok && spec.command === 'person add' && spec.args.do_not_email === true) event('flagged_person_added');
         if (envelope.ok && spec.command === 'person delete') event(spec.args.force ? 'flagged_person_deleted_force' : 'flagged_person_deleted');
         if (spec.command === 'suppression remove') {
-          if (envelope.ok) { event('suppression_removed'); everSuppressed.delete(spec.args.address as string); } else if (envelope.error.code === 'attestation_required') event('suppression_remove_unattested');
+          if (envelope.ok) {
+            event('suppression_removed');
+            const address = spec.args.address as string;
+            // Only an attested remove excuses an address leaving the list; an unattested success would show up as an I19 violation.
+            if (spec.globals?.attestHuman) everSuppressed.delete(address);
+            if (db.raw.prepare('SELECT 1 FROM people WHERE email = ? AND do_not_email = 1').get(address)) out.i19.push(`after suppression remove, a person with ${address} is still do_not_email`);
+          } else if (envelope.error.code === 'attestation_required') event('suppression_remove_unattested');
         }
         if (spec.command === 'email resolve' && envelope.ok && spec.args.outcome === 'failed') ambiguous.delete(spec.args.id as string);
         if (envelope.ok && REVERTIBLE_COMMANDS.includes(spec.command)) model.ops.push({ id: envelope.op!, command: spec.command });

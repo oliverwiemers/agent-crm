@@ -36,16 +36,19 @@ const suppressionAdd: CommandDef = {
 
 const suppressionRemove: CommandDef = {
   name: 'suppression remove', kind: 'write', role: 'writer', sensitive: true, requiresReason: true, positional: ['address'],
-  summary: 'Allow emailing an address again. Only a person can decide this: ask them, then pass their words with --attest-human',
+  summary: 'Allow emailing an address again: deletes its suppression entry and clears do_not_email on every person with that address, in one operation. Only a person can decide this: ask them, then pass their words with --attest-human. The result lists the people whose flag it cleared',
   args: { type: 'object', additionalProperties: false, required: ['address'], properties: { address: addressArg('the address to unblock') } },
   examples: ['acrm suppression remove ada@example.com --reason "she asked to hear from us again" --attest-human "<the person\'s words>" --as me'],
   handler(ctx, args) {
     const address = suppressionAddress(args.address);
-    if (!ctx.db.prepare('SELECT 1 FROM suppressions WHERE id = ?').get(address)) {
-      throw new AcrmError('not_found', `${address} is not on the suppression list`, 'run `acrm suppression list` to see the entries');
+    const listed = ctx.db.prepare('SELECT 1 FROM suppressions WHERE id = ?').get(address) !== undefined;
+    const flagged = (ctx.db.prepare('SELECT id FROM people WHERE email = ? AND do_not_email = 1 ORDER BY id').all(address) as { id: string }[]).map((r) => r.id);
+    if (!listed && flagged.length === 0) {
+      throw new AcrmError('not_found', `${address} is not on the suppression list and no person with that address is marked do_not_email`, 'run `acrm suppression list` to see the entries');
     }
-    ctx.db.prepare('DELETE FROM suppressions WHERE id = ?').run(address);
-    return { address, removed: true };
+    if (listed) ctx.db.prepare('DELETE FROM suppressions WHERE id = ?').run(address);
+    for (const id of flagged) ctx.db.prepare('UPDATE people SET do_not_email = 0, updated_at = ? WHERE id = ?').run(ctx.now, id);
+    return { address, removed: listed, cleared_do_not_email: flagged };
   },
 };
 

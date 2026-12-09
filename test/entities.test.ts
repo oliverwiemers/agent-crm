@@ -414,3 +414,23 @@ test('an operation that put an address on the suppression list cannot be reverte
   assert.ok((await env.run('audit revert', { op: cleared.op! }, { reason: 'undo' })).ok);
   assert.equal(raw(env, 'SELECT do_not_email AS d FROM people WHERE id = ?', person.id)[0]!.d, 1);
 });
+
+test('the do_not_email hook acts only when a write sets the flag or changes the address of a flagged person', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const person = await env.ok('person add', { name: 'Dee', email: 'dee@x.test', do_not_email: true });
+  await env.ok('suppression remove', { address: 'dee@x.test' }, { reason: 'approved', attestHuman: 'the person said yes' });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 0);
+  await env.ok('person update', { id: person.id, name: 'Dee Dee', title: 'Boss' });
+  await env.ok('person upsert', { email: 'dee@x.test', name: 'D' });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 0, 'edits that touch neither the flag nor the address leave the list alone');
+  await env.ok('person update', { id: person.id, do_not_email: true });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 1, 'setting the flag again is a new decision');
+  await env.ok('person update', { id: person.id, do_not_email: false });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 1, 'clearing the flag leaves the block');
+  await env.ok('person update', { id: person.id, do_not_email: true, email: 'dee3@x.test' });
+  assert.deepEqual(raw(env, 'SELECT id FROM suppressions ORDER BY id').map((r) => r.id), ['dee3@x.test', 'dee@x.test']);
+  await env.ok('suppression remove', { address: 'dee3@x.test' }, { reason: 'approved', attestHuman: 'ok' });
+  await env.ok('person update', { id: person.id, email: 'dee4@x.test' });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 1, 'a changed address with the flag clear adds nothing');
+});

@@ -175,6 +175,7 @@ const update: CommandDef = {
     const row = requireRow(ctx.db, 'emails', id);
     requireEditable(row, ctx.now, 'changed');
     const values = emailValues(ctx, patch);
+    values.message_id_header = null; // an edited email is a new version: a late answer for an earlier attempt must not match it
     if (values.to_addrs !== undefined && patch.person_id === undefined && row.person_id === null) values.person_id = personByAddress(ctx, (values.to_addrs as string[])[0]!);
     return presentEmail(updateRow(ctx, 'emails', id, values), ctx.now);
   },
@@ -276,11 +277,11 @@ function enforceLimits(ctx: HandlerCtx, recipients: string[]): void {
     throw blocked(`${suppressed.join(', ')} is on the suppression list`,
       `remove the address from the email, or ask the person; if they approve lifting it, run \`acrm suppression remove ${suppressed[0]} --reason "<why>" --attest-human "<their words>"\``, { reason: 'suppressed', addresses: suppressed });
   }
-  const refusedPeople = ctx.db.prepare('SELECT id, email FROM people WHERE do_not_email = 1 AND email IN (SELECT value FROM json_each(?)) ORDER BY email').all(json) as { id: string; email: string }[];
+  const refusedPeople = ctx.db.prepare('SELECT email FROM people WHERE do_not_email = 1 AND email IN (SELECT value FROM json_each(?)) ORDER BY email').all(json) as { email: string }[];
   const refused = refusedPeople.map((r) => r.email);
   if (refused.length > 0) {
     throw blocked(`${refused.join(', ')} is marked do_not_email`,
-      `remove the address from the email, or ask the person; if they approve, run \`acrm person update ${refusedPeople[0]!.id} --do-not-email false --as <you>\``, { reason: 'do_not_email', addresses: refused });
+      `remove the address from the email, or ask the person; if they approve lifting the block, run \`acrm suppression remove ${refused[0]} --reason "<why>" --attest-human "<their words>"\` (it also clears do_not_email)`, { reason: 'do_not_email', addresses: refused });
   }
   const max = getPolicy<number>(ctx.db, 'email.max_recipients');
   if (recipients.length > max) {
@@ -380,6 +381,12 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
     // so it is kept when the row still carries this attempt's Message-ID; in every other case the row is left alone.
     if (row !== undefined && outcome.kind === 'sent' && row.message_id_header === begun.message.messageId) {
       return { ok: true, data: presentEmail(recordSent(ctx, begun, outcome, row.status === 'sent' ? row.sent_at : null), ctx.now) };
+    }
+    if (row !== undefined && outcome.kind === 'sent' && row.message_id_header === null && (row.status === 'draft' || row.status === 'failed')) {
+      // Edited after this attempt was given up on, and not claimed again: the provider took an earlier version, so what it holds is not what the row says.
+      updateRow(ctx, 'emails', begun.id, { status: 'unknown', error: 'an earlier version of this email was accepted by the provider before it was edited' });
+      return { ok: false, summary: { provider_result: 'sent', parked: 'unknown' }, error: new AcrmError('provider_error', 'the provider accepted an earlier version of this email, which has since been edited',
+        `do not send it again: ask the person to check their Sent folder for "${begun.message.subject.slice(0, 80)}", then run \`acrm email resolve ${begun.id} --outcome sent|failed --reason "<what they found>" --attest-human "<their words>"\``) };
     }
     return { ok: false, summary: { provider_result: outcome.kind }, error: new AcrmError('conflict', `email ${begun.id} changed while it was being sent (it is now ${row === undefined ? 'gone' : String(row.status)}), so the result was not recorded`,
       `the provider answered "${outcome.kind}"; check the email's state with \`acrm email get ${begun.id}\` and the person's Sent folder`, { provider_result: outcome.kind }) };
