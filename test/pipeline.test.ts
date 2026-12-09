@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import type { TestContext } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync } from 'node:fs';
+import { DatabaseSync } from 'node:sqlite';
 import { verifyChain } from '../src/core/audit.ts';
 import { openDb } from '../src/core/db.ts';
 import { AcrmError, exitCodeFor } from '../src/core/errors.ts';
@@ -19,12 +20,14 @@ const insertSuppression = (db: { prepare(sql: string): { run(...a: unknown[]): u
 };
 
 const counters = { writeRuns: 0 };
+const hooks: { writeHook?: () => void; effectHook?: () => Promise<void>; effectRuns: number; beginRuns: number; effectThrows: boolean; endThrows: boolean } =
+  { effectRuns: 0, beginRuns: 0, effectThrows: false, endThrows: false };
 
 function defs(): CommandDef[] {
   return [
     {
       name: 't write', summary: 'insert a suppression', args: idArgs, kind: 'write', role: 'writer',
-      handler(ctx, args) { counters.writeRuns++; insertSuppression(ctx.db, args.id ?? ctx.newId('sup')); return { id: args.id ?? 'generated' }; },
+      handler(ctx, args) { counters.writeRuns++; hooks.writeHook?.(); insertSuppression(ctx.db, args.id ?? ctx.newId('sup')); return { id: args.id ?? 'generated' }; },
     },
     {
       name: 't read', summary: 'read an object', args: noArgs, kind: 'read', role: 'reader',
@@ -54,15 +57,19 @@ function defs(): CommandDef[] {
       name: 't staged', summary: 'two operations around an effect', kind: 'staged', role: 'writer',
       args: { type: 'object', properties: { outcome: { type: 'string', enum: ['ok', 'fail'] } }, additionalProperties: false },
       stages: {
-        begin(ctx, args) { insertSuppression(ctx.db, `begun-${args.outcome}`); return { claimed: true }; },
+        begin(ctx, args) { hooks.beginRuns++; insertSuppression(ctx.db, `begun-${args.outcome ?? 'ok'}-${hooks.beginRuns}`); return { claimed: true }; },
         async effect(effectRt, _begun, args) {
+          hooks.effectRuns++;
+          await hooks.effectHook?.();
+          if (hooks.effectThrows) throw new Error('network died');
           // A second connection must be able to complete a write while the effect runs.
           const other = openDb(effectRt);
-          try { withOp(effectRt, other, () => insertSuppression(other.raw, `during-${args.outcome}`)); } finally { other.close(); }
+          try { withOp(effectRt, other, () => insertSuppression(other.raw, `during-${args.outcome ?? 'ok'}-${hooks.beginRuns}`)); } finally { other.close(); }
           return { sent: true };
         },
         end(ctx, _begun, _effect, args) {
-          insertSuppression(ctx.db, `ended-${args.outcome}`);
+          insertSuppression(ctx.db, `ended-${args.outcome ?? 'ok'}-${hooks.beginRuns}`);
+          if (hooks.endThrows) throw new Error('end blew up');
           return args.outcome === 'fail'
             ? { ok: false, error: new AcrmError('provider_error', 'the provider said no', 'run `acrm t staged` again') }
             : { ok: true, data: { id: 'staged-done' } };
@@ -74,6 +81,12 @@ function defs(): CommandDef[] {
       args: { type: 'object', properties: { token: { type: 'string' } }, additionalProperties: false },
       handler: () => ({ id: 'secret-done' }),
     },
+    {
+      name: 't readsecret', summary: 'a read with a secret arg', kind: 'read', role: 'reader', secretArgs: ['token'],
+      args: { type: 'object', properties: { token: { type: 'string' } }, additionalProperties: false },
+      handler: () => ({ id: 'rs' }),
+    },
+    { name: 't readmeta', summary: 'a read that writes an unaudited table', args: noArgs, kind: 'read', role: 'reader', handler(ctx) { ctx.db.exec("INSERT INTO meta(key,value) VALUES('k','v')"); return null; } },
     { name: 't admin', summary: 'admins only', args: noArgs, kind: 'write', role: 'admin', handler: () => ({ id: 'admin-done' }) },
     { name: 't reason', summary: 'needs a reason', args: noArgs, kind: 'write', role: 'writer', requiresReason: true, handler: () => ({ id: 'reason-done' }) },
     { name: 't sensitive', summary: 'needs attestation', args: noArgs, kind: 'write', role: 'writer', sensitive: true, handler: () => ({ id: 'sensitive-done' }) },
@@ -89,6 +102,7 @@ function fixture(t: TestContext, opts: { initialised?: boolean } = {}) {
   const { rt, dispose } = tempRuntime();
   rt.env.ACRM_BUSY_TIMEOUT_MS = '100';
   counters.writeRuns = 0;
+  Object.assign(hooks, { writeHook: undefined, effectHook: undefined, effectRuns: 0, beginRuns: 0, effectThrows: false, endThrows: false });
   if (opts.initialised !== false) {
     const db = openDb(rt, { create: true });
     withOp(rt, db, () => {
@@ -169,16 +183,35 @@ test('read: no chain op, one access_log row, envelope has no op', async (t) => {
   assert.equal(typeof JSON.parse(log[0]!.evidence).pid, 'number');
 });
 
-test('read: synchronous mode is restored to FULL after the access_log write', async (t) => {
+test('read: synchronous is NORMAL only around the access_log insert and FULL afterwards; writes never touch it', async (t) => {
   const f = fixture(t);
-  // The pragma is per connection and the pipeline closes its own, so observe it through a spy on a handler's connection.
-  let seen: number | null = null;
-  const reg = new Registry([{
-    name: 't sync', summary: 's', args: noArgs, kind: 'read', role: 'reader',
-    handler(ctx) { seen = (ctx.db.prepare('PRAGMA synchronous').get() as { synchronous: number }).synchronous; return null; },
-  }]);
-  await execute(f.rt, reg, { command: 't sync', args: {}, globals: { as: 'wendy' }, interface: 'cli' });
-  assert.equal(seen, 2);
+  const log: string[] = [];
+  const proto = DatabaseSync.prototype;
+  const exec = proto.exec;
+  const prepare = proto.prepare;
+  t.mock.method(proto, 'exec', function (this: DatabaseSync, sql: string) {
+    if (/^PRAGMA synchronous/.test(sql)) log.push(sql.replace('PRAGMA synchronous = ', 'sync '));
+    return exec.call(this, sql);
+  });
+  t.mock.method(proto, 'prepare', function (this: DatabaseSync, sql: string) {
+    if (/^INSERT INTO access_log/.test(sql)) log.push('insert access_log');
+    return prepare.call(this, sql);
+  });
+  await f.run('t read');
+  await f.run('t read');
+  assert.deepEqual(log, ['sync FULL', 'sync NORMAL', 'insert access_log', 'sync FULL', 'sync FULL', 'sync NORMAL', 'insert access_log', 'sync FULL']);
+  log.length = 0;
+  await f.run('t write', { id: 'w' });
+  assert.deepEqual(log, ['sync FULL']);
+});
+
+test('read handler writing to an unaudited table fails (query_only)', async (t) => {
+  const f = fixture(t);
+  assert.equal(failure(await f.run('t readmeta')).code, 'internal');
+  assert.equal(f.query('SELECT * FROM meta WHERE key = ?', 'k').length, 0);
+  // The read connection is writable again for the access_log insert afterwards.
+  assert.equal((await f.run('t read')).ok, true);
+  assert.equal(f.query('SELECT * FROM access_log').length, 1);
 });
 
 test('read handler that tries to write fails with internal and changes nothing', async (t) => {
@@ -217,7 +250,7 @@ test('staged: no transaction is open during effect', async (t) => {
   const env = await f.run('t staged', { outcome: 'ok' });
   assert.equal(env.ok, true);
   const ids = f.query<{ id: string }>('SELECT id FROM suppressions ORDER BY id').map((r) => r.id);
-  assert.deepEqual(ids, ['begun-ok', 'during-ok', 'ended-ok']);
+  assert.deepEqual(ids, ['begun-ok-1', 'during-ok-1', 'ended-ok-1']);
   // One from the fixture's agent inserts, one from the second connection during the effect.
   assert.equal(f.query("SELECT * FROM audit_op WHERE command = 'test.op'").length, 2);
 });
@@ -338,6 +371,7 @@ test('secret args are redacted in audit_op.args', async (t) => {
 
 test('fields projection on objects and on items', async (t) => {
   const f = fixture(t);
+  assert.deepEqual(await f.run('t read', {}, { as: 'wendy', fields: ['constructor', 'toString'] }), { ok: true, data: {} });
   assert.deepEqual(await f.run('t read', {}, { as: 'wendy', fields: ['id', 'b'] }), { ok: true, data: { id: 'x', b: 2 } });
   assert.deepEqual(await f.run('t list', {}, { as: 'wendy', fields: ['a'] }), { ok: true, data: { items: [{ a: 1 }, { a: 3 }], next: null } });
 });
@@ -359,6 +393,190 @@ test('a UNIQUE violation becomes conflict', async (t) => {
   assert.equal(err.code, 'conflict');
   assert.ok(err.hint.length > 0);
   assert.equal(f.query('SELECT * FROM suppressions').length, 0);
+});
+
+const g = (key: string): Globals => ({ as: 'wendy', idempotencyKey: key });
+const dumpAll = (f: ReturnType<typeof fixture>): string => JSON.stringify(
+  ['audit_op', 'audit_change', 'access_log', 'idempotency'].map((tbl) => f.query(`SELECT * FROM ${tbl}`)));
+
+test('staged idempotency: replay after success returns the stored envelope and runs effect once', async (t) => {
+  const f = fixture(t);
+  const first = await f.run('t staged', { outcome: 'ok' }, g('sk1'));
+  const second = await f.run('t staged', { outcome: 'ok' }, g('sk1'));
+  assert.equal(first.ok, true);
+  assert.deepEqual(second, first);
+  assert.equal(hooks.effectRuns, 1);
+  const ops = f.query<{ result_summary: string; change_count: number }>("SELECT * FROM audit_op WHERE command = 't staged' ORDER BY seq");
+  assert.equal(ops.length, 3);
+  assert.deepEqual(JSON.parse(ops[2]!.result_summary), { idempotent_replay: true });
+  assert.equal(ops[2]!.change_count, 0);
+  assert.equal(failure(await f.run('t staged', { outcome: 'fail' }, g('sk1'))).code, 'idempotency_conflict');
+});
+
+test('staged idempotency: a second call with the same key while the first is inside effect gets conflict', async (t) => {
+  const f = fixture(t);
+  let inner: Envelope | null = null;
+  hooks.effectHook = async () => { if (inner === null) inner = await f.run('t staged', { outcome: 'ok' }, g('sk2')); };
+  const outer = await f.run('t staged', { outcome: 'ok' }, g('sk2'));
+  assert.equal(outer.ok, true);
+  const err = failure(inner!);
+  assert.equal(err.code, 'conflict');
+  assert.match(err.hint, /not finished or its outcome is unknown/);
+  assert.match(err.hint, /new --idempotency-key/);
+  assert.equal(hooks.effectRuns, 1);
+  assert.equal(f.query('SELECT * FROM suppressions').length, 3);
+});
+
+test('staged idempotency: after a failed outcome the same key runs again', async (t) => {
+  const f = fixture(t);
+  assert.equal(failure(await f.run('t staged', { outcome: 'fail' }, g('sk3'))).code, 'provider_error');
+  assert.equal(f.query('SELECT * FROM idempotency').length, 0);
+  assert.equal(failure(await f.run('t staged', { outcome: 'fail' }, g('sk3'))).code, 'provider_error');
+  assert.equal(hooks.effectRuns, 2);
+});
+
+test('staged idempotency: if begin throws no marker is left', async (t) => {
+  const f = fixture(t);
+  const reg = new Registry([{
+    name: 't badbegin', summary: 's', args: noArgs, kind: 'staged', role: 'writer',
+    stages: { begin() { throw new AcrmError('not_found', 'no', 'x'); }, effect: async () => null, end: () => ({ ok: true, data: null }) },
+  }]);
+  const env = await execute(f.rt, reg, { command: 't badbegin', args: {}, globals: g('sk4'), interface: 'cli' });
+  assert.equal(failure(env).code, 'not_found');
+  assert.equal(f.query('SELECT * FROM idempotency').length, 0);
+});
+
+test('staged: effect throws -> failed op with parent_op, begin rows kept, marker stays', async (t) => {
+  const f = fixture(t);
+  hooks.effectThrows = true;
+  const env = await f.run('t staged', { outcome: 'ok' }, g('sk5'));
+  assert.equal(failure(env).code, 'internal');
+  assert.equal(failure(env).message, 'network died');
+  const ops = f.query<{ id: string; ok: number; parent_op: string | null; error_code: string | null }>("SELECT * FROM audit_op WHERE command = 't staged' ORDER BY seq");
+  assert.equal(ops.length, 2);
+  assert.equal(ops[0]!.ok, 1);
+  assert.equal(ops[1]!.ok, 0);
+  assert.equal(ops[1]!.parent_op, ops[0]!.id);
+  assert.equal(env.op, ops[1]!.id);
+  assert.deepEqual(f.query<{ id: string }>('SELECT id FROM suppressions').map((r) => r.id), ['begun-ok-1']);
+  const again = failure(await f.run('t staged', { outcome: 'ok' }, g('sk5')));
+  assert.equal(again.code, 'conflict');
+  assert.equal(hooks.effectRuns, 1);
+});
+
+test('staged: end throws -> failed op with parent_op, end rows rolled back', async (t) => {
+  const f = fixture(t);
+  hooks.endThrows = true;
+  const env = await f.run('t staged', { outcome: 'ok' });
+  assert.equal(failure(env).message, 'end blew up');
+  const ops = f.query<{ id: string; ok: number; parent_op: string | null }>("SELECT * FROM audit_op WHERE command = 't staged' ORDER BY seq");
+  assert.equal(ops.length, 2);
+  assert.equal(ops[1]!.ok, 0);
+  assert.equal(ops[1]!.parent_op, ops[0]!.id);
+  assert.deepEqual(f.query<{ id: string }>('SELECT id FROM suppressions ORDER BY id').map((r) => r.id), ['begun-ok-1', 'during-ok-1']);
+});
+
+test('write idempotency: two same-key writes run the handler once; the second gets the stored envelope', async (t) => {
+  const f = fixture(t);
+  const [a, b] = await Promise.all([f.run('t write', { id: 'a' }, g('wk1')), f.run('t write', { id: 'a' }, g('wk1'))]);
+  assert.equal(a.ok, true);
+  assert.deepEqual(b, a);
+  assert.equal(counters.writeRuns, 1);
+});
+
+test('write idempotency: a same-key call arriving while the first holds the write lock gets a retry conflict, never the UNIQUE hint, and is not logged', async (t) => {
+  const f = fixture(t);
+  let inner: Promise<Envelope> | null = null;
+  hooks.writeHook = () => { if (inner === null) inner = f.run('t write', { id: 'a' }, g('wk2')); };
+  const outer = await f.run('t write', { id: 'a' }, g('wk2'));
+  assert.equal(outer.ok, true);
+  const err = failure(await inner!);
+  assert.equal(err.code, 'conflict');
+  assert.equal(err.hint, 'retry in a moment');
+  assert.equal(counters.writeRuns, 1);
+  assert.equal(f.query("SELECT * FROM audit_op WHERE error_code = 'conflict'").length, 0);
+  // A retry now replays the stored envelope.
+  assert.deepEqual(await f.run('t write', { id: 'a' }, g('wk2')), outer);
+});
+
+test('refusals never store unvalidated values: unknown command with a secret arg', async (t) => {
+  const f = fixture(t);
+  const env = await f.run('account conect', { client_secret: 'S3CRET', client_id: 'x' });
+  assert.equal(failure(env).code, 'usage');
+  assert.equal(dumpAll(f).includes('S3CRET'), false);
+  const row = f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', env.op)[0]!;
+  assert.deepEqual(JSON.parse(row.args), { _arg_names: ['client_id', 'client_secret'] });
+});
+
+test('refusals never store unvalidated values: misspelled secret arg name on a known command', async (t) => {
+  const f = fixture(t);
+  const env = await f.run('t secret', { tokne: 'S3CRET' });
+  assert.equal(failure(env).code, 'validation');
+  assert.equal(dumpAll(f).includes('S3CRET'), false);
+  const row = f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', env.op)[0]!;
+  assert.deepEqual(JSON.parse(row.args), { tokne: '[redacted]' });
+});
+
+test('refusals never store unvalidated values: declared non-secret args are kept for an identified agent', async (t) => {
+  const f = fixture(t);
+  const env = await f.run('t write', { id: 5 }, { as: 'rita' });
+  assert.equal(failure(env).code, 'permission_denied');
+  assert.deepEqual(JSON.parse(f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', env.op)[0]!.args), { id: 5 });
+});
+
+test('a 1 MB unknown command name and agent name are stored cut to 100 characters', async (t) => {
+  const f = fixture(t);
+  const big = 'x'.repeat(1_000_000);
+  const env = await f.run(big);
+  assert.equal(failure(env).code, 'usage');
+  const env2 = await f.run('t write', {}, { as: big });
+  assert.equal(failure(env2).code, 'unknown_agent');
+  const rows = f.query<{ command: string; agent_name: string | null }>('SELECT command, agent_name FROM audit_op WHERE error_code IN (?, ?)', 'usage', 'unknown_agent');
+  assert.equal(rows[0]!.command.length, 100);
+  assert.equal(rows[1]!.agent_name!.length, 100);
+  assert.ok(failure(env).message.length < 300);
+  assert.ok(dumpAll(f).length < 20_000);
+});
+
+test('an unidentified call with a 1 MB arg stores only arg names (sorted, at most 50, each cut to 100)', async (t) => {
+  const f = fixture(t);
+  const args: Record<string, unknown> = { big: 'x'.repeat(1_000_000) };
+  for (let i = 0; i < 60; i++) args[`k${String(i).padStart(2, '0')}`] = i;
+  args['y'.repeat(500)] = 1;
+  const env = await f.run('t write', args, {});
+  assert.equal(failure(env).code, 'agent_required');
+  const stored = JSON.parse(f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', env.op)[0]!.args) as { _arg_names: string[] };
+  assert.equal(stored._arg_names.length, 50);
+  assert.deepEqual(stored._arg_names, [...stored._arg_names].sort());
+  assert.ok(stored._arg_names.every((n) => n.length <= 100));
+  assert.ok(dumpAll(f).length < 20_000);
+  // A disabled agent is not identified either.
+  const disabled = await f.run('t write', { id: 'v' }, { as: 'dina' });
+  assert.deepEqual(JSON.parse(f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', disabled.op)[0]!.args), { _arg_names: ['id'] });
+});
+
+test('access_log.args redacts secretArgs and undeclared args', async (t) => {
+  const f = fixture(t);
+  assert.equal((await f.run('t readsecret', { token: 'S3CRET' })).ok, true);
+  assert.equal((await f.run('t readsecret', { tokne: 'S3CRET' })).ok, false);
+  assert.equal(dumpAll(f).includes('S3CRET'), false);
+  const row = f.query<{ args: string }>('SELECT args FROM access_log')[0]!;
+  assert.deepEqual(JSON.parse(row.args), { token: '[redacted]' });
+});
+
+test('a malformed audit.read_retention_days falls back to 90 days and reads still work', async (t) => {
+  const f = fixture(t);
+  const db = openDb(f.rt);
+  withOp(f.rt, db, () => db.raw.prepare("UPDATE policy SET value = 'not json' WHERE id = 'audit.read_retention_days'").run());
+  db.close();
+  const c = rawConnection(f.rt);
+  try {
+    const ins = c.prepare("INSERT INTO access_log(ts, command) VALUES(?, 'old')");
+    ins.run('2025-06-01T00:00:00.000Z');
+    ins.run('2025-12-31T00:00:00.000Z');
+  } finally { c.close(); }
+  assert.equal((await f.run('t read')).ok, true);
+  assert.deepEqual(f.query<{ command: string }>('SELECT command FROM access_log ORDER BY id').map((r) => r.command), ['old', 't read']);
 });
 
 test('not_initialized before setup; bootstrap command creates the database', async (t) => {

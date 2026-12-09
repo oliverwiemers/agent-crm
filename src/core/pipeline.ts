@@ -15,6 +15,10 @@ const SQLITE_LOCKED = 6;
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 const SQLITE_CONSTRAINT_UNIQUE = 2067;
 const DEFAULT_READ_RETENTION_DAYS = 90;
+const BUSY_HINT = 'retry in a moment';
+const MAX_NAME_CHARS = 100;
+const MAX_LOGGED_ARG_NAMES = 50;
+const cut = (text: string): string => (text.length > MAX_NAME_CHARS ? text.slice(0, MAX_NAME_CHARS) : text);
 
 /** Maps anything thrown (handlers, SQLite, openDb) onto an AcrmError. */
 function toAcrmError(rt: Runtime, e: unknown): AcrmError {
@@ -23,7 +27,7 @@ function toAcrmError(rt: Runtime, e: unknown): AcrmError {
   const message = typeof err?.message === 'string' ? err.message : String(e);
   const code = typeof err?.errcode === 'number' ? err.errcode : null;
   if ((code !== null && ((code & 0xff) === SQLITE_BUSY || (code & 0xff) === SQLITE_LOCKED)) || /database is locked|SQLITE_BUSY/.test(message)) {
-    return new AcrmError('conflict', 'the database is busy', 'retry in a moment');
+    return new AcrmError('conflict', 'the database is busy', BUSY_HINT);
   }
   if (code === SQLITE_CONSTRAINT_UNIQUE || code === SQLITE_CONSTRAINT_PRIMARYKEY || /UNIQUE constraint failed/.test(message)) {
     return new AcrmError('conflict', message, 'a record with these values already exists; look it up with the matching get or list command');
@@ -47,10 +51,20 @@ function summarize(data: unknown): unknown {
   return null;
 }
 
-function redact(args: Record<string, unknown>, secretArgs: string[] | undefined): Record<string, unknown> {
-  if (!secretArgs?.length || typeof args !== 'object' || args === null) return args;
-  const out = { ...args };
-  for (const name of secretArgs) if (name in out) out[name] = '[redacted]';
+/**
+ * What may be stored about the arguments. Before the caller is an identified, enabled agent on a known command, only the names
+ * (nothing there has been validated, so values could be anything). Afterwards, declared non-secret values are kept and everything else is redacted.
+ */
+function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined, identified: boolean): Record<string, unknown> {
+  const input = typeof args === 'object' && args !== null && !Array.isArray(args) ? args : {};
+  if (!def || !identified) {
+    return { _arg_names: Object.keys(input).sort().slice(0, MAX_LOGGED_ARG_NAMES).map(cut) };
+  }
+  const declared = def.args.properties ?? {};
+  const out: Record<string, unknown> = {};
+  for (const [name, value] of Object.entries(input)) {
+    out[name] = Object.hasOwn(declared, name) && !def.secretArgs?.includes(name) ? value : '[redacted]';
+  }
   return out;
 }
 
@@ -58,7 +72,7 @@ function project(data: unknown, fields: string[] | undefined): unknown {
   if (!fields || typeof data !== 'object' || data === null || Array.isArray(data)) return data;
   const pick = (v: unknown): unknown => {
     if (typeof v !== 'object' || v === null || Array.isArray(v)) return v;
-    return Object.fromEntries(fields.filter((f) => f in v).map((f) => [f, (v as Record<string, unknown>)[f]]));
+    return Object.fromEntries(fields.filter((f) => Object.hasOwn(v, f)).map((f) => [f, (v as Record<string, unknown>)[f]]));
   };
   const obj = data as Record<string, unknown>;
   return Array.isArray(obj.items) ? { ...obj, items: obj.items.map(pick) } : pick(obj);
@@ -77,12 +91,13 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   const claimedName = globals.as ?? rt.env.ACRM_AGENT ?? null;
   let db: Db | null = null;
   let actor: Actor | null = null;
+  let identified = false;
   let parentOp: string | null = null;
 
   const newOpId = (): string => rt.deps.ids.next('op');
   const opInput = (id: string, over: Partial<OpInput>): OpInput => ({
-    id, ts: rt.deps.clock.now(), agentId: actor?.id ?? null, agentName: actor?.name ?? (def?.bootstrap ? null : claimedName), session: globals.session ?? null,
-    interface: inv.interface, command: inv.command, args: redact(inv.args, def?.secretArgs), reason: globals.reason ?? null,
+    id, ts: rt.deps.clock.now(), agentId: actor?.id ?? null, agentName: actor?.name ?? (def?.bootstrap || claimedName === null ? null : cut(claimedName)), session: globals.session ?? null,
+    interface: inv.interface, command: cut(inv.command), args: loggableArgs(inv.args, def, identified), reason: globals.reason ?? null,
     attestHuman: globals.attestHuman ?? null, ok: true, errorCode: null, resultSummary: null, parentOp: null, evidence,
     schemaVersion: db!.schemaVersion(), ...over,
   });
@@ -113,7 +128,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   const fail = (e: unknown): Envelope => {
     const err = toAcrmError(rt, e);
     let op: string | undefined;
-    if (db) {
+    // A busy database is not worth a second busy timeout just to log the refusal.
+    if (db && !(err.code === 'conflict' && err.hint === BUSY_HINT)) {
       try {
         const id = newOpId();
         inTx(id, () => appendOp(db!.raw, opInput(id, { ok: false, errorCode: err.code, parentOp })));
@@ -128,7 +144,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   try {
     if (!def) {
       try { db = openDb(rt); } catch { db = null; }
-      throw new AcrmError('usage', `unknown command: ${inv.command}`, 'run `acrm help` to list the commands');
+      throw new AcrmError('usage', `unknown command: ${cut(inv.command)}`, 'run `acrm help` to list the commands');
     }
 
     if (def.kind === 'meta') {
@@ -144,12 +160,13 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       : claimedName === null ? undefined : db.raw.prepare('SELECT * FROM agents WHERE name = ?').get(claimedName) as AgentRow | undefined;
     if (!def.bootstrap) {
       if (claimedName === null) throw new AcrmError('agent_required', 'no agent identity was given', 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
-      if (!row) throw new AcrmError('unknown_agent', `no agent named "${claimedName}"`, 'use a registered name; `acrm agent list` shows them, `acrm agent register` adds one');
+      if (!row) throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`, 'use a registered name; `acrm agent list` shows them, `acrm agent register` adds one');
     }
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
     actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send };
     if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, 'ask an admin to run `acrm agent update` to enable it');
 
+    identified = true;
     if (!def.bootstrap && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
       throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, 'ask an admin to change the role with `acrm agent update`');
     }
@@ -164,22 +181,42 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     const conn = db;
     const key = def.kind === 'write' || def.kind === 'staged' ? globals.idempotencyKey : undefined;
     const argsHash = sha256Hex(canonicalJson(args));
-    if (key !== undefined) {
+
+    /**
+     * Runs inside the transaction that holds the write lock, so a concurrent same-key call cannot slip past it.
+     * Returns the stored envelope for a finished identical call, null when the key is free (a marker is inserted
+     * for staged commands, whose result is filled in by `end`), and throws for a different call or one still in flight.
+     */
+    const claimKey = (): Envelope | null => {
+      if (key === undefined) return null;
       const stored = conn.raw.prepare('SELECT agent_id, command, args_hash, envelope FROM idempotency WHERE key = ?').get(key) as
-        { agent_id: string; command: string; args_hash: string; envelope: string } | undefined;
-      if (stored) {
-        if (stored.agent_id !== actor.id || stored.command !== inv.command || stored.args_hash !== argsHash) {
-          throw new AcrmError('idempotency_conflict', `idempotency key "${key}" was already used for a different command or arguments`, 'use a new --idempotency-key, or repeat the original command exactly');
+        { agent_id: string; command: string; args_hash: string; envelope: string | null } | undefined;
+      if (!stored) {
+        if (def.kind === 'staged') {
+          conn.raw.prepare('INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, NULL, ?)')
+            .run(key, actor!.id, inv.command, argsHash, rt.deps.clock.now());
         }
-        const id = newOpId();
-        inTx(id, () => appendOp(conn.raw, opInput(id, { resultSummary: { idempotent_replay: true } })));
-        return finish(JSON.parse(stored.envelope) as Envelope, globals.fields);
+        return null;
       }
-    }
+      if (stored.agent_id !== actor!.id || stored.command !== inv.command || stored.args_hash !== argsHash) {
+        throw new AcrmError('idempotency_conflict', 'this idempotency key was already used for a different command or arguments', 'use a new --idempotency-key, or repeat the original command exactly');
+      }
+      if (stored.envelope === null) {
+        throw new AcrmError('conflict', 'this idempotency key is in use by a call that is still running or whose outcome is unknown',
+          "the first call with this key has not finished or its outcome is unknown; check the record's state with the matching get command, then retry with a new --idempotency-key");
+      }
+      return JSON.parse(stored.envelope) as Envelope;
+    };
+    const replayOp = (opId: string): void => {
+      appendOp(conn.raw, opInput(opId, { resultSummary: { idempotent_replay: true } }));
+    };
     const remember = (envelope: Envelope): void => {
       if (key === undefined) return;
-      conn.raw.prepare('INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, ?, ?)')
-        .run(key, actor!.id, inv.command, argsHash, JSON.stringify(envelope), rt.deps.clock.now());
+      if (def.kind === 'staged') conn.raw.prepare('UPDATE idempotency SET envelope = ? WHERE key = ?').run(JSON.stringify(envelope), key);
+      else {
+        conn.raw.prepare('INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+          .run(key, actor!.id, inv.command, argsHash, JSON.stringify(envelope), rt.deps.clock.now());
+      }
     };
 
     if (def.kind === 'read') {
@@ -190,23 +227,30 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
     if (def.kind === 'write') {
       const opId = newOpId();
-      const data = inTx(opId, () => {
+      const done = inTx(opId, (): Envelope => {
+        const replay = claimKey();
+        if (replay) { replayOp(opId); return replay; }
         const result = def.handler!(ctxFor(opId), args);
         appendOp(conn.raw, opInput(opId, { resultSummary: summarize(result) }));
-        remember({ ok: true, data: result, op: opId });
-        return result;
+        const envelope: Envelope = { ok: true, data: result, op: opId };
+        remember(envelope);
+        return envelope;
       });
-      return finish({ ok: true, data, op: opId }, globals.fields);
+      return finish(done, globals.fields);
     }
 
     // staged: claim, effect with no transaction open, then record the result.
     const stages = def.stages!;
     const firstId = newOpId();
-    const begun = inTx(firstId, () => {
+    const started = inTx(firstId, (): { replay: Envelope } | { begun: unknown } => {
+      const replay = claimKey();
+      if (replay) { replayOp(firstId); return { replay }; }
       const result = stages.begin(ctxFor(firstId), args);
       appendOp(conn.raw, opInput(firstId, { resultSummary: summarize(result) }));
-      return result;
+      return { begun: result };
     });
+    if ('replay' in started) return finish(started.replay, globals.fields);
+    const begun = started.begun;
     parentOp = firstId;
     const effect = await stages.effect(rt, begun, args);
     const secondId = newOpId();
@@ -217,6 +261,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
         remember({ ok: true, data: result.data, op: secondId });
       } else {
         appendOp(conn.raw, opInput(secondId, { ok: false, errorCode: result.error.code, parentOp: firstId }));
+        // A definite failure may be retried with the same key.
+        if (key !== undefined) conn.raw.prepare('DELETE FROM idempotency WHERE key = ?').run(key);
       }
       return result;
     });
@@ -231,14 +277,20 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
   function runRead(readDef: CommandDef, args: Record<string, unknown>): unknown {
     const conn = db!;
-    conn.raw.exec('BEGIN');
+    // query_only makes "a read cannot write" mechanical, including for tables the audit triggers do not cover.
+    conn.raw.exec('PRAGMA query_only = ON');
     try {
-      const data = readDef.handler!(ctxFor(''), args);
-      conn.raw.exec('COMMIT');
-      return data;
-    } catch (e) {
-      if (conn.raw.isTransaction) conn.raw.exec('ROLLBACK');
-      throw e;
+      conn.raw.exec('BEGIN');
+      try {
+        const data = readDef.handler!(ctxFor(''), args);
+        conn.raw.exec('COMMIT');
+        return data;
+      } catch (e) {
+        if (conn.raw.isTransaction) conn.raw.exec('ROLLBACK');
+        throw e;
+      }
+    } finally {
+      conn.raw.exec('PRAGMA query_only = OFF');
     }
   }
 
@@ -251,7 +303,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     try {
       conn.prepare('INSERT INTO access_log(ts, agent_id, agent_name, session, interface, command, args, result_summary, evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(now, actor!.id, actor!.name, globals.session ?? null, inv.interface, inv.command,
-          canonicalJson(redact(inv.args, def?.secretArgs)), canonicalJson(summarize(data)), canonicalJson(evidence));
+          canonicalJson(loggableArgs(inv.args, def, true)), canonicalJson(summarize(data)), canonicalJson(evidence));
       conn.prepare('DELETE FROM access_log WHERE ts < ?').run(new Date(Date.parse(now) - days * 86_400_000).toISOString());
     } finally {
       conn.exec('PRAGMA synchronous = FULL');
@@ -261,7 +313,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
 function retentionDays(conn: Db['raw']): number {
   const row = conn.prepare("SELECT value FROM policy WHERE id = 'audit.read_retention_days'").get() as { value: string } | undefined;
-  const n = row ? Number(JSON.parse(row.value)) : NaN;
+  let n = NaN;
+  try { n = row ? Number(JSON.parse(row.value)) : NaN; } catch { /* a malformed policy value must not break reads */ }
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_READ_RETENTION_DAYS;
 }
 
