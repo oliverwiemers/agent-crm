@@ -93,6 +93,34 @@ test('disabled agent is refused; system agent cannot be updated', async (t) => {
   assert.equal(failure(await env.run('agent update', { name: 'system', disabled: true }, { attestHuman: 'ok' })).code, 'permission_denied');
 });
 
+test('the last enabled admin cannot be demoted or disabled; with two admins one can be demoted', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const snapshot = (): Row[] => raw(env, 'SELECT * FROM agents ORDER BY id');
+  const before = snapshot();
+  const changes = raw(env, 'SELECT * FROM audit_change').length;
+  for (const change of [{ role: 'writer' }, { role: 'reader' }, { disabled: true }, { role: 'writer', disabled: true }]) {
+    const err = failure(await env.run('agent update', { name: 'tester', ...change }, { attestHuman: 'ok' }));
+    assert.equal(err.code, 'conflict', JSON.stringify(change));
+    assert.match(err.hint, /another agent admin/);
+  }
+  assert.deepEqual(snapshot(), before);
+  assert.equal(raw(env, 'SELECT * FROM audit_change').length, changes);
+  // changes that keep the admin are fine
+  await env.ok('agent update', { name: 'tester', role: 'admin', email_send: 'ask' }, { attestHuman: 'ok' });
+
+  await env.ok('agent register', { name: 'second', kind: 'x', role: 'admin' });
+  const demoted = await env.ok('agent update', { name: 'tester', role: 'writer' }, { attestHuman: 'ok' });
+  assert.equal(demoted.role, 'writer');
+  // now `second` is the only one left, and it is the one acting
+  const last = failure(await env.run('agent update', { name: 'second', disabled: true }, { as: 'second', attestHuman: 'ok' }));
+  assert.equal(last.code, 'conflict');
+  // a disabled admin does not count: disabling one of two leaves one, and then that one is protected
+  await env.ok('agent update', { name: 'tester', role: 'admin' }, { as: 'second', attestHuman: 'ok' });
+  await env.ok('agent update', { name: 'tester', disabled: true }, { as: 'second', attestHuman: 'ok' });
+  assert.equal(failure(await env.run('agent update', { name: 'second', role: 'reader' }, { as: 'second', attestHuman: 'ok' })).code, 'conflict');
+});
+
 test('agents cannot be deleted: there is no such command', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);

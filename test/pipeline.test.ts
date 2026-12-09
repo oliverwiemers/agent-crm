@@ -655,6 +655,28 @@ test('an idempotency key over 200 characters is a validation error and is never 
   assert.equal((await f.run('t write', { id: 'a' }, { as: 'wendy', idempotencyKey: 'k'.repeat(200) })).ok, true);
 });
 
+test('the system agent cannot be claimed: --as system and ACRM_AGENT=system are refused and logged, bootstrap commands still run', async (t) => {
+  const f = fixture(t);
+  const secret = 'secret-value-xyz';
+  for (const command of ['t read', 't write', 't admin']) {
+    const env = await f.run(command, { id: secret }, { as: 'system' });
+    assert.equal(failure(env).code, 'permission_denied', command);
+    assert.match(failure(env).hint, /setup/);
+    assert.match(failure(env).message, /system/);
+    const row = f.query<{ ok: number; error_code: string; agent_id: string | null; args: string }>('SELECT * FROM audit_op WHERE id = ?', env.op)[0]!;
+    assert.deepEqual([row.ok, row.error_code, row.agent_id], [0, 'permission_denied', null], command);
+    assert.deepEqual(JSON.parse(row.args), { _arg_names: ['id'] });
+    assert.ok(!JSON.stringify(row).includes(secret));
+  }
+  f.rt.env.ACRM_AGENT = 'system';
+  assert.equal(failure(await f.run('t read', {}, {})).code, 'permission_denied');
+  delete f.rt.env.ACRM_AGENT;
+  assert.equal(counters.writeRuns, 0);
+  assert.equal(f.query("SELECT * FROM suppressions").length, 0);
+  assert.equal((await f.run('t boot', {}, {})).ok, true);
+  assert.equal((await f.run('t boot', {}, { as: 'system' })).ok, true, 'a bootstrap command ignores any claimed identity');
+});
+
 test('an unidentified call with a 1 MB reason stores at most 200 characters of it', async (t) => {
   const f = fixture(t);
   const env = await f.run('t write', { id: 'a' }, { reason: 'r'.repeat(1_000_000), attestHuman: 'a'.repeat(1_000_000), session: 's'.repeat(1_000_000) });

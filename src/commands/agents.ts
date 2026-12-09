@@ -83,6 +83,11 @@ const update: CommandDef = {
       email_send: args.email_send === undefined ? row.email_send : args.email_send === 'inherit' ? null : args.email_send,
       disabled: args.disabled === undefined ? row.disabled : args.disabled ? 1 : 0,
     };
+    const wasEnabledAdmin = row.role === 'admin' && row.disabled === 0;
+    if (wasEnabledAdmin && (next.role !== 'admin' || next.disabled === 1)) {
+      const others = (ctx.db.prepare("SELECT COUNT(*) AS n FROM agents WHERE role = 'admin' AND disabled = 0 AND id <> ? AND id <> ?").get(row.id, SYSTEM_AGENT_ID) as { n: number }).n;
+      if (others === 0) throw new AcrmError('conflict', `"${row.name}" is the last enabled admin`, 'make another agent admin first with `acrm agent update <name> --role admin`, then retry');
+    }
     if (next.role !== row.role || next.email_send !== row.email_send || next.disabled !== row.disabled) {
       ctx.db.prepare('UPDATE agents SET role = ?, email_send = ?, disabled = ?, updated_at = ? WHERE id = ?').run(next.role, next.email_send, next.disabled, ctx.now, row.id);
     }

@@ -195,6 +195,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       if (claimedName === null) throw new AcrmError('agent_required', 'no agent identity was given', 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
       if (!row) throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`, 'use a registered name; `acrm agent list` shows them, `acrm agent register` adds one');
     }
+    // Only bootstrap commands run as the system agent, and they claim no identity.
+    if (!def.bootstrap && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
     actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send };
     if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, 'ask an admin to run `acrm agent update` to enable it');
