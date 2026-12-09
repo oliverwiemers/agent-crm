@@ -9,7 +9,8 @@ import { auditedTables } from '../../src/core/triggers.ts';
 import type { Envelope } from '../../src/core/types.ts';
 import { makeEnv } from '../helpers.ts';
 import type { TestEnv } from '../helpers.ts';
-import { MAX_ACTIONS, RUNS, actionArb, runActions, runCalls, transcriptOf } from './arbitraries.ts';
+import { MAX_ACTIONS, RUNS, actionArb, runActions, runCalls, seedFixture, transcriptOf } from './arbitraries.ts';
+import { columnsOf, sweepRow } from './tamper.ts';
 import type { Action } from './arbitraries.ts';
 
 const sequence = fc.array(actionArb, { maxLength: MAX_ACTIONS, size: 'max' });
@@ -55,6 +56,30 @@ async function assertVerifyCommand(env: TestEnv): Promise<void> {
   assert.deepEqual(data.replay.differences, []);
 }
 
+/** Per row, in log order: the first change is an insert with no before image, every later one starts from the previous after image, and nothing follows a delete except an insert. */
+function assertRowHistories(db: DatabaseSync): void {
+  const rows = db.prepare('SELECT c.id, c.tbl, c.row_id, c.kind, c."before" AS before, c."after" AS after FROM audit_change c JOIN audit_op o ON o.id = c.op_id ORDER BY o.seq, c.id').all() as
+    { id: number; tbl: string; row_id: string; kind: string; before: string | null; after: string | null }[];
+  const image = (text: string | null): string | null => (text === null ? null : canonicalJson(JSON.parse(text)));
+  const last = new Map<string, string | null>(); // null: the row does not exist now
+  for (const c of rows) {
+    const key = `${c.tbl} ${c.row_id}`;
+    const now = last.get(key) ?? null;
+    const where = `change ${c.id} (${c.kind} of ${key})`;
+    if (c.kind === 'insert') {
+      assert.equal(now, null, `${where}: the row already exists`);
+      assert.equal(c.before, null, `${where}: an insert has a before image`);
+      assert.notEqual(c.after, null, `${where}: an insert has no after image`);
+    } else {
+      assert.notEqual(now, null, `${where}: the row does not exist`);
+      assert.equal(image(c.before), now, `${where}: the before image is not the previous after image`);
+      if (c.kind === 'delete') assert.equal(c.after, null, `${where}: a delete has an after image`);
+      else assert.notEqual(c.after, null, `${where}: an update has no after image`);
+    }
+    last.set(key, c.kind === 'delete' ? null : image(c.after));
+  }
+}
+
 test('I1: every audit_change belongs to an existing op, and change_count matches', async () => {
   await fc.assert(fc.asyncProperty(sequence, async (actions) => {
     await withEnv(async (env, db) => {
@@ -63,9 +88,8 @@ test('I1: every audit_change belongs to an existing op, and change_count matches
       assert.equal(orphans.n, 0, 'audit_change rows without an op');
       const off = db.prepare('SELECT o.seq, o.change_count, (SELECT count(*) FROM audit_change c WHERE c.op_id = o.id) AS n FROM audit_op o WHERE o.change_count != (SELECT count(*) FROM audit_change c WHERE c.op_id = o.id)').all();
       assert.deepEqual(off, [], 'ops whose change_count differs from their change rows');
-      // Exactly one change row per row change: replaying the changes must give the live rows (I2), and no change is recorded twice.
-      const dup = db.prepare('SELECT op_id, tbl, row_id, kind, "before", "after", count(*) AS n FROM audit_change GROUP BY op_id, tbl, row_id, kind, "before", "after", id HAVING n > 1').all();
-      assert.deepEqual(dup, []);
+      // Exactly one change row per row change, each continuing from the one before it: a duplicated, missing or misordered change breaks the chain of images.
+      assertRowHistories(db);
       assert.equal(verifyChain(db).ok, true);
       await assertVerifyCommand(env);
     });
@@ -89,12 +113,25 @@ test('I2: replaying the log reproduces every audited table exactly', async () =>
 test('I3: the chain verifies after any sequence', async () => {
   await fc.assert(fc.asyncProperty(sequence, async (actions) => {
     await withEnv(async (env, db) => {
-      const envelopes = await runActions(env, actions);
+      const calls = await runCalls(env, actions);
+      const envelopes = calls.map((c) => c.envelope);
       const report = verifyChain(db);
       assert.deepEqual(report.problems, []);
       assert.equal(report.ops, (db.prepare('SELECT count(*) AS n FROM audit_op').get() as { n: number }).n);
-      // every call, including failures and refusals the pipeline could attribute, left an op; gapless seq is part of verifyChain
-      assert.ok(report.ops >= envelopes.filter((e) => e.op !== undefined).length);
+      // every write call, refusals and failures included, returns an op id and has a row in audit_op; ids are distinct, except that
+      // a repeated idempotency key answers with the stored envelope of the first call
+      const seen = new Set<string>();
+      for (const [i, e] of envelopes.entries()) {
+        const call = calls[i]!;
+        const def = env.registry.get(call.command);
+        if (def === undefined || (def.kind !== 'write' && def.kind !== 'staged')) continue;
+        assert.ok(e.op !== undefined, `${call.command} returned no op id: ${JSON.stringify(e)}`);
+        assert.ok(db.prepare('SELECT 1 AS x FROM audit_op WHERE id = ?').get(e.op), `op ${e.op} of ${call.command} is not in audit_op`);
+        if (call.globals.idempotencyKey === undefined) {
+          assert.ok(!seen.has(e.op), `op ${e.op} returned twice`);
+          seen.add(e.op);
+        }
+      }
       const head = await env.run('audit head');
       assert.ok(head.ok, JSON.stringify(head));
       assert.equal((head.data as { hash: string }).hash, report.head);
@@ -103,69 +140,32 @@ test('I3: the chain verifies after any sequence', async () => {
   }), params);
 });
 
-interface Tamper { table: 'op' | 'change'; how: 'edit' | 'delete' | 'swap'; row: number; col: number; other: number; variant: number }
+interface Tamper { table: 'op' | 'change'; how: 'edit' | 'delete' | 'swap'; row: number; other: number }
 const tamperArb: fc.Arbitrary<Tamper> = fc.record({
-  table: fc.constantFrom('op', 'change'), how: fc.constantFrom('edit', 'delete', 'swap'),
-  row: fc.nat(10_000), col: fc.nat(40), other: fc.nat(10_000), variant: fc.nat(3),
+  table: fc.constantFrom('op', 'change'), how: fc.constantFrom('edit', 'delete', 'swap'), row: fc.nat(10_000), other: fc.nat(10_000),
 });
 
-const OP_COLUMNS = ['seq', 'id', 'ts', 'agent_id', 'agent_name', 'session', 'interface', 'command', 'args', 'reason', 'attest_human', 'ok', 'error_code', 'result_summary', 'parent_op', 'evidence', 'schema_version', 'change_count', 'prev_hash', 'hash'];
-// audit_change.id is not a content column: changing it only matters through ordering, which the swap case covers.
-const CHANGE_COLUMNS = ['op_id', 'tbl', 'row_id', 'kind', 'before', 'after'];
-const JSON_COLUMNS = ['args', 'result_summary', 'evidence', 'before', 'after'];
-
-/** A different value for the cell: never one that breaks a NOT NULL or UNIQUE constraint, so the tamper itself always applies. */
-function otherValue(column: string, value: unknown, variant: number): unknown {
-  const candidates: unknown[] = [];
-  if (typeof value === 'number') candidates.push(...(column === 'seq' ? [value + 1000, value + 2000] : [value + 1, value - 1, 0, 7]));
-  else if (typeof value === 'string') {
-    candidates.push(`${value}x`, `x${value}`);
-    if (JSON_COLUMNS.includes(column)) candidates.push('{"tampered":true}', 'null', '[]');
-    candidates.push(value.toUpperCase(), value.slice(0, -1));
-  } else candidates.push('x', '{"tampered":true}');
-  const nullable = !['seq', 'id', 'ts', 'interface', 'command', 'ok', 'schema_version', 'change_count', 'hash', 'op_id', 'tbl', 'row_id', 'kind'].includes(column);
-  if (nullable && value !== null && variant % 2 === 1) candidates.unshift(null);
-  const differing = candidates.filter((c) => c !== value && !(typeof c === 'string' && typeof value === 'string' && JSON_COLUMNS.includes(column) && sameJson(c, value)));
-  return differing[variant % differing.length];
-}
-
-function sameJson(a: string, b: string): boolean {
-  try { return canonicalJson(JSON.parse(a)) === canonicalJson(JSON.parse(b)); } catch { return false; }
-}
+const DROP = ['audit_op_upd', 'audit_op_del', 'audit_change_upd', 'audit_change_del'];
 
 test('I3: flipping any one field of any one audit row makes verify fail', async () => {
-  await fc.assert(fc.asyncProperty(fc.array(actionArb, { maxLength: 25, size: 'max' }), tamperArb, async (actions, t) => {
+  await fc.assert(fc.asyncProperty(fc.array(actionArb, { maxLength: 15, size: 'max' }), tamperArb, async (actions, t) => {
     await withEnv(async (env, db) => {
       await runActions(env, actions);
       assert.equal(verifyChain(db).ok, true, 'the chain must be clean before tampering');
       const tamper = new DatabaseSync(env.rt.paths.dbPath);
       try {
-        for (const trigger of ['audit_op_upd', 'audit_op_del', 'audit_change_upd', 'audit_change_del']) tamper.exec(`DROP TRIGGER acrm_${trigger}`);
+        for (const trigger of DROP) tamper.exec(`DROP TRIGGER acrm_${trigger}`);
         const table = t.table === 'op' ? 'audit_op' : 'audit_change';
         const key = t.table === 'op' ? 'seq' : 'id';
         const rows = tamper.prepare(`SELECT * FROM ${table} ORDER BY ${key}`).all().map((r) => ({ ...r })) as Record<string, unknown>[];
         const row = rows[t.row % rows.length]!;
         const describe = `${t.how} ${table} ${key}=${String(row[key])}`;
         if (t.how === 'edit') {
-          // fast-check picks the row; every column of that row is then flipped in turn, in every way otherValue knows, and restored
-          const columns = t.table === 'op' ? OP_COLUMNS : CHANGE_COLUMNS;
-          let at = row[key] as number; // where the row currently is; flipping the key column itself moves it
-          const flip = (column: string, value: unknown): void => {
-            tamper.prepare(`UPDATE ${table} SET "${column}" = ? WHERE ${key} = ?`).run(value as null, at);
-            if (column === key) at = value as number;
-          };
-          for (const column of columns) {
-            for (let variant = 0; variant < 8; variant++) {
-              const value = otherValue(column, row[column], variant);
-              if (value === row[column]) continue;
-              flip(column, value);
-              assertDetected(db, `${describe} column ${column}: ${String(row[column])} -> ${String(value)}`);
-              flip(column, row[column]);
-            }
-          }
+          // fast-check picks the row; every column of it (from the schema) is then overwritten with every kind of candidate, and restored
+          const report = sweepRow(tamper, db, table, key, row);
+          assert.deepEqual(report.undetected, [], `${describe}: edits verifyChain did not notice`);
           assert.equal(verifyChain(db).ok, true, 'the restored chain must verify again');
-          const column = columns[t.col % columns.length]!;
-          flip(column, otherValue(column, row[column], t.variant));
+          tamper.prepare(`UPDATE ${table} SET ${t.table === 'op' ? 'hash' : '"after"'} = coalesce(${t.table === 'op' ? 'hash' : '"after"'}, '') || 'x' WHERE ${key} = ?`).run(row[key] as number);
         } else if (t.how === 'delete') {
           // The one documented limit: deleting the LAST op when it has no change rows leaves a shorter but internally valid
           // chain; only an external anchor (`audit head`) can reveal it. Everything else must be detected.
@@ -178,7 +178,7 @@ test('I3: flipping any one field of any one audit row makes verify fail', async 
           const same = (a: Record<string, unknown>, b: Record<string, unknown>): boolean => Object.keys(a).filter((k) => k !== key).every((k) => a[k] === b[k]);
           fc.pre(row !== other && !same(row, other));
           if (t.table === 'change' && row.op_id !== other.op_id) {
-            // two changes of different ops exchange ops (swapping their ids alone would change no op's ordered list)
+            // two changes of different ops exchange ops
             tamper.prepare('UPDATE audit_change SET op_id = ? WHERE id = ?').run(other.op_id as string, row.id as number);
             tamper.prepare('UPDATE audit_change SET op_id = ? WHERE id = ?').run(row.op_id as string, other.id as number);
           } else {
@@ -195,6 +195,33 @@ test('I3: flipping any one field of any one audit row makes verify fail', async 
   }), params);
 });
 
+test('I3: every column of audit_op and audit_change is covered by the chain (a column added later cannot slip outside it)', async () => {
+  const env = makeEnv();
+  const db = env.openRaw();
+  const tamper = new DatabaseSync(env.rt.paths.dbPath);
+  try {
+    const fx = await seedFixture(env, 'cover');
+    await env.run('person add', {});
+    await env.ok('company delete', { id: fx.company, force: true });
+    await env.ok('audit revert', { op: ((await env.ok('audit log', { command: 'company delete' })).items[0] as { op: string }).op }, { reason: 'cover' });
+    for (const trigger of DROP) tamper.exec(`DROP TRIGGER acrm_${trigger}`);
+    for (const [table, key] of [['audit_op', 'seq'], ['audit_change', 'id']] as const) {
+      const rows = tamper.prepare(`SELECT * FROM ${table} ORDER BY ${key}`).all().map((r) => ({ ...r })) as Record<string, unknown>[];
+      const picks = new Set<Record<string, unknown>>([rows[0]!, rows[Math.floor(rows.length / 2)]!, rows[rows.length - 1]!]);
+      if (table === 'audit_op') picks.add(rows.find((r) => r.ok === 0)!);
+      else picks.add(rows.find((r) => r.kind === 'update')!);
+      const columns = columnsOf(tamper, table);
+      const applied = new Set<string>();
+      for (const row of picks) {
+        const report = sweepRow(tamper, db.raw, table, key, row, columns);
+        assert.deepEqual(report.undetected, [], `${table}: edits verifyChain did not notice`);
+        for (const name of Object.keys(report.applied)) applied.add(name);
+      }
+      assert.deepEqual(columns.map((c) => c.name).filter((c) => !applied.has(c)), [], `${table}: columns for which no tamper could be applied (the check would be vacuous)`);
+    }
+  } finally { tamper.close(); db.close(); env.dispose(); }
+});
+
 function assertDetected(db: DatabaseSync, what: string): void {
   assert.equal(verifyChain(db).ok, false, `verifyChain did not notice: ${what}`);
 }
@@ -207,36 +234,90 @@ test('I10: reverting the last write op restores the exact previous state of all 
       const last = calls[calls.length - 1]!;
       const after = snapshot(db);
       const opId = last.envelope.op;
-      if (opId === undefined) return;
-      const revert = await env.run('audit revert', { op: opId }, { reason: 'property revert' });
-      const now = snapshot(db);
-      if (revert.ok) {
-        assert.equal(now, before, `revert of ${last.command} did not restore the previous state`);
-      } else {
-        assert.equal(now, after, `a refused revert of ${last.command} changed audited tables: ${JSON.stringify(revert)}`);
-        const row = db.prepare('SELECT ok, change_count FROM audit_op WHERE id = ?').get(opId) as { ok: number; change_count: number };
-        const def = env.registry.get(last.command);
-        const never = def !== undefined && (def.sensitive === true || def.revertible === false);
-        assert.ok(never || !(row.ok === 1 && row.change_count > 0), `the last op changed rows, nothing came after it, and revert still refused: ${JSON.stringify(revert)}`);
+      if (opId !== undefined) {
+        const revert = await env.run('audit revert', { op: opId }, { reason: 'property revert' });
+        const now = snapshot(db);
+        if (revert.ok) {
+          assert.equal(now, before, `revert of ${last.command} did not restore the previous state`);
+        } else {
+          assert.equal(now, after, `a refused revert of ${last.command} changed audited tables: ${JSON.stringify(revert)}`);
+          const row = db.prepare('SELECT ok, change_count FROM audit_op WHERE id = ?').get(opId) as { ok: number; change_count: number };
+          const def = env.registry.get(last.command);
+          const never = def !== undefined && (def.sensitive === true || def.revertible === false);
+          assert.ok(never || !(row.ok === 1 && row.change_count > 0), `the last op changed rows, nothing came after it, and revert still refused: ${JSON.stringify(revert)}`);
+        }
       }
+
+      // Sensitive and non-revertible commands are never reverted: every successful one in the sequence is refused as not_revertible, and nothing changes.
+      const never = new Set<string>();
+      for (const c of calls) {
+        const def = env.registry.get(c.command);
+        if (c.envelope.ok && c.envelope.op !== undefined && def !== undefined && (def.sensitive === true || def.revertible === false)) never.add(c.envelope.op);
+      }
+      for (const op of never) {
+        const state = snapshot(db);
+        const refused = await env.run('audit revert', { op }, { reason: 'property revert' });
+        assert.ok(!refused.ok && refused.error.code === 'not_revertible', `revert of a sensitive or non-revertible op ${op} was not refused as not_revertible: ${JSON.stringify(refused)}`);
+        assert.equal(snapshot(db), state, 'a refused revert changed audited tables');
+      }
+
+      // A multi-row operation, whatever state the sequence left: a company with a person, deal, task and activity is force-deleted, then reverted.
+      const fx = await seedFixture(env, 'forced');
+      const beforeDelete = snapshot(db);
+      const deleted = await env.run('company delete', { id: fx.company, force: true });
+      assert.ok(deleted.ok, JSON.stringify(deleted));
+      const rowsChanged = (db.prepare('SELECT change_count AS n FROM audit_op WHERE id = ?').get(deleted.op!) as { n: number }).n;
+      assert.ok(rowsChanged >= 5, `the forced delete changed only ${rowsChanged} rows`);
+      const undone = await env.run('audit revert', { op: deleted.op! }, { reason: 'property revert' });
+      assert.ok(undone.ok, `reverting a multi-row op failed: ${JSON.stringify(undone)}`);
+      assert.equal(snapshot(db), beforeDelete, 'reverting the multi-row forced delete did not restore the previous state');
       assertFaithful(db, 'after revert: ');
       await assertVerifyCommand(env);
     });
   }), params);
 });
 
+/** Failures that come before an idempotency key is looked at: the call never reached the key. */
+const BEFORE_THE_KEY = new Set(['usage', 'unknown_agent', 'agent_disabled', 'permission_denied', 'validation', 'reason_required', 'attestation_required']);
+
 test('I11: repeating any successful write with the same idempotency key returns the same envelope and adds no changes', async () => {
   await fc.assert(fc.asyncProperty(sequence, async (actions) => {
     await withEnv(async (env, db) => {
       const count = (): number => (db.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n;
+      // The pipeline claims a key only when a write command succeeds (auth, validation and the handler all passed): the key then
+      // belongs to that agent, command and validated arguments. Later calls with the key must repeat exactly that call or be an idempotency_conflict.
+      const claimed = new Map<string, { as: string; command: string; args: string; envelope: Envelope }>();
       await runCalls(env, actions, { after: async (call) => {
-        if (!call.envelope.ok || call.globals.idempotencyKey === undefined || /^(person|company|deal|activity|task) (get|list)$|^(search|brief)$/.test(call.command)) return;
+        const key = call.globals.idempotencyKey;
+        const def = env.registry.get(call.command);
+        if (key === undefined || def === undefined || def.kind !== 'write') return;
+        const mine = { as: call.globals.as ?? 'tester', command: call.command, args: canonicalJson(call.args) };
+        const owner = claimed.get(key);
+        if (owner !== undefined) {
+          if (owner.as === mine.as && owner.command === mine.command && owner.args === mine.args) {
+            assert.deepEqual(call.envelope, owner.envelope, `reusing key ${key} for the same call gave another result`);
+          } else {
+            const e = call.envelope;
+            assert.ok(!e.ok, `key ${key} was claimed by ${owner.command} ${owner.args} as ${owner.as} and reused by ${call.command} ${mine.args} as ${mine.as}, and the call succeeded`);
+            assert.ok(e.error.code === 'idempotency_conflict' || BEFORE_THE_KEY.has(e.error.code), `reusing key ${key} for another call gave ${e.error.code}`);
+          }
+          return;
+        }
+        if (!call.envelope.ok) return;
+        claimed.set(key, { ...mine, envelope: call.envelope });
+
         const changes = count();
         const state = snapshot(db);
         const again = await env.run(call.command, call.args, call.globals);
-        assert.deepEqual(again, call.envelope, `repeating ${call.command} with key ${call.globals.idempotencyKey} gave another result`);
+        assert.deepEqual(again, call.envelope, `repeating ${call.command} with key ${key} gave another result`);
         assert.equal(count(), changes, 'the repeat added audit_change rows');
         assert.equal(snapshot(db), state, 'the repeat changed audited tables');
+
+        // the same key for a different command is a conflict and changes nothing
+        const probe = call.command === 'company add' ? ['task add', { title: 'conflict probe' }] as const : ['company add', { name: 'conflict probe' }] as const;
+        const clash = await env.run(probe[0], { ...probe[1] }, call.globals);
+        assert.ok(!clash.ok && clash.error.code === 'idempotency_conflict', `key ${key} reused for ${probe[0]}: ${JSON.stringify(clash)}`);
+        assert.equal(snapshot(db), state, 'the conflicting call changed audited tables');
       } });
       assertFaithful(db);
       await assertVerifyCommand(env);
