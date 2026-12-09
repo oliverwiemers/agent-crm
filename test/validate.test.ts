@@ -15,6 +15,12 @@ test('type: each primitive', () => {
   ok({ type: 'null' }, null); bad({ type: 'null' }, 0);
 });
 test('type: union with null', () => { const s: Schema = { type: ['string', 'null'] }; ok(s, null); ok(s, 'x'); bad(s, 3); });
+test('integer must be a safe integer; number must be finite', () => {
+  ok({ type: 'integer' }, Number.MAX_SAFE_INTEGER); ok({ type: 'integer' }, -Number.MAX_SAFE_INTEGER);
+  bad({ type: 'integer' }, 2 ** 53); bad({ type: 'integer' }, -(2 ** 53)); bad({ type: 'integer' }, 1e300);
+  bad({ type: 'number' }, Infinity); bad({ type: 'number' }, NaN); ok({ type: 'number' }, 1e300);
+});
+
 test('type: a string is not accepted for integer', () => { ok({ type: 'integer' }, 3); bad({ type: 'integer' }, '3'); bad({ type: 'integer' }, 3.5); });
 test('enum', () => { ok({ enum: ['a', 'b'] }, 'a'); bad({ enum: ['a', 'b'] }, 'c'); });
 test('required', () => {

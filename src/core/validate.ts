@@ -32,7 +32,7 @@ function typeOf(v: unknown): string {
 
 function isType(v: unknown, t: string): boolean {
   switch (t) {
-    case 'integer': return typeof v === 'number' && Number.isInteger(v);
+    case 'integer': return typeof v === 'number' && Number.isSafeInteger(v);
     case 'number': return typeof v === 'number' && Number.isFinite(v);
     case 'object': return typeof v === 'object' && v !== null && !Array.isArray(v);
     case 'array': return Array.isArray(v);
