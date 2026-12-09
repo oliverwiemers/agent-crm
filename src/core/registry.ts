@@ -1,0 +1,48 @@
+import type { DatabaseSync } from 'node:sqlite';
+import type { AcrmError } from './errors.ts';
+import type { Actor, Globals, Role, Runtime } from './types.ts';
+import type { Schema } from './validate.ts';
+
+export interface HandlerCtx {
+  rt: Runtime; db: DatabaseSync; fts: boolean; schemaVersion: number; actor: Actor; opId: string; now: string;
+  globals: Globals; registry: Registry; newId(prefix: string): string;
+}
+export interface MetaCtx { rt: Runtime; registry: Registry; globals: Globals }
+export type StageOutcome = { ok: true; data: unknown } | { ok: false; error: AcrmError };
+
+export interface CommandDef {
+  name: string;                    // one or two lowercase words, e.g. 'setup', 'person add'
+  summary: string;
+  args: Schema;                    // type 'object', additionalProperties false
+  positional?: string[];           // arg names filled from positionals in order
+  kind: 'meta' | 'read' | 'write' | 'staged';
+  role: Role | 'none';
+  bootstrap?: boolean;             // setup only: create the database, run as agt_system, no identity needed
+  sensitive?: boolean;             // requires globals.attestHuman
+  requiresReason?: boolean;
+  sends?: boolean;                 // true only on 'email send'
+  batchable?: boolean;             // default true for read and write, always false for meta, staged, bootstrap
+  secretArgs?: string[];           // logged as "[redacted]"
+  examples?: string[];
+  meta?(m: MetaCtx, args: any): unknown | Promise<unknown>;
+  handler?(ctx: HandlerCtx, args: any): unknown;
+  stages?: {
+    begin(ctx: HandlerCtx, args: any): unknown;
+    effect(rt: Runtime, begun: any, args: any): Promise<unknown>;
+    end(ctx: HandlerCtx, begun: any, effect: any, args: any): StageOutcome;
+  };
+}
+
+export class Registry {
+  private readonly byName = new Map<string, CommandDef>();
+
+  constructor(defs: CommandDef[]) {
+    for (const def of defs) {
+      if (this.byName.has(def.name)) throw new Error(`duplicate command name: ${def.name}`);
+      this.byName.set(def.name, def);
+    }
+  }
+
+  get(name: string): CommandDef | undefined { return this.byName.get(name); }
+  list(): CommandDef[] { return [...this.byName.values()]; }
+}
