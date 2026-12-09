@@ -163,11 +163,19 @@ test('task: assigned_agent must be a registered agent name; completed_at is not 
   assert.equal(done.completed_at, '2026-01-01T00:00:00.000Z');
 });
 
-test('whole-record writes are audited: an add is one op that revert can undo', async (t) => {
+test('a deal add is one op with a single insert change', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);
   const res = await env.run('deal add', { title: 'Audited' });
   assert.ok(res.ok && res.op);
   const changes = raw(env, 'SELECT tbl, kind FROM audit_change WHERE op_id = ?', res.op!);
   assert.deepEqual(changes, [{ tbl: 'deals', kind: 'insert' }]);
+});
+
+test('task list due_before with an impossible time is validation, not an internal error', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  assert.equal(failure(await env.run('task list', { due_before: '2026-01-01T00:00:60Z' })).code, 'validation');
+  assert.equal(failure(await env.run('task list', { due_before: '2026-01-01T00:00:00+99:99' })).code, 'validation');
+  assert.equal(failure(await env.run('task add', { title: 'x', due_at: '2026-01-01T00:00:60Z' })).code, 'validation');
 });

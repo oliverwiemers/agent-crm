@@ -96,3 +96,10 @@ test('inherited keys do not satisfy required or suppress defaults', () => {
   const inheritedInput = Object.create({ name: 'x' }) as Record<string, unknown>;
   bad({ type: 'object', required: ['name'], properties: { name: { type: 'string' } } }, inheritedInput);
 });
+
+test('date-time and date must parse to a real instant', () => {
+  const dt: Schema = { type: 'string', format: 'date-time' };
+  ok(dt, '2026-01-01T00:00:00Z'); ok(dt, '2026-01-01T00:00:00.5+02:00');
+  bad(dt, '2026-01-01T00:00:60Z'); bad(dt, '2026-01-01T00:00:00+99:99');
+  ok({ type: 'string', format: 'date' }, '2026-01-31'); bad({ type: 'string', format: 'date' }, '2026-02-30');
+});

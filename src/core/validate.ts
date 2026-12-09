@@ -15,11 +15,11 @@ function matchesFormat(format: string, s: string): boolean {
   if (format === 'email') return EMAIL.test(s);
   if (format === 'date') {
     const m = DATE.exec(s);
-    return !!m && validDate(+m[1]!, +m[2]!, +m[3]!);
+    return !!m && validDate(+m[1]!, +m[2]!, +m[3]!) && !Number.isNaN(Date.parse(s));
   }
   if (format === 'date-time') {
     const m = DATE_TIME.exec(s);
-    return !!m && validDate(+m[1]!, +m[2]!, +m[3]!) && +m[4]! < 24 && +m[5]! < 60 && +m[6]! < 61;
+    return !!m && validDate(+m[1]!, +m[2]!, +m[3]!) && +m[4]! < 24 && +m[5]! < 60 && +m[6]! < 61 && !Number.isNaN(Date.parse(s));
   }
   return true;
 }

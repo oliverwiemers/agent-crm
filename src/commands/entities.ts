@@ -55,6 +55,7 @@ const JSON_COLUMNS = new Set(['tags', 'custom', 'to_addrs', 'cc_addrs', 'bcc_add
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
 const MAX_TAGS = 50;
+const MAX_LISTED_REFERENCES = 50;
 const MAX_CUSTOM_CHARS = 20000;
 
 export function tableForId(id: string): string | undefined {
@@ -142,7 +143,7 @@ export function deleteRow(ctx: HandlerCtx, table: string, id: string, force: boo
   requireRow(ctx.db, table, id);
   const refs = referencesTo(ctx.db, table, id);
   if (refs.length > 0 && !force) {
-    throw new AcrmError('conflict', `${refs.length} record(s) still point at ${id}`, `delete or re-point them first, or run \`acrm ${groupOf(table)} delete ${id} --force\` to clear the links (one \`acrm audit revert\` undoes it)`, { references: refs });
+    throw new AcrmError('conflict', `${refs.length} record(s) still point at ${id}`, `delete or re-point them first, or run \`acrm ${groupOf(table)} delete ${id} --force\` to clear the links (one \`acrm audit revert\` undoes it)`, { references: refs.slice(0, MAX_LISTED_REFERENCES), count: refs.length });
   }
   const deleted: string[] = [id];
   const unlinked: string[] = [];
@@ -231,7 +232,7 @@ function checkUnique(ctx: HandlerCtx, spec: EntitySpec, f: FieldSpec, value: unk
   const hit = ctx.db.prepare(`SELECT id FROM ${q(spec.table)} WHERE ${q(f.name)} = ?`).get(value as SQLInputValue) as { id: string } | undefined;
   if (hit && hit.id !== selfId) {
     throw new AcrmError('conflict', `${article(spec.name)} ${spec.name} with ${f.name} "${String(value)}" already exists (${hit.id})`,
-      `use \`acrm ${spec.name} upsert --${f.name.replaceAll('_', '-')} ${String(value)}\` to update it, or \`acrm ${spec.name} get ${hit.id}\``, { id: hit.id, field: f.name });
+      `run \`acrm ${spec.name} upsert --${f.name.replaceAll('_', '-')} ${String(value)}\` (plus the fields to change) to update it, or \`acrm ${spec.name} get ${hit.id}\``, { id: hit.id, field: f.name });
   }
 }
 
@@ -334,7 +335,7 @@ function listCommand(spec: EntitySpec): CommandDef {
       for (const f of filters) {
         if (args[f.name] === undefined) continue;
         where.push(`${q(f.name)} = ?`);
-        params.push(toColumn(args[f.name]));
+        params.push(toColumn(normalize(f, args[f.name])));
       }
       for (const [name, extra] of Object.entries(spec.extraFilters ?? {})) {
         if (args[name] === undefined) continue;
@@ -419,12 +420,19 @@ export function upsertCommand(spec: EntitySpec, key: string): CommandDef {
   return {
     name: `${spec.name} upsert`, kind: 'write', role: 'writer',
     summary: `Add ${article(spec.name)} ${spec.name}, or update the one with the same ${key} (case-insensitive); returns created true or false`,
-    args: { type: 'object', additionalProperties: false, required: [key, ...spec.fields.filter((f) => f.required && f.name !== key && f.settable !== false).map((f) => f.name)], properties: props },
+    args: { type: 'object', additionalProperties: false, required: [key], properties: props },
     examples: [`acrm ${spec.name} upsert ${spec.addExample} --as me`],
     handler(ctx, args) {
       const value = normalize(keyField, args[key]);
       const hit = ctx.db.prepare(`SELECT id FROM ${q(spec.table)} WHERE ${q(key)} = ?`).get(value as SQLInputValue) as { id: string } | undefined;
-      if (!hit) return { ...createEntity(ctx, spec, args), created: true };
+      if (!hit) {
+        const missing = spec.fields.filter((f) => f.required && f.settable !== false && args[f.name] === undefined).map((f) => f.name);
+        if (missing.length > 0) {
+          throw new AcrmError('validation', `no ${spec.name} has ${key} "${String(value).slice(0, 100)}", and ${missing.join(', ')} is needed to create one`,
+            `add --${missing[0]!.replaceAll('_', '-')} to create the ${spec.name}, or check the ${key}`);
+        }
+        return { ...createEntity(ctx, spec, args), created: true };
+      }
       return { ...updateEntity(ctx, spec, hit.id, args), created: false };
     },
   };

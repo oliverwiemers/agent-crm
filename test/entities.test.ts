@@ -293,3 +293,76 @@ test('cli: person add by flags, with repeatable tags', async (t) => {
   assert.equal(out.code, 0, out.stdout);
   assert.deepEqual(JSON.parse(out.stdout).data.tags, ['a', 'b']);
 });
+
+test('list equality filters normalise case for lowercase fields', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Ada', email: 'ada@example.com' });
+  const c = await env.ok('company add', { name: 'Acme', domain: 'acme.example' });
+  assert.deepEqual((await env.ok('person list', { email: 'Ada@Example.COM' })).items.map((r: Row) => r.id), [p.id]);
+  assert.deepEqual((await env.ok('company list', { domain: 'ACME.example' })).items.map((r: Row) => r.id), [c.id]);
+});
+
+test('cursor: 120 rows at one frozen timestamp are walked in pages of 50 with no repeats and no gaps', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const all = new Set<string>();
+  for (let i = 0; i < 120; i++) all.add((await env.ok('person add', { name: `P${i}` })).id);
+  const seen: string[] = [];
+  let cursor: string | undefined;
+  let pages = 0;
+  do {
+    const page = await env.ok('person list', cursor === undefined ? { limit: 50 } : { limit: 50, cursor });
+    seen.push(...page.items.map((r: Row) => r.id));
+    cursor = page.next_cursor ?? undefined;
+    pages++;
+  } while (cursor !== undefined);
+  assert.equal(pages, 3);
+  assert.equal(seen.length, 120);
+  assert.deepEqual(new Set(seen), all);
+});
+
+test('a cursor of the wrong shape is validation', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const wrong = Buffer.from(JSON.stringify([1, 2])).toString('base64url');
+  assert.equal(failure(await env.run('person list', { cursor: wrong })).code, 'validation');
+  assert.equal(failure(await env.run('person list', { cursor: Buffer.from('{"a":1}').toString('base64url') })).code, 'validation');
+});
+
+test('upsert: name is needed only to create; a match updates with just the changed fields', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const none = failure(await env.run('person upsert', { email: 'new@example.com' }));
+  assert.equal(none.code, 'validation');
+  assert.match(none.hint, /name/);
+  assert.equal(raw(env, 'SELECT * FROM people').length, 0);
+  const made = await env.ok('person upsert', { email: 'new@example.com', name: 'New' });
+  const upd = await env.ok('person upsert', { email: 'NEW@example.com', title: 'Boss' });
+  assert.deepEqual([upd.created, upd.id, upd.name, upd.title], [false, made.id, 'New', 'Boss']);
+  const cNone = failure(await env.run('company upsert', { domain: 'new.example' }));
+  assert.equal(cNone.code, 'validation');
+  assert.match(cNone.hint, /name/);
+  const c = await env.ok('company upsert', { domain: 'new.example', name: 'New Co' });
+  const cu = await env.ok('company upsert', { domain: 'NEW.example', tags: ['x'] });
+  assert.deepEqual([cu.created, cu.id, cu.name, cu.tags], [false, c.id, 'New Co', ['x']]);
+  const dup = failure(await env.run('person add', { name: 'Dup', email: 'new@example.com' }));
+  assert.match(dup.hint, /acrm person upsert --email new@example\.com/);
+  assert.equal(raw(env, 'SELECT * FROM people').length, 1);
+});
+
+test('a refused delete lists at most 50 references and reports the real count', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const c = await env.ok('company add', { name: 'Busy' });
+  for (let i = 0; i < 55; i++) await env.ok('task add', { title: `t${i}`, company_id: c.id });
+  const refused = failure(await env.run('company delete', { id: c.id }));
+  assert.equal(refused.code, 'conflict');
+  const d = refused.details as { references: Row[]; count: number };
+  assert.equal(d.count, 55);
+  assert.equal(d.references.length, 50);
+  const small = await env.ok('company add', { name: 'Small' });
+  await env.ok('task add', { title: 'one', company_id: small.id });
+  const d2 = failure(await env.run('company delete', { id: small.id })).details as { references: Row[]; count: number };
+  assert.deepEqual([d2.count, d2.references.length], [1, 1]);
+});
