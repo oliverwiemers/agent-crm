@@ -32,8 +32,8 @@ export function tempRuntime(overrides: Partial<Deps> = {}): { rt: Runtime; clock
 export function withOp<T>(rt: Runtime, db: Db, fn: () => T, over: Partial<OpInput> = {}): { result: T; opId: string } {
   const opId = rt.deps.ids.next('op');
   db.raw.exec('BEGIN IMMEDIATE');
-  db.beginOp(opId);
   try {
+    db.beginOp(opId);
     const result = fn();
     appendOp(db.raw, {
       id: opId, ts: rt.deps.clock.now(), agentId: 'agt_system', agentName: 'system', session: null, interface: 'system',

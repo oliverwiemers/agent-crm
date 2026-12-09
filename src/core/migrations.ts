@@ -2,9 +2,11 @@ import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendOp } from './audit.ts';
+import { AcrmError } from './errors.ts';
+import { sha256Hex } from './json.ts';
 import type { Db } from './db.ts';
 import { initial } from './schema/001_initial.ts';
-import { createSearchIndex, regenerateTriggers } from './triggers.ts';
+import { createSearchIndex, dropGeneratedTriggers, regenerateTriggers } from './triggers.ts';
 import type { Runtime } from './types.ts';
 
 export type Step = { kind: 'schema'; sql: string } | { kind: 'data'; run(db: DatabaseSync, now: string): void };
@@ -15,13 +17,28 @@ export const MIGRATIONS: Migration[] = [initial];
 const tableExists = (raw: DatabaseSync, name: string): boolean =>
   raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
 
+const ROW_STATEMENT = /^(insert|update|delete|replace)\b/i;
+
+/** A schema step is DDL only (spec section 6): reject any row-changing statement before running anything. */
+function assertDdlOnly(m: Migration, index: number, sql: string): void {
+  const bare = sql.replace(/\/\*[\s\S]*?\*\//g, ' ').replace(/--[^\n]*/g, ' ');
+  for (const statement of bare.split(';')) {
+    if (ROW_STATEMENT.test(statement.trim())) {
+      throw new AcrmError('internal', `migration ${m.version} step ${index} is a schema step but contains a row-changing statement`, 'move INSERT, UPDATE, DELETE and REPLACE statements into a data step');
+    }
+  }
+}
+
 function applyStep(rt: Runtime, db: Db, m: Migration, index: number, step: Step): void {
   const raw = db.raw;
   const now = rt.deps.clock.now();
   const opId = rt.deps.ids.next('op');
+  if (step.kind === 'schema') assertDdlOnly(m, index, step.sql);
   db.beginOp(opId);
   try {
     if (step.kind === 'schema') {
+      // Generated triggers name every column, so they must go before DDL that could drop one.
+      dropGeneratedTriggers(raw);
       raw.exec(step.sql);
       // search_index is unaudited derived data, created once and recorded in meta; it is not part of any step's sql.
       if (!tableExists(raw, 'search_index')) {
@@ -34,7 +51,9 @@ function applyStep(rt: Runtime, db: Db, m: Migration, index: number, step: Step)
     }
     appendOp(raw, {
       id: opId, ts: now, agentId: 'agt_system', agentName: 'system', session: null, interface: 'system', command: 'system.migrate',
-      args: { version: m.version, step: index, kind: step.kind, name: m.name }, reason: null, attestHuman: null, ok: true,
+      args: step.kind === 'schema'
+        ? { version: m.version, step: index, kind: step.kind, name: m.name, sql_sha256: sha256Hex(step.sql) }
+        : { version: m.version, step: index, kind: step.kind, name: m.name }, reason: null, attestHuman: null, ok: true,
       errorCode: null, resultSummary: null, parentOp: null, evidence: null, schemaVersion: m.version,
     });
   } finally {

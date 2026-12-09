@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { sha256Hex } from '../src/core/json.ts';
 import { AcrmError } from '../src/core/errors.ts';
 import { openDb } from '../src/core/db.ts';
 import { MIGRATIONS } from '../src/core/migrations.ts';
@@ -226,5 +227,53 @@ test('a database newer than this code is refused with schema_changed and left un
     const check = rawConnection(t.rt);
     assert.equal((check.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 99);
     check.close();
+  } finally { t.dispose(); }
+});
+
+test('a schema step can drop a column of an audited table after a data step clears it', () => {
+  const t = tempRuntime();
+  try {
+    openDb(t.rt, { create: true }).close();
+    const v2: Migration = { version: 2, name: 'add_note', steps: [{ kind: 'schema', sql: 'ALTER TABLE companies ADD COLUMN note TEXT' }] };
+    const v3: Migration = {
+      version: 3, name: 'drop_note',
+      steps: [
+        { kind: 'data', run: (db) => { db.exec('UPDATE companies SET note = NULL'); } },
+        { kind: 'schema', sql: 'ALTER TABLE companies DROP COLUMN note' },
+      ],
+    };
+    const db = openDb(t.rt, { migrations: [...MIGRATIONS, v2, v3] });
+    assert.equal(db.schemaVersion(), 3);
+    const trig = db.raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'acrm_audit_companies_upd'").get() as { sql: string };
+    assert.ok(!trig.sql.includes("'note'"));
+    assert.equal(db.raw.prepare("SELECT 1 FROM sqlite_master WHERE name = 'acrm_audit_op_upd'").get() !== undefined, true, 'append-only guards are back');
+    db.close();
+  } finally { t.dispose(); }
+});
+
+test('schema step ops commit to the sql by hash; data step ops do not carry one', () => {
+  const s = setup();
+  try {
+    const args = (s.db.raw.prepare("SELECT args FROM audit_op WHERE command = 'system.migrate' ORDER BY seq").all() as { args: string }[]).map((r) => JSON.parse(r.args));
+    assert.equal(args[0].kind, 'schema');
+    assert.equal(args[0].sql_sha256, sha256Hex((MIGRATIONS[0]!.steps[0] as { sql: string }).sql));
+    assert.equal('sql_sha256' in args[1], false);
+  } finally { s.done(); }
+});
+
+test('a schema step containing a row-changing statement is rejected and the database is unchanged', () => {
+  const t = tempRuntime();
+  try {
+    openDb(t.rt, { create: true }).close();
+    for (const sql of ["ALTER TABLE companies ADD COLUMN note TEXT; UPDATE companies SET name = 'x'", "-- c\n  delete from companies", 'REPLACE INTO policy(id,value,created_at,updated_at) VALUES(1,2,3,4)']) {
+      t.clock.advance(1000); // each attempt writes its own backup file
+      const bad: Migration = { version: 2, name: 'bad', steps: [{ kind: 'schema', sql }] };
+      assert.throws(() => openDb(t.rt, { migrations: [...MIGRATIONS, bad] }), (e: unknown) => e instanceof AcrmError && e.code === 'internal' && /data step/.test(e.hint));
+    }
+    const db = openDb(t.rt);
+    assert.equal(db.schemaVersion(), 1);
+    assert.equal((db.raw.prepare("SELECT count(*) AS n FROM pragma_table_info('companies') WHERE name = 'note'").get() as { n: number }).n, 0);
+    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM audit_op').get() as { n: number }).n, 2);
+    db.close();
   } finally { t.dispose(); }
 });

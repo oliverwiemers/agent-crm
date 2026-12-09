@@ -67,6 +67,12 @@ function appendOnlySql(table: string): string[] {
     `CREATE TRIGGER ${q(`acrm_${table}_${event === 'UPDATE' ? 'upd' : 'del'}`)} BEFORE ${event} ON ${q(table)} BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END`);
 }
 
+/** Drops every trigger named acrm_*. Needed before DDL that removes columns the triggers name. */
+export function dropGeneratedTriggers(db: DatabaseSync): void {
+  const existing = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'acrm\\_%' ESCAPE '\\'").all() as { name: string }[];
+  for (const t of existing) db.exec(`DROP TRIGGER ${q(t.name)}`);
+}
+
 /**
  * Drops every trigger named acrm_* and recreates them from the live schema:
  * audit triggers, search triggers, and the append-only guards on the two audit tables.
@@ -74,8 +80,7 @@ function appendOnlySql(table: string): string[] {
  */
 export function regenerateTriggers(db: DatabaseSync, fts: boolean): void {
   void fts;
-  const existing = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'acrm\\_%' ESCAPE '\\'").all() as { name: string }[];
-  for (const t of existing) db.exec(`DROP TRIGGER ${q(t.name)}`);
+  dropGeneratedTriggers(db);
   const statements: string[] = [];
   for (const table of auditedTables(db)) {
     const columns = columnsOf(db, table);
