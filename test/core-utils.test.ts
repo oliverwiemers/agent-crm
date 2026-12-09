@@ -8,6 +8,7 @@ import { randomIds, seededIds } from '../src/core/ids.ts';
 import { exitCodeFor, AcrmError } from '../src/core/errors.ts';
 import { resolvePaths } from '../src/core/paths.ts';
 import { createRuntime } from '../src/core/runtime.ts';
+import { realGateway } from '../src/email/gateway.ts';
 import { systemClock } from '../src/core/clock.ts';
 
 test('canonicalJson sorts keys at every depth', () => assert.equal(canonicalJson({ b: 1, a: { d: [3, { z: 1, y: 2 }], c: null } }), '{"a":{"c":null,"d":[3,{"y":2,"z":1}]},"b":1}'));
@@ -38,11 +39,10 @@ test('resolvePaths defaults to ~/.agent-crm and finds the repo root', () => {
   assert.equal(join(p.appDir, 'bin', 'acrm').endsWith('bin/acrm'), true);
 });
 test('systemClock returns ISO-8601 UTC with milliseconds', () => assert.match(systemClock.now(), /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}\.\d{3}Z$/));
-test('createRuntime defaults mail to a failing gateway and honours overrides', async () => {
+test('createRuntime defaults mail to the real gateway and honours overrides', async () => {
   const rt = createRuntime({ ACRM_HOME: '/tmp/x' });
-  const res = await rt.deps.mail.deliver(rt, {} as never, {} as never);
-  assert.deepEqual(res, { kind: 'failed', message: 'email delivery is not configured', reauth: false });
-  assert.equal(rt.deps.openUrl('http://example.test'), false);
+  assert.equal(rt.deps.mail, realGateway);
+  assert.equal(rt.deps.openUrl('file:///etc/passwd'), false, 'only http(s) URLs are opened');
   const rt2 = createRuntime({ ACRM_HOME: '/tmp/x' }, { clock: { now: () => 'fixed' } });
   assert.equal(rt2.deps.clock.now(), 'fixed');
 });

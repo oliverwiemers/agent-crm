@@ -48,7 +48,7 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'activities', prefix: 'act', group: 'activity' },
   { table: 'tasks', prefix: 'tsk', group: 'task' },
   { table: 'emails', prefix: 'eml', group: 'email' },
-  { table: 'email_accounts', prefix: 'acct', group: 'email account' },
+  { table: 'email_accounts', prefix: 'acct', group: 'account' },
   { table: 'agents', prefix: 'agt', group: 'agent' },
 ];
 

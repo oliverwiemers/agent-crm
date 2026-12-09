@@ -8,8 +8,11 @@ export interface HandlerCtx {
   globals: Globals; registry: Registry; newId(prefix: string): string;
 }
 export interface MetaCtx { rt: Runtime; registry: Registry; globals: Globals }
-/** A refusal from `end` may carry `summary`, which is stored as the op's result summary (for example what the provider answered). */
-export type StageOutcome = { ok: true; data: unknown } | { ok: false; error: AcrmError; summary?: unknown };
+/**
+ * `end`'s result. Either may carry `summary`, stored as the op's result summary in place of the default (`{id}` or `{count}`):
+ * for example what the provider answered, or a sign-in's status without the URL or codes that the data holds.
+ */
+export type StageOutcome = { ok: true; data: unknown; summary?: unknown } | { ok: false; error: AcrmError; summary?: unknown };
 
 export interface CommandDef {
   name: string;                    // one or two lowercase words, e.g. 'setup', 'person add'

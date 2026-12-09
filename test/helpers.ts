@@ -133,6 +133,41 @@ export function fakeMail(script: Array<SendResult | Error | 'hang'> = [], hooks:
   };
 }
 
+export interface FetchCall { url: string; method: string; headers: Record<string, string>; body: string; signal: AbortSignal | null }
+export type FetchReply = Response | Error | { status?: number; json?: unknown; text?: string };
+
+/**
+ * A recording `fetch`. The handler answers each call with a Response, a plain {status, json|text} description, or an Error to reject with.
+ * Every call is kept in `calls` (url, method, lower-cased headers, body text, signal).
+ */
+export function fakeFetch(handler: (call: FetchCall, index: number) => FetchReply | Promise<FetchReply>): typeof fetch & { calls: FetchCall[] } {
+  const calls: FetchCall[] = [];
+  const f = async (input: string | URL | Request, init: RequestInit = {}): Promise<Response> => {
+    const headers: Record<string, string> = {};
+    new Headers(init.headers).forEach((value, key) => { headers[key] = value; });
+    const call: FetchCall = { url: String(input), method: init.method ?? 'GET', headers, body: typeof init.body === 'string' ? init.body : init.body instanceof URLSearchParams ? init.body.toString() : '', signal: init.signal ?? null };
+    calls.push(call);
+    const reply = await handler(call, calls.length - 1);
+    if (reply instanceof Error) throw reply;
+    if (reply instanceof Response) return reply;
+    const status = reply.status ?? 200;
+    const body = reply.json !== undefined ? JSON.stringify(reply.json) : reply.text ?? null;
+    return new Response([204, 205, 304].includes(status) ? null : body, { status, headers: reply.json !== undefined ? { 'content-type': 'application/json' } : {} });
+  };
+  return Object.assign(f as typeof fetch, { calls });
+}
+
+/** A fetch rejection the way Node reports one: a TypeError whose cause carries the system error code. */
+export function networkError(code: string): Error {
+  return Object.assign(new TypeError('fetch failed'), { cause: Object.assign(new Error(`connect ${code}`), { code }) });
+}
+
+/** An unsigned JWT with the given claims, the shape of an id_token. */
+export function idToken(claims: Record<string, unknown>): string {
+  const part = (v: unknown): string => Buffer.from(JSON.stringify(v)).toString('base64url');
+  return `${part({ alg: 'RS256', typ: 'JWT' })}.${part(claims)}.c2lnbmF0dXJl`;
+}
+
 /** Inserts a connected email account through a write op and returns its id. The first account is the default. */
 export async function addAccount(env: TestEnv, provider: 'gmail' | 'outlook' = 'gmail', address = 'me@example.com'): Promise<string> {
   await env.ok('agent whoami'); // setup has finished

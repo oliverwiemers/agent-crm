@@ -299,7 +299,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     const outcome = inTx(secondId, () => {
       const result = stages.end(ctxFor(secondId), begun, effect, args);
       if (result.ok) {
-        appendOp(conn.raw, opInput(secondId, { resultSummary: summarize(result.data), parentOp: firstId }));
+        appendOp(conn.raw, opInput(secondId, { resultSummary: result.summary !== undefined ? result.summary : summarize(result.data), parentOp: firstId }));
         remember({ ok: true, data: result.data, op: secondId });
       } else {
         appendOp(conn.raw, opInput(secondId, { ok: false, errorCode: result.error.code, parentOp: firstId, resultSummary: result.summary ?? null }));

@@ -1,0 +1,196 @@
+// OAuth plumbing shared by Gmail and Outlook: endpoints, token storage and refresh, and how a provider request is classified.
+// Checked against the official documentation on 2026-12-09:
+//   https://developers.google.com/identity/protocols/oauth2/native-app  (token endpoint, refresh: client_id, optional client_secret, refresh_token; invalid_grant)
+//   https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-auth-code-flow  (refresh: client_id, grant_type, optional scope, refresh_token)
+//   https://learn.microsoft.com/en-us/entra/identity-platform/refresh-tokens  (refresh tokens replace themselves on every use: store the new one)
+//   https://developers.google.com/workspace/gmail/api/guides/handle-errors , https://learn.microsoft.com/en-us/graph/throttling-limits  (status codes)
+import { createHash, randomBytes } from 'node:crypto';
+import { readFileSync } from 'node:fs';
+import { AcrmError } from '../core/errors.ts';
+import type { AccountRow, Runtime, SendResult } from '../core/types.ts';
+import { readSecret, writeSecret } from './secrets.ts';
+
+export interface Endpoints { googleAuth: string; googleToken: string; gmailSend: string; msDeviceCode(tenant: string): string; msToken(tenant: string): string; graphMe: string; graphSendMail: string }
+
+const REAL = {
+  googleAuth: 'https://accounts.google.com/o/oauth2/v2/auth',
+  googleToken: 'https://oauth2.googleapis.com/token',
+  gmailSend: 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send',
+  msDeviceCode: 'https://login.microsoftonline.com/{tenant}/oauth2/v2.0/devicecode',
+  msToken: 'https://login.microsoftonline.com/{tenant}/oauth2/v2.0/token',
+  graphMe: 'https://graph.microsoft.com/v1.0/me',
+  graphSendMail: 'https://graph.microsoft.com/v1.0/me/sendMail',
+};
+
+/** The provider URLs. For tests only, ACRM_DEV_ENDPOINTS may name a JSON file whose string values replace them (`{tenant}` is filled in). */
+export function endpoints(rt: Runtime): Endpoints {
+  const urls = { ...REAL };
+  const file = rt.env.ACRM_DEV_ENDPOINTS;
+  if (file) {
+    let over: Record<string, unknown>;
+    try { over = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; } catch {
+      throw new AcrmError('internal', 'ACRM_DEV_ENDPOINTS does not name a readable JSON file', 'unset ACRM_DEV_ENDPOINTS; it exists only for tests');
+    }
+    for (const key of Object.keys(REAL) as (keyof typeof REAL)[]) if (typeof over[key] === 'string') urls[key] = over[key];
+  }
+  const withTenant = (template: string) => (tenant: string): string => template.replaceAll('{tenant}', encodeURIComponent(tenant));
+  return { ...urls, msDeviceCode: withTenant(urls.msDeviceCode), msToken: withTenant(urls.msToken) };
+}
+
+/** Client ids a maintainer may ship later; `account connect` without --client-id uses these when set. Empty in v1. */
+export const BUILTIN_CLIENTS: { gmail: { client_id: string; client_secret: string } | null; outlook: { client_id: string } | null } = { gmail: null, outlook: null };
+
+export const GMAIL_SCOPES = 'https://www.googleapis.com/auth/gmail.send openid email';
+export const OUTLOOK_SCOPES = 'offline_access Mail.Send User.Read';
+
+/** What `account-<id>` holds. */
+export interface TokenSecret { provider: 'gmail' | 'outlook'; client_id: string; client_secret?: string; tenant?: string; access_token: string; refresh_token: string; expires_at: string }
+export interface Tokens { access_token: string; refresh_token: string; expires_at: string }
+
+export const accountSecretName = (accountId: string): string => `account-${accountId}`;
+
+// ---- requests ----
+
+export const REQUEST_TIMEOUT_MS = 30_000;
+const MAX_DETAIL_CHARS = 200;
+
+export interface ProviderAnswer { status: number; body: any }
+
+/** Reads a response body as JSON; anything else (or nothing) is null. */
+async function bodyOf(res: Response): Promise<any> {
+  try { return JSON.parse(await res.text()); } catch { return null; }
+}
+
+/** One request to a provider with the 30 s limit. Throws what fetch throws. */
+export async function providerRequest(rt: Runtime, url: string, init: { method: 'GET' | 'POST'; headers?: Record<string, string>; body?: string }): Promise<ProviderAnswer> {
+  const res = await rt.deps.fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+  return { status: res.status, body: await bodyOf(res) };
+}
+
+export const postForm = (rt: Runtime, url: string, form: Record<string, string>): Promise<ProviderAnswer> =>
+  providerRequest(rt, url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(form).toString() });
+
+const UNREACHABLE = new Set(['ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN']);
+
+/** The system error code behind a fetch rejection (its cause, or one of an AggregateError's errors), if any. */
+function systemCode(e: unknown): string | null {
+  const seen = new Set<unknown>();
+  const queue: unknown[] = [e];
+  while (queue.length > 0) {
+    const item = queue.shift();
+    if (typeof item !== 'object' || item === null || seen.has(item)) continue;
+    seen.add(item);
+    const { code, cause, errors } = item as { code?: unknown; cause?: unknown; errors?: unknown };
+    if (typeof code === 'string' && /^E[A-Z_]+$/.test(code)) return code;
+    queue.push(cause);
+    if (Array.isArray(errors)) queue.push(...errors);
+  }
+  return null;
+}
+
+const isTimeout = (e: unknown): boolean => (e as { name?: unknown } | null)?.name === 'TimeoutError';
+
+/** A short description of a rejected request, without anything from the request itself. */
+export function describeFailure(e: unknown): string {
+  if (isTimeout(e)) return `no answer within ${REQUEST_TIMEOUT_MS / 1000} s`;
+  const code = systemCode(e);
+  if (code) return code;
+  return (e instanceof Error ? e.message : String(e)).slice(0, MAX_DETAIL_CHARS) || 'the request failed';
+}
+
+/** True when the request certainly never reached the provider (the name did not resolve, or the connection was refused). */
+export const neverLeft = (e: unknown): boolean => UNREACHABLE.has(systemCode(e) ?? '');
+
+/** The provider's own words about an error, from Google's and Graph's `{error: {message}}` or OAuth's `{error, error_description}`. */
+export function providerDetail(body: any): string {
+  const error = body?.error;
+  const text = typeof error === 'object' && error !== null ? error.message ?? error.code : typeof body?.error_description === 'string' ? `${error}: ${body.error_description}` : error;
+  return typeof text === 'string' ? text.slice(0, MAX_DETAIL_CHARS) : '';
+}
+
+/**
+ * A send's outcome. 2xx is handled by the caller. 401 is a definite refusal of the token; other 4xx (429 and Gmail's 403 rate limits included)
+ * are definite refusals; 5xx may have been accepted, so it is unknown.
+ */
+export function classifyStatus(provider: string, answer: ProviderAnswer): SendResult {
+  const detail = providerDetail(answer.body);
+  const said = `${provider} answered ${answer.status}${detail ? `: ${detail}` : ''}`;
+  if (answer.status === 401) return { kind: 'failed', message: `${said}; the sign-in is no longer accepted`, reauth: true };
+  if (answer.status >= 400 && answer.status < 500) return { kind: 'failed', message: said, reauth: false };
+  return { kind: 'unknown', message: `${said}; it may or may not have been sent` };
+}
+
+/** A rejected send: certainly not sent only when the provider was never reached; any other failure (a reset, a timeout) is unknown. */
+export function classifyThrown(provider: string, e: unknown): SendResult {
+  const what = describeFailure(e);
+  if (neverLeft(e)) return { kind: 'failed', message: `could not reach ${provider} (${what}); nothing was sent`, reauth: false };
+  return { kind: 'unknown', message: `the request to ${provider} failed after it may have left (${what}); it may or may not have been sent` };
+}
+
+// ---- tokens ----
+
+const b64url = (bytes: Buffer): string => bytes.toString('base64url');
+/** A random URL-safe string from `bytes` random bytes (32 bytes make a 43-character PKCE verifier). */
+export const randomToken = (bytes: number): string => b64url(randomBytes(bytes));
+export const pkceChallenge = (verifier: string): string => b64url(createHash('sha256').update(verifier).digest());
+
+/** The token fields of a successful token response, or null when it is not one. The refresh token falls back to `keepRefresh`. */
+export function tokensFrom(body: any, now: string, keepRefresh?: string): Tokens | null {
+  const access = body?.access_token;
+  const refresh = typeof body?.refresh_token === 'string' && body.refresh_token !== '' ? body.refresh_token : keepRefresh;
+  if (typeof access !== 'string' || access === '' || typeof refresh !== 'string') return null;
+  const seconds = typeof body.expires_in === 'number' ? body.expires_in : Number(body.expires_in);
+  const life = Number.isFinite(seconds) && seconds > 0 ? seconds : 3600;
+  return { access_token: access, refresh_token: refresh, expires_at: new Date(Date.parse(now) + life * 1000).toISOString() };
+}
+
+/** The claims of a JWT, unverified: it came straight from the token endpoint over TLS. */
+export function jwtClaims(token: unknown): Record<string, unknown> {
+  if (typeof token !== 'string') return {};
+  try { return JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString('utf8')) as Record<string, unknown>; } catch { return {}; }
+}
+
+const REFRESH_MARGIN_MS = 60_000;
+const REAUTH_ERRORS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client']);
+
+/**
+ * A usable access token for the account: the stored one, or a refreshed one when it expires within 60 s. A rotated refresh token is stored.
+ * invalid_grant (expired or revoked), invalid_client and unauthorized_client (the OAuth client changed) need a reconnect: `reauth: true`.
+ */
+export async function accessToken(rt: Runtime, account: AccountRow): Promise<{ ok: true; token: string } | { ok: false; reauth: boolean; message: string }> {
+  const name = accountSecretName(account.id);
+  const secret = readSecret<TokenSecret>(rt, name);
+  if (!secret || typeof secret.access_token !== 'string' || typeof secret.refresh_token !== 'string') {
+    return { ok: false, reauth: true, message: `no stored sign-in for ${account.address}; reconnect the account` };
+  }
+  const now = rt.deps.clock.now();
+  if (Date.parse(secret.expires_at) - Date.parse(now) > REFRESH_MARGIN_MS) return { ok: true, token: secret.access_token };
+
+  const provider = account.provider === 'gmail' ? 'Google' : 'Microsoft';
+  const form: Record<string, string> = { grant_type: 'refresh_token', client_id: secret.client_id, refresh_token: secret.refresh_token };
+  let url: string;
+  if (account.provider === 'gmail') {
+    url = endpoints(rt).googleToken;
+    if (secret.client_secret) form.client_secret = secret.client_secret;
+  } else {
+    url = endpoints(rt).msToken(secret.tenant ?? account.tenant ?? 'common');
+    form.scope = OUTLOOK_SCOPES;
+  }
+  let answer: ProviderAnswer;
+  try {
+    answer = await postForm(rt, url, form);
+  } catch (e) {
+    return { ok: false, reauth: false, message: `could not reach ${provider} to renew the sign-in (${describeFailure(e)}); nothing was sent` };
+  }
+  const tokens = answer.status >= 200 && answer.status < 300 ? tokensFrom(answer.body, now, secret.refresh_token) : null;
+  if (tokens) {
+    writeSecret(rt, name, { ...secret, ...tokens });
+    return { ok: true, token: tokens.access_token };
+  }
+  const error = typeof answer.body?.error === 'string' ? answer.body.error : '';
+  const detail = providerDetail(answer.body);
+  if (REAUTH_ERRORS.has(error)) {
+    return { ok: false, reauth: true, message: `${provider} refused to renew the sign-in (${detail || error}); the account must be reconnected; nothing was sent` };
+  }
+  return { ok: false, reauth: false, message: `${provider} did not renew the sign-in (${answer.status}${detail ? `: ${detail}` : ''}); nothing was sent` };
+}

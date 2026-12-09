@@ -1,0 +1,159 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+import type { AccountRow } from '../src/core/types.ts';
+import { realGateway } from '../src/email/gateway.ts';
+import { accessToken, BUILTIN_CLIENTS, endpoints } from '../src/email/oauth.ts';
+import type { TokenSecret } from '../src/email/oauth.ts';
+import { readSecret, writeSecret } from '../src/email/secrets.ts';
+import { addAccount, fakeFetch, makeEnv, networkError, tempRuntime } from './helpers.ts';
+import type { FetchCall, FetchReply } from './helpers.ts';
+
+const START = '2026-01-01T00:00:00.000Z';
+const at = (secondsFromStart: number): string => new Date(Date.parse(START) + secondsFromStart * 1000).toISOString();
+const gmailAccount: AccountRow = { id: 'acct_g', provider: 'gmail', address: 'me@example.com', client_id: 'gid.apps.googleusercontent.com', tenant: null, is_default: true, status: 'connected' };
+const outlookAccount: AccountRow = { id: 'acct_o', provider: 'outlook', address: 'me@outlook.com', client_id: 'oid', tenant: 'consumers', is_default: false, status: 'connected' };
+const gmailSecret = (expiresIn: number): TokenSecret => ({
+  provider: 'gmail', client_id: 'gid.apps.googleusercontent.com', client_secret: 'gsecret', access_token: 'old-access', refresh_token: 'old-refresh', expires_at: at(expiresIn),
+});
+const outlookSecret = (expiresIn: number): TokenSecret => ({
+  provider: 'outlook', client_id: 'oid', tenant: 'consumers', access_token: 'old-access', refresh_token: 'old-refresh', expires_at: at(expiresIn),
+});
+const form = (call: FetchCall): Record<string, string> => Object.fromEntries(new URLSearchParams(call.body));
+
+function rig(t: { after(fn: () => void): void }, reply: (call: FetchCall, i: number) => FetchReply) {
+  const f = fakeFetch(reply);
+  const r = tempRuntime({ fetch: f });
+  t.after(r.dispose);
+  return { ...r, f };
+}
+
+test('BUILTIN_CLIENTS are empty slots in v1, and endpoints are the real provider URLs', (t) => {
+  assert.deepEqual(BUILTIN_CLIENTS, { gmail: null, outlook: null });
+  const { rt } = rig(t, () => ({}));
+  const e = endpoints(rt);
+  assert.equal(e.googleAuth, 'https://accounts.google.com/o/oauth2/v2/auth');
+  assert.equal(e.googleToken, 'https://oauth2.googleapis.com/token');
+  assert.equal(e.gmailSend, 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send');
+  assert.equal(e.msDeviceCode('common'), 'https://login.microsoftonline.com/common/oauth2/v2.0/devicecode');
+  assert.equal(e.msToken('consumers'), 'https://login.microsoftonline.com/consumers/oauth2/v2.0/token');
+  assert.equal(e.graphMe, 'https://graph.microsoft.com/v1.0/me');
+  assert.equal(e.graphSendMail, 'https://graph.microsoft.com/v1.0/me/sendMail');
+});
+
+test('ACRM_DEV_ENDPOINTS names a JSON file whose values replace the real URLs; {tenant} is filled in', (t) => {
+  const { rt } = rig(t, () => ({}));
+  const file = join(rt.paths.home, 'endpoints.json');
+  writeFileSync(file, JSON.stringify({ googleToken: 'http://127.0.0.1:1/token', msToken: 'http://127.0.0.1:1/{tenant}/token' }));
+  rt.env.ACRM_DEV_ENDPOINTS = file;
+  const e = endpoints(rt);
+  assert.equal(e.googleToken, 'http://127.0.0.1:1/token');
+  assert.equal(e.msToken('common'), 'http://127.0.0.1:1/common/token');
+  assert.equal(e.googleAuth, 'https://accounts.google.com/o/oauth2/v2/auth', 'unnamed values stay real');
+});
+
+test('accessToken refreshes inside the 60 s window, stores a rotated refresh token, returns reauth on invalid_grant', async (t) => {
+  // Outside the window: no request.
+  {
+    const { rt, f } = rig(t, () => ({ status: 500 }));
+    writeSecret(rt, 'account-acct_g', gmailSecret(61));
+    assert.deepEqual(await accessToken(rt, gmailAccount), { ok: true, token: 'old-access' });
+    assert.equal(f.calls.length, 0);
+  }
+  // Gmail inside the window: refresh with the client secret; Google sends no new refresh token, so the old one is kept.
+  {
+    const { rt, f } = rig(t, () => ({ json: { access_token: 'new-access', expires_in: 3599, token_type: 'Bearer', scope: 'https://www.googleapis.com/auth/gmail.send' } }));
+    writeSecret(rt, 'account-acct_g', gmailSecret(59));
+    assert.deepEqual(await accessToken(rt, gmailAccount), { ok: true, token: 'new-access' });
+    assert.equal(f.calls.length, 1);
+    assert.equal(f.calls[0]!.url, 'https://oauth2.googleapis.com/token');
+    assert.equal(f.calls[0]!.method, 'POST');
+    assert.equal(f.calls[0]!.headers['content-type'], 'application/x-www-form-urlencoded');
+    assert.ok(f.calls[0]!.signal instanceof AbortSignal);
+    assert.deepEqual(form(f.calls[0]!), { grant_type: 'refresh_token', client_id: 'gid.apps.googleusercontent.com', client_secret: 'gsecret', refresh_token: 'old-refresh' });
+    const stored = readSecret<TokenSecret>(rt, 'account-acct_g')!;
+    assert.equal(stored.access_token, 'new-access');
+    assert.equal(stored.refresh_token, 'old-refresh');
+    assert.equal(stored.expires_at, at(3599));
+    assert.equal(stored.client_secret, 'gsecret');
+  }
+  // Outlook: tenant URL, scope, no secret; the rotated refresh token is stored.
+  {
+    const { rt, f } = rig(t, () => ({ json: { access_token: 'new-access', refresh_token: 'rotated-refresh', expires_in: 3600, token_type: 'Bearer' } }));
+    writeSecret(rt, 'account-acct_o', outlookSecret(-10));
+    assert.deepEqual(await accessToken(rt, outlookAccount), { ok: true, token: 'new-access' });
+    assert.equal(f.calls[0]!.url, 'https://login.microsoftonline.com/consumers/oauth2/v2.0/token');
+    assert.deepEqual(form(f.calls[0]!), { grant_type: 'refresh_token', client_id: 'oid', refresh_token: 'old-refresh', scope: 'offline_access Mail.Send User.Read' });
+    assert.equal(readSecret<TokenSecret>(rt, 'account-acct_o')!.refresh_token, 'rotated-refresh');
+  }
+  // invalid_grant on either provider: reauth, and the stored secret is left as it was.
+  for (const [account, secret] of [[gmailAccount, gmailSecret(0)], [outlookAccount, outlookSecret(0)]] as const) {
+    const { rt } = rig(t, () => ({ status: 400, json: { error: 'invalid_grant', error_description: 'AADSTS70008: The refresh token has expired' } }));
+    writeSecret(rt, `account-${account.id}`, secret);
+    const result = await accessToken(rt, account);
+    assert.equal(result.ok, false);
+    assert.equal((result as { reauth: boolean }).reauth, true, account.provider);
+    assert.doesNotMatch((result as { message: string }).message, /old-refresh|old-access/);
+    assert.equal(readSecret<TokenSecret>(rt, `account-${account.id}`)!.refresh_token, 'old-refresh');
+  }
+});
+
+test('accessToken: every documented refresh failure is classified', async (t) => {
+  const cases: Array<[string, () => FetchReply, boolean]> = [
+    ['invalid_client', () => ({ status: 401, json: { error: 'invalid_client', error_description: 'The OAuth client was deleted.' } }), true],
+    ['unauthorized_client', () => ({ status: 400, json: { error: 'unauthorized_client' } }), true],
+    ['invalid_request', () => ({ status: 400, json: { error: 'invalid_request' } }), false],
+    ['500', () => ({ status: 500, text: 'oops' }), false],
+    ['200 without a token', () => ({ status: 200, json: { token_type: 'Bearer' } }), false],
+    ['network', () => networkError('ENOTFOUND'), false],
+    ['timeout', () => new DOMException('timed out', 'TimeoutError') as unknown as Error, false],
+  ];
+  for (const [label, reply, reauth] of cases) {
+    const { rt } = rig(t, reply);
+    writeSecret(rt, 'account-acct_g', gmailSecret(0));
+    const result = await accessToken(rt, gmailAccount);
+    assert.equal(result.ok, false, label);
+    assert.equal((result as { reauth: boolean }).reauth, reauth, label);
+  }
+  // No stored sign-in at all.
+  const { rt } = rig(t, () => ({}));
+  assert.deepEqual(await accessToken(rt, gmailAccount), { ok: false, reauth: true, message: 'no stored sign-in for me@example.com; reconnect the account' });
+});
+
+test('a send through the real gateway with a needs-refresh token performs refresh then send, in that order', async (t) => {
+  const f = fakeFetch((call) => {
+    if (call.url === 'https://oauth2.googleapis.com/token') return { json: { access_token: 'fresh-access', expires_in: 3600 } };
+    if (call.url === 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send') return { json: { id: 'gm_1', threadId: 'gt_1' } };
+    return { status: 404 };
+  });
+  const env = makeEnv({ overrides: { fetch: f, mail: realGateway } });
+  t.after(() => env.dispose());
+  const acct = await addAccount(env, 'gmail', 'me@example.com');
+  writeSecret(env.rt, `account-${acct}`, gmailSecret(30));
+  await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'test', attestHuman: 'test' });
+  const d = await env.ok('email draft', { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi' });
+  const sent = await env.ok('email send', { id: d.id }, { reason: 'asked' });
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.provider_message_id, 'gm_1');
+  assert.equal(sent.provider_thread_id, 'gt_1');
+  assert.deepEqual(f.calls.map((c) => c.url), ['https://oauth2.googleapis.com/token', 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send']);
+  assert.equal(f.calls[1]!.headers.authorization, 'Bearer fresh-access');
+});
+
+test('the real gateway turns a token failure into failed with reauth, and the outbox marks the account needs_reauth without calling send', async (t) => {
+  const f = fakeFetch(() => ({ status: 400, json: { error: 'invalid_grant' } }));
+  const env = makeEnv({ overrides: { fetch: f, mail: realGateway } });
+  t.after(() => env.dispose());
+  const acct = await addAccount(env, 'gmail', 'me@example.com');
+  writeSecret(env.rt, `account-${acct}`, gmailSecret(0));
+  await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'test', attestHuman: 'test' });
+  const d = await env.ok('email draft', { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi' });
+  const res = await env.run('email send', { id: d.id }, { reason: 'asked' });
+  assert.equal(res.ok, false);
+  assert.equal((res as { error: { code: string } }).error.code, 'provider_error');
+  assert.equal(f.calls.length, 1, 'only the refresh was attempted');
+  assert.equal((await env.ok('email get', { id: d.id })).status, 'failed');
+  const accounts = await env.ok('account list');
+  assert.equal(accounts.items[0].status, 'needs_reauth');
+});
