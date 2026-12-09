@@ -5,6 +5,7 @@ import { existsSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { verifyChain } from '../src/core/audit.ts';
 import { openDb } from '../src/core/db.ts';
+import { canonicalJson, sha256Hex } from '../src/core/json.ts';
 import { AcrmError, exitCodeFor } from '../src/core/errors.ts';
 import { execute } from '../src/core/pipeline.ts';
 import { Registry } from '../src/core/registry.ts';
@@ -20,7 +21,7 @@ const insertSuppression = (db: { prepare(sql: string): { run(...a: unknown[]): u
 };
 
 const counters = { writeRuns: 0 };
-const hooks: { writeHook?: () => void; effectHook?: () => Promise<void>; effectRuns: number; beginRuns: number; effectThrows: boolean; endThrows: boolean } =
+const hooks: { writeHook?: () => void; effectHook?: () => Promise<void>; afterEffect?: () => void; effectRuns: number; beginRuns: number; effectThrows: boolean; endThrows: boolean } =
   { effectRuns: 0, beginRuns: 0, effectThrows: false, endThrows: false };
 
 function defs(): CommandDef[] {
@@ -65,6 +66,7 @@ function defs(): CommandDef[] {
           // A second connection must be able to complete a write while the effect runs.
           const other = openDb(effectRt);
           try { withOp(effectRt, other, () => insertSuppression(other.raw, `during-${args.outcome ?? 'ok'}-${hooks.beginRuns}`)); } finally { other.close(); }
+          hooks.afterEffect?.();
           return { sent: true };
         },
         end(ctx, _begun, _effect, args) {
@@ -102,7 +104,7 @@ function fixture(t: TestContext, opts: { initialised?: boolean } = {}) {
   const { rt, dispose } = tempRuntime();
   rt.env.ACRM_BUSY_TIMEOUT_MS = '100';
   counters.writeRuns = 0;
-  Object.assign(hooks, { writeHook: undefined, effectHook: undefined, effectRuns: 0, beginRuns: 0, effectThrows: false, endThrows: false });
+  Object.assign(hooks, { writeHook: undefined, effectHook: undefined, afterEffect: undefined, effectRuns: 0, beginRuns: 0, effectThrows: false, endThrows: false });
   if (opts.initialised !== false) {
     const db = openDb(rt, { create: true });
     withOp(rt, db, () => {
@@ -577,6 +579,89 @@ test('a malformed audit.read_retention_days falls back to 90 days and reads stil
   } finally { c.close(); }
   assert.equal((await f.run('t read')).ok, true);
   assert.deepEqual(f.query<{ command: string }>('SELECT command FROM access_log ORDER BY id').map((r) => r.command), ['old', 't read']);
+});
+
+test('staged: end hits busy after effect ran -> the hint says the effect may have happened, not retry; effect ran once', async (t) => {
+  const f = fixture(t);
+  const other = rawConnection(f.rt);
+  hooks.afterEffect = () => other.exec('BEGIN IMMEDIATE');
+  let env: Envelope;
+  try { env = await f.run('t staged', { outcome: 'ok' }, g('sk9')); } finally { other.exec('ROLLBACK'); other.close(); }
+  const err = failure(env);
+  assert.equal(err.code, 'conflict');
+  assert.match(err.hint, /effect may already have happened/);
+  assert.match(err.hint, /check the record's state/);
+  assert.doesNotMatch(err.hint, /retry in a moment/);
+  assert.equal(hooks.effectRuns, 1);
+  assert.equal(f.query('SELECT * FROM idempotency WHERE envelope IS NULL').length, 1);
+});
+
+test('identified failures are bounded: a 1 MB declared value is stored as "[too large]", undeclared names are capped', async (t) => {
+  const f = fixture(t);
+  const env = await f.run('t write', { id: 'x'.repeat(1_000_000), extra: 1 });
+  assert.equal(failure(env).code, 'validation');
+  assert.deepEqual(JSON.parse(f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', env.op)[0]!.args), { id: '[too large]', extra: '[redacted]' });
+  const many: Record<string, unknown> = {};
+  for (let i = 0; i < 200; i++) many[`${'u'.repeat(300)}${i}`] = i;
+  const env2 = await f.run('t write', many);
+  const stored = JSON.parse(f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', env2.op)[0]!.args) as Record<string, unknown>;
+  assert.ok(Object.keys(stored).length <= 50);
+  assert.ok(Object.keys(stored).every((k) => k.length <= 100));
+  assert.ok(f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', env2.op)[0]!.args.length < 10_000);
+  // A successful op stores its declared args in full.
+  const big = 'y'.repeat(20_000);
+  const ok = await f.run('t write', { id: big });
+  assert.equal(ok.ok, true);
+  assert.equal((JSON.parse(f.query<{ args: string }>('SELECT args FROM audit_op WHERE id = ?', ok.op)[0]!.args) as { id: string }).id, big);
+});
+
+test('idempotency hash ignores secret args: calls differing only in a secret are the same call', async (t) => {
+  const f = fixture(t);
+  const first = await f.run('t secret', { token: 'one' }, g('sk10'));
+  const second = await f.run('t secret', { token: 'two' }, g('sk10'));
+  assert.equal(first.ok, true);
+  assert.deepEqual(second, first);
+  const rows = f.query<{ args_hash: string; envelope: string }>('SELECT args_hash, envelope FROM idempotency');
+  assert.equal(rows.length, 1);
+  assert.equal(rows[0]!.args_hash, sha256Hex(canonicalJson({})));
+  assert.equal(dumpAll(f).includes('"one"'), false);
+  assert.equal(f.query("SELECT * FROM audit_op WHERE result_summary LIKE '%idempotent_replay%'").length, 1);
+});
+
+test('free-text globals are bounded: oversize reason, attestation and session are validation errors for identified callers', async (t) => {
+  const f = fixture(t);
+  const big = 'r'.repeat(1_000_000);
+  const env = await f.run('t write', { id: 'a' }, { as: 'wendy', reason: big });
+  assert.equal(failure(env).code, 'validation');
+  assert.match(failure(env).hint, /2000/);
+  assert.equal(failure(await f.run('t write', { id: 'a' }, { as: 'wendy', attestHuman: big })).code, 'validation');
+  const sess = await f.run('t write', { id: 'a' }, { as: 'wendy', session: 's'.repeat(201) });
+  assert.equal(failure(sess).code, 'validation');
+  assert.match(failure(sess).hint, /200/);
+  for (const row of f.query<Record<string, unknown>>('SELECT * FROM audit_op')) {
+    for (const v of Object.values(row)) assert.ok(String(v ?? '').length <= 8192);
+  }
+  assert.equal(counters.writeRuns, 0);
+  assert.equal((await f.run('t write', { id: 'a' }, { as: 'wendy', reason: 'r'.repeat(2000), session: 's'.repeat(200) })).ok, true);
+});
+
+test('an unidentified call with a 1 MB reason stores at most 200 characters of it', async (t) => {
+  const f = fixture(t);
+  const env = await f.run('t write', { id: 'a' }, { reason: 'r'.repeat(1_000_000), attestHuman: 'a'.repeat(1_000_000), session: 's'.repeat(1_000_000) });
+  assert.equal(failure(env).code, 'agent_required');
+  const row = f.query<{ reason: string; attest_human: string; session: string }>('SELECT reason, attest_human, session FROM audit_op WHERE id = ?', env.op)[0]!;
+  assert.ok(row.reason.length <= 200 && row.attest_human.length <= 200 && row.session.length <= 200);
+});
+
+test('inv.evidence is merged under one extra key and replaced by "[too large]" past 2000 characters', async (t) => {
+  const f = fixture(t);
+  const run = (evidence: Record<string, unknown>) => execute(f.rt, f.registry, { command: 't write', args: { id: 'a' }, globals: {}, interface: 'mcp', evidence });
+  const small = await run({ client: 'c', version: '1' });
+  const large = await run({ client: 'c'.repeat(5000), pid: 'spoofed' });
+  const ev = (op: string | undefined) => JSON.parse(f.query<{ evidence: string }>('SELECT evidence FROM audit_op WHERE id = ?', op)[0]!.evidence) as Record<string, unknown>;
+  assert.deepEqual(ev(small.op).extra, { client: 'c', version: '1' });
+  assert.equal(ev(large.op).extra, '[too large]');
+  assert.equal(ev(large.op).pid, process.pid);
 });
 
 test('not_initialized before setup; bootstrap command creates the database', async (t) => {

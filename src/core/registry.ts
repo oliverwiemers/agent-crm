@@ -22,13 +22,15 @@ export interface CommandDef {
   requiresReason?: boolean;
   sends?: boolean;                 // true only on 'email send'
   batchable?: boolean;             // default true for read and write, always false for meta, staged, bootstrap
-  secretArgs?: string[];           // logged as "[redacted]"
+  // Logged as "[redacted]" and left out of the idempotency args hash: two calls that differ only in a secret arg count as the same call.
+  secretArgs?: string[];
   examples?: string[];
   meta?(m: MetaCtx, args: any): unknown | Promise<unknown>;
   handler?(ctx: HandlerCtx, args: any): unknown;
   // Staged contract: `effect` must catch provider errors and return them as a value for `end` to turn into a StageOutcome.
   // A throw from `effect` is treated like a crash: no `end` runs, a failed op is recorded with `parent_op` set to the
   // `begin` op, and the state `begin` wrote stays as it is (an idempotency key stays marked in flight, its outcome unknown).
+  // A throw from `end` rolls back its transaction and likewise leaves any idempotency marker in place.
   stages?: {
     begin(ctx: HandlerCtx, args: any): unknown;
     effect(rt: Runtime, begun: any, args: any): Promise<unknown>;

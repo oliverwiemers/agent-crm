@@ -18,6 +18,11 @@ const DEFAULT_READ_RETENTION_DAYS = 90;
 const BUSY_HINT = 'retry in a moment';
 const MAX_NAME_CHARS = 100;
 const MAX_LOGGED_ARG_NAMES = 50;
+const MAX_LOGGED_VALUE_CHARS = 8192;
+const MAX_REASON_CHARS = 2000;
+const MAX_SESSION_CHARS = 200;
+const REFUSAL_TEXT_CHARS = 200;
+const BUSY_AFTER_EFFECT_HINT = "the effect may already have happened; check the record's state with the matching get command before doing anything again";
 const cut = (text: string): string => (text.length > MAX_NAME_CHARS ? text.slice(0, MAX_NAME_CHARS) : text);
 
 /** Maps anything thrown (handlers, SQLite, openDb) onto an AcrmError. */
@@ -55,17 +60,39 @@ function summarize(data: unknown): unknown {
  * What may be stored about the arguments. Before the caller is an identified, enabled agent on a known command, only the names
  * (nothing there has been validated, so values could be anything). Afterwards, declared non-secret values are kept and everything else is redacted.
  */
-function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined, identified: boolean): Record<string, unknown> {
+function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined, identified: boolean, failed: boolean): Record<string, unknown> {
   const input = typeof args === 'object' && args !== null && !Array.isArray(args) ? args : {};
   if (!def || !identified) {
     return { _arg_names: Object.keys(input).sort().slice(0, MAX_LOGGED_ARG_NAMES).map(cut) };
   }
   const declared = def.args.properties ?? {};
   const out: Record<string, unknown> = {};
+  let undeclared = 0;
   for (const [name, value] of Object.entries(input)) {
-    out[name] = Object.hasOwn(declared, name) && !def.secretArgs?.includes(name) ? value : '[redacted]';
+    if (Object.hasOwn(declared, name)) {
+      out[name] = def.secretArgs?.includes(name) ? '[redacted]' : failed ? boundValue(value) : value;
+    } else if (failed && undeclared++ >= MAX_LOGGED_ARG_NAMES) {
+      continue;
+    } else {
+      out[failed ? cut(name) : name] = '[redacted]';
+    }
   }
   return out;
+}
+
+/** Failed and refused ops keep the chain small: one oversize value never reaches it. */
+function boundValue(value: unknown): unknown {
+  try {
+    return canonicalJson(value).length > MAX_LOGGED_VALUE_CHARS ? '[too large]' : value;
+  } catch {
+    return '[too large]';
+  }
+}
+
+/** Free text from the caller. Unidentified callers and oversize values are stored cut short. */
+function boundedText(text: string | undefined, limit: number, identified: boolean): string | null {
+  if (text === undefined) return null;
+  return identified && text.length <= limit ? text : text.slice(0, REFUSAL_TEXT_CHARS);
 }
 
 function project(data: unknown, fields: string[] | undefined): unknown {
@@ -88,6 +115,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   const { globals } = inv;
   const def = registry.get(inv.command);
   const evidence = collectEvidence(rt, inv.evidence);
+  const hashedArgs = (args: Record<string, unknown>): Record<string, unknown> =>
+    Object.fromEntries(Object.entries(args).filter(([name]) => !def?.secretArgs?.includes(name)));
   const claimedName = globals.as ?? rt.env.ACRM_AGENT ?? null;
   let db: Db | null = null;
   let actor: Actor | null = null;
@@ -96,9 +125,9 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
   const newOpId = (): string => rt.deps.ids.next('op');
   const opInput = (id: string, over: Partial<OpInput>): OpInput => ({
-    id, ts: rt.deps.clock.now(), agentId: actor?.id ?? null, agentName: actor?.name ?? (def?.bootstrap || claimedName === null ? null : cut(claimedName)), session: globals.session ?? null,
-    interface: inv.interface, command: cut(inv.command), args: loggableArgs(inv.args, def, identified), reason: globals.reason ?? null,
-    attestHuman: globals.attestHuman ?? null, ok: true, errorCode: null, resultSummary: null, parentOp: null, evidence,
+    id, ts: rt.deps.clock.now(), agentId: actor?.id ?? null, agentName: actor?.name ?? (def?.bootstrap || claimedName === null ? null : cut(claimedName)), session: boundedText(globals.session, MAX_SESSION_CHARS, identified),
+    interface: inv.interface, command: cut(inv.command), args: loggableArgs(inv.args, def, identified, over.ok === false), reason: boundedText(globals.reason, MAX_REASON_CHARS, identified),
+    attestHuman: boundedText(globals.attestHuman, MAX_REASON_CHARS, identified), ok: true, errorCode: null, resultSummary: null, parentOp: null, evidence,
     schemaVersion: db!.schemaVersion(), ...over,
   });
 
@@ -126,10 +155,13 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
   /** Failed ops are written after the work is rolled back, in their own transaction. Without a usable database there is nothing to write to. */
   const fail = (e: unknown): Envelope => {
-    const err = toAcrmError(rt, e);
+    let err = toAcrmError(rt, e);
+    const busy = err.code === 'conflict' && err.hint === BUSY_HINT;
+    // After the effect ran, "retry" would be the wrong advice: the outcome is unknown.
+    if (busy && parentOp !== null) err = new AcrmError('conflict', 'the database was busy after the effect ran', BUSY_AFTER_EFFECT_HINT);
     let op: string | undefined;
-    // A busy database is not worth a second busy timeout just to log the refusal.
-    if (db && !(err.code === 'conflict' && err.hint === BUSY_HINT)) {
+    // A busy database is not worth a second busy timeout just to log the refusal, unless an effect already ran.
+    if (db && !(busy && parentOp === null)) {
       try {
         const id = newOpId();
         inTx(id, () => appendOp(db!.raw, opInput(id, { ok: false, errorCode: err.code, parentOp })));
@@ -167,6 +199,9 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, 'ask an admin to run `acrm agent update` to enable it');
 
     identified = true;
+    if (globals.reason !== undefined && globals.reason.length > MAX_REASON_CHARS) throw new AcrmError('validation', `reason is longer than ${MAX_REASON_CHARS} characters`, `shorten --reason to at most ${MAX_REASON_CHARS} characters`);
+    if (globals.attestHuman !== undefined && globals.attestHuman.length > MAX_REASON_CHARS) throw new AcrmError('validation', `attest-human is longer than ${MAX_REASON_CHARS} characters`, `shorten --attest-human to at most ${MAX_REASON_CHARS} characters`);
+    if (globals.session !== undefined && globals.session.length > MAX_SESSION_CHARS) throw new AcrmError('validation', `session is longer than ${MAX_SESSION_CHARS} characters`, `shorten --session to at most ${MAX_SESSION_CHARS} characters`);
     if (!def.bootstrap && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
       throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, 'ask an admin to change the role with `acrm agent update`');
     }
@@ -180,7 +215,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
     const conn = db;
     const key = def.kind === 'write' || def.kind === 'staged' ? globals.idempotencyKey : undefined;
-    const argsHash = sha256Hex(canonicalJson(args));
+    const argsHash = sha256Hex(canonicalJson(hashedArgs(args)));
 
     /**
      * Runs inside the transaction that holds the write lock, so a concurrent same-key call cannot slip past it.
@@ -212,7 +247,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     };
     const remember = (envelope: Envelope): void => {
       if (key === undefined) return;
-      if (def.kind === 'staged') conn.raw.prepare('UPDATE idempotency SET envelope = ? WHERE key = ?').run(JSON.stringify(envelope), key);
+      if (def.kind === 'staged') conn.raw.prepare('UPDATE idempotency SET envelope = ? WHERE key = ? AND agent_id = ? AND args_hash = ? AND envelope IS NULL')
+        .run(JSON.stringify(envelope), key, actor!.id, argsHash);
       else {
         conn.raw.prepare('INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, ?, ?)')
           .run(key, actor!.id, inv.command, argsHash, JSON.stringify(envelope), rt.deps.clock.now());
@@ -262,7 +298,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       } else {
         appendOp(conn.raw, opInput(secondId, { ok: false, errorCode: result.error.code, parentOp: firstId }));
         // A definite failure may be retried with the same key.
-        if (key !== undefined) conn.raw.prepare('DELETE FROM idempotency WHERE key = ?').run(key);
+        if (key !== undefined) conn.raw.prepare('DELETE FROM idempotency WHERE key = ? AND agent_id = ? AND args_hash = ? AND envelope IS NULL').run(key, actor!.id, argsHash);
       }
       return result;
     });
@@ -303,7 +339,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     try {
       conn.prepare('INSERT INTO access_log(ts, agent_id, agent_name, session, interface, command, args, result_summary, evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(now, actor!.id, actor!.name, globals.session ?? null, inv.interface, inv.command,
-          canonicalJson(loggableArgs(inv.args, def, true)), canonicalJson(summarize(data)), canonicalJson(evidence));
+          canonicalJson(loggableArgs(inv.args, def, true, false)), canonicalJson(summarize(data)), canonicalJson(evidence));
       conn.prepare('DELETE FROM access_log WHERE ts < ?').run(new Date(Date.parse(now) - days * 86_400_000).toISOString());
     } finally {
       conn.exec('PRAGMA synchronous = FULL');
