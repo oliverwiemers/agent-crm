@@ -37,7 +37,7 @@ Phase 1 (shipped):
 Phase 2 (shipped, no schema change):
 
 - `cadence due [--as-of] [--tier] [--limit]`: tiered contacts whose cadence has run out, each with `tier`, `last_interaction_at`, `last_note` (the interaction note or `null`), `due_at`, `overdue_days`, and `open_followups`; `data` is `{as_of, due, truncated}`. An unknown `--tier` is `not_found`; `--limit` defaults to 20.
-- `note list [--since] [--before-id] [--limit]`: notes across contacts with `contact_name`, ordered by `created_at` then `id` descending, for the agent's intro scan. `--since` is inclusive (a date means `00:00:00Z`); `--before-id` keeps lower ids, so the last returned id pages back while `truncated` is `true`.
+- `note list [--since] [--before-id] [--limit]`: notes across contacts with `contact_name`, ordered by `id` descending (`id` is insertion order and the paging cursor, so pages never repeat or skip notes when `created_at` values are out of order), for the agent's intro scan. `--since` is inclusive (a date means `00:00:00Z`); `--before-id` keeps lower ids, so the last returned id pages back while `truncated` is `true`.
 - Both are reads: no actor, no audit entry. The README section "Daily outreach loop (relationship cadence)" shows a real demo run.
 
 ## Overdue rule (phase 2, shipped)

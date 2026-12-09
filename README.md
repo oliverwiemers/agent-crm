@@ -96,7 +96,7 @@ Pass `--actor` after the subcommand on write commands; passing `--actor` before 
 | `contact show <id>` | Positional `<id>` (required) | Returns contact, notes (`id` ascending), and follow-ups (`due_at` then `id` ascending). |
 | `contact tier <id>` | Positional `<id>` (required), exactly one of `--tier <name>` or `--clear`, `--actor` | Puts the contact in a tier or takes it out. Passing both or neither flag returns `invalid_args`; an unknown contact or tier returns `not_found`. Returns `changed: false` and `audit_id: null` with no audit entry when the contact already has that tier (or none). |
 | `note add` | `--contact <id>` (required), `--body` (required), `--channel` (`note`, `call`, `email`, or `meeting`, default `note`), `--actor` | Fails with `not_found` if contact is absent. Only `call`, `email`, and `meeting` notes reset a contact's cadence clock. |
-| `note list` | `--since <ts>` (optional, inclusive), `--before-id <id>` (optional), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns notes across all contacts with `contact_name`, ordered by `created_at` then `id` descending (newest first). `--before-id` keeps notes with a lower `id`; pass the last returned `id` to read the next page while `truncated` is `true`. |
+| `note list` | `--since <ts>` (optional, inclusive), `--before-id <id>` (optional), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns notes across all contacts with `contact_name`, ordered by `id` descending (newest first). `id` is insertion order, the order notes were added; it is also the paging cursor, so paging never repeats or skips a note even if `created_at` values are out of order (for example after the clock moved back or imported data). `--since` filters on `created_at`. `--before-id` keeps notes with a lower `id`; pass the last returned `id` to read the next page while `truncated` is `true`. |
 | `followup add` | `--contact <id>` (required), `--summary` (required), `--due <ts>` (required), `--actor` | Fails with `not_found` if contact is absent. |
 | `followup due` | `--as-of <ts>` (optional, default current UTC time) | Returns open follow-ups with `due_at <= as_of`, ordered by `due_at` then `id` ascending. |
 | `followup close <id>` | Positional `<id>` (required), `--actor` | Fails with `not_found` if absent or `already_closed` if closed. |
@@ -111,7 +111,7 @@ Pass `--actor` after the subcommand on write commands; passing `--actor` before 
 Shared validation rules apply across all commands:
 
 - Passed text arguments (`--name` on `contact add` and `contact list`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, `--by`, `--anchor-file`, and `--out`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
-- All IDs (`<id>`, `--contact`, and `--before-id`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`. Oversized positive integers pass syntax validation and return `not_found` (exit `1`) on an initialized database rather than `invalid_args`.
+- All IDs (`<id>`, `--contact`, and `--before-id`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`. Oversized positive integers pass syntax validation and return `not_found` (exit `1`) on an initialized database rather than `invalid_args`. Exception: `--before-id` is a filter, not a lookup, so an oversized value matches every note.
 - Tier names (`--name` on `tier add` and `tier set`, `--tier` on `contact tier` and `cadence due`) must be 1 to 40 characters from `a-z`, `0-9`, and `-`, are not trimmed, and otherwise return `invalid_args`. `--cadence-days` accepts a base-10 integer from `1` to `366`; other values return `invalid_args`.
 - `--limit` accepts a base-10 integer from `1` to `500`, with a default of `20`. Non-integer or out-of-range values return `invalid_args`. `contact list` and `audit` cap at 500 with no pagination in v1; `note list` pages with `--before-id`, and `note list` and `cadence due` report `truncated: true` when more rows match than `--limit`.
 - Timestamps (`--due`, `--as-of`, and `--since`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
@@ -262,29 +262,29 @@ Each tier's `cadence_days` says how often Oliver wants to be in touch with its c
 Run on a fresh demo database:
 
 ```sh
-export AGENT_CRM_DB=/tmp/agent-crm-cadence-demo/crm.db
+export AGENT_CRM_DB=/tmp/agent-crm-daily-loop/crm.db
 ./crm init
 ./crm cadence due --as-of 2025-03-04
 ./crm note list --limit 500
 ./crm followup due --as-of 2025-03-04
 ./crm note add --contact 2 --channel note --body "Private remark: prefers mornings." --actor outreach-agent
-./crm cadence due --as-of 2025-03-04
+./crm cadence due --tier key
 ```
 
 Output of an actual run, one line per `./crm` command in order:
 
 ```json
-{"ok": true, "command": "init", "mode": "demo", "data": {"db_path": "/tmp/agent-crm-cadence-demo/crm.db", "created": true, "contacts": 4, "notes": 3, "followups": 4, "tiers": 3, "audit_entries": 0}}
+{"ok": true, "command": "init", "mode": "demo", "data": {"db_path": "/tmp/agent-crm-daily-loop/crm.db", "created": true, "contacts": 4, "notes": 3, "followups": 4, "tiers": 3, "audit_entries": 0}}
 {"ok": true, "command": "cadence.due", "mode": "demo", "data": {"as_of": "2025-03-04T23:59:59Z", "due": [{"contact": {"id": 2, "kind": "person", "name": "Mina Patel"}, "tier": {"id": 1, "name": "key", "cadence_days": 3}, "last_interaction_at": "2025-02-10T15:45:00Z", "last_note": {"id": 2, "channel": "call", "body": "Reviewed timeline for quarterly pilot review."}, "due_at": "2025-02-13T15:45:00Z", "overdue_days": 19, "open_followups": [{"id": 1, "summary": "Send revised pilot checklist", "due_at": "2025-03-15T14:00:00Z"}]}], "truncated": false}}
 {"ok": true, "command": "note.list", "mode": "demo", "data": {"notes": [{"id": 3, "contact_id": 4, "contact_name": "Jonas Lindholm", "channel": "meeting", "body": "Walked through warehouse reporting requirements.", "created_at": "2025-03-01T13:00:00Z"}, {"id": 2, "contact_id": 2, "contact_name": "Mina Patel", "channel": "call", "body": "Reviewed timeline for quarterly pilot review.", "created_at": "2025-02-10T15:45:00Z"}, {"id": 1, "contact_id": 1, "contact_name": "Northwind Foundry", "channel": "email", "body": "Shared synthetic v1 integration checklist with Northwind Foundry.", "created_at": "2025-01-15T10:30:00Z"}], "truncated": false}}
 {"ok": true, "command": "followup.due", "mode": "demo", "data": {"as_of": "2025-03-04T23:59:59Z", "followups": []}}
-{"ok": true, "command": "note.add", "mode": "demo", "data": {"note": {"id": 4, "contact_id": 2, "channel": "note", "body": "Private remark: prefers mornings.", "created_at": "2026-12-09T14:59:30Z"}, "audit_id": 1}}
-{"ok": true, "command": "cadence.due", "mode": "demo", "data": {"as_of": "2025-03-04T23:59:59Z", "due": [{"contact": {"id": 2, "kind": "person", "name": "Mina Patel"}, "tier": {"id": 1, "name": "key", "cadence_days": 3}, "last_interaction_at": "2025-02-10T15:45:00Z", "last_note": {"id": 2, "channel": "call", "body": "Reviewed timeline for quarterly pilot review."}, "due_at": "2025-02-13T15:45:00Z", "overdue_days": 19, "open_followups": [{"id": 1, "summary": "Send revised pilot checklist", "due_at": "2025-03-15T14:00:00Z"}]}], "truncated": false}}
+{"ok": true, "command": "note.add", "mode": "demo", "data": {"note": {"id": 4, "contact_id": 2, "channel": "note", "body": "Private remark: prefers mornings.", "created_at": "2026-12-09T16:04:08Z"}, "audit_id": 1}}
+{"ok": true, "command": "cadence.due", "mode": "demo", "data": {"as_of": "2026-12-09T16:04:08Z", "due": [{"contact": {"id": 2, "kind": "person", "name": "Mina Patel"}, "tier": {"id": 1, "name": "key", "cadence_days": 3}, "last_interaction_at": "2025-02-10T15:45:00Z", "last_note": {"id": 2, "channel": "call", "body": "Reviewed timeline for quarterly pilot review."}, "due_at": "2025-02-13T15:45:00Z", "overdue_days": 664, "open_followups": [{"id": 1, "summary": "Send revised pilot checklist", "due_at": "2025-03-15T14:00:00Z"}]}], "truncated": false}}
 ```
 
-Only these values differ between runs: the `created_at` of the added note (the time of the run) and `db_path` if you use another directory. Everything else is fixed by `demo.json` and the `--as-of` date.
+Only these values differ between runs: the `created_at` of the added note and the last `cadence due`'s `as_of` (both the time of the run), that call's `overdue_days` (it grows with the run date), and `db_path` if you use another directory. Everything else is fixed by `demo.json` and the `--as-of` date.
 
-Only Mina Patel is due on 2025-03-04: her `key` tier allows 3 days, and her last interaction was the call on 2025-02-10, so she has been due since 2025-02-13, 19 whole days. Jonas Lindholm (`weekly`, meeting on 2025-03-01) is due on 2025-03-08, Bramble Logistics (`monthly`, no notes, created 2025-02-03) on 2025-03-05, and Northwind Foundry has no tier. Mina stays due after the plain note. With `--as-of 2025-03-04` the new note also falls after `as_of`, so the run without `--as-of` is the direct proof: `./crm cadence due --tier key` still reports `last_note` id `2` (the call), not the plain note `4`. Its `as_of` and `overdue_days` depend on the current time.
+Only Mina Patel is due on 2025-03-04: her `key` tier allows 3 days, and her last interaction was the call on 2025-02-10, so she has been due since 2025-02-13, 19 whole days. Jonas Lindholm (`weekly`, meeting on 2025-03-01) is due on 2025-03-08, Bramble Logistics (`monthly`, no notes, created 2025-02-03) on 2025-03-05, and Northwind Foundry has no tier. The last step proves a plain note does not reset the clock. `./crm cadence due --tier key` runs without `--as-of`, so `as_of` is the current time and the plain note `4` (logged just before) is within range. Mina is still due, with `last_note` id `2` (the call), `last_interaction_at` `2025-02-10T15:45:00Z`, and `due_at` `2025-02-13T15:45:00Z`; the plain note did not move her clock.
 
 The agent's daily loop:
 

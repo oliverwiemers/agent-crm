@@ -6352,28 +6352,45 @@ class CrmCliTest(unittest.TestCase):
             ],
             "truncated": False,
         })
-        # Same created_at: id descending breaks the tie.
+        # Out-of-order timestamps (clock moved back, imported data): tie_a (id 4) is older than note 3,
+        # and old_b (id 5) is older than every seed note. Order is id descending (insertion order).
         tie_a = self._fixture_note(1, "note", "2025-02-10T15:45:00Z")
+        old_b = self._fixture_note(4, "email", "2025-01-01T00:00:00Z")
+        self.assertEqual((tie_a, old_b), (4, 5))
         code, res, _ = self.run_crm("note", "list")
-        self.assertEqual([n["id"] for n in res["data"]["notes"]], [3, tie_a, 2, 1])
-        code, res, _ = self.run_crm("note", "list", "--limit", "2")
-        self.assertEqual(([n["id"] for n in res["data"]["notes"]], res["data"]["truncated"]), ([3, tie_a], True))
-        code, res, _ = self.run_crm("note", "list", "--limit", "2", "--before-id", "3")
-        self.assertEqual(([n["id"] for n in res["data"]["notes"]], res["data"]["truncated"]), ([2, 1], False))
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [old_b, tie_a, 3, 2, 1])
+        # Page with the LAST RETURNED id, as documented: every note exactly once.
+        pages, seen, cursor = [], [], None
+        for _ in range(10):
+            argv = ["note", "list", "--limit", "2"] + (["--before-id", str(cursor)] if cursor is not None else [])
+            code, res, _ = self.run_crm(*argv)
+            self.assertEqual(code, 0, res)
+            ids = [n["id"] for n in res["data"]["notes"]]
+            pages.append((ids, res["data"]["truncated"]))
+            seen.extend(ids)
+            if not res["data"]["truncated"]:
+                break
+            cursor = ids[-1]
+        self.assertEqual(pages, [([old_b, tie_a], True), ([3, 2], True), ([1], False)])
+        self.assertEqual(sorted(seen), [1, 2, 3, tie_a, old_b])
+        self.assertEqual(len(seen), len(set(seen)), f"paging repeated a note: {seen}")
         code, res, _ = self.run_crm("note", "list", "--before-id", "1")
         self.assertEqual(res["data"], {"notes": [], "truncated": False})
         code, res, _ = self.run_crm("note", "list", "--before-id", "99999999999999999999999")
-        self.assertEqual((code, len(res["data"]["notes"])), (0, 4))
+        self.assertEqual((code, len(res["data"]["notes"])), (0, 5))
+        # --since still filters on created_at (inclusive); results stay in id order.
         code, res, _ = self.run_crm("note", "list", "--since", "2025-02-10T15:45:00Z")
-        self.assertEqual([n["id"] for n in res["data"]["notes"]], [3, tie_a, 2])
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [tie_a, 3, 2])
         code, res, _ = self.run_crm("note", "list", "--since", "2025-02-10T15:45:01Z")
         self.assertEqual([n["id"] for n in res["data"]["notes"]], [3])
         code, res, _ = self.run_crm("note", "list", "--since", "2025-01-15")
-        self.assertEqual([n["id"] for n in res["data"]["notes"]], [3, tie_a, 2, 1])
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [tie_a, 3, 2, 1])
         code, res, _ = self.run_crm("note", "list", "--since", "2025-01-16")
-        self.assertEqual([n["id"] for n in res["data"]["notes"]], [3, tie_a, 2])
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [tie_a, 3, 2])
+        code, res, _ = self.run_crm("note", "list", "--since", "2025-01-01")
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [old_b, tie_a, 3, 2, 1])
         # Default limit 20 and truncated at 21 notes.
-        for _ in range(17):
+        for _ in range(16):
             self._fixture_note(2, "email", "2025-04-01T00:00:00Z")
         code, res, _ = self.run_crm("note", "list")
         self.assertEqual((len(res["data"]["notes"]), res["data"]["truncated"]), (20, True))

@@ -3266,7 +3266,8 @@ try:
             {"id": r[0], "contact_id": r[1], "contact_name": r[2], "channel": r[3], "body": r[4], "created_at": r[5]}
             for r in rows
         ]
-        notes_out.sort(key=lambda n: (n["created_at"], n["id"]), reverse=True)
+        # id is insertion order and the --before-id cursor, so it is the only sort key.
+        notes_out.sort(key=lambda n: n["id"], reverse=True)
         return notes_out
 
     def by_contact_id(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
@@ -3410,6 +3411,51 @@ try:
         page_cursor = res["data"]["notes"][0]["id"]
     check(paged == expected_notes, f"paging with --before-id did not walk every note once, newest first: {[n['id'] for n in paged]} vs {[n['id'] for n in expected_notes]}")
     record_step(current_step, current_feature, current_entry, True, f"--limit 1 with --before-id paged ids {[n['id'] for n in paged]}; truncated was false only on the last page")
+
+    current_step, current_feature, current_entry = "notes.list_page_out_of_order", "notes-list", "./crm note list"
+    # Clock moved back / imported data: created_at order disagrees with id order. Paging by the
+    # last returned id must still see every note exactly once, in id order (newest insert first).
+    ooo_db = Path(work_dir) / "notes-out-of-order" / "crm.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(ooo_db))
+    check(rc == 0 and res.get("ok") is True, f"out-of-order note list init failed: {res}")
+    ooo_cid = read_rows(ooo_db, "SELECT MIN(id) FROM contacts")[0][0]
+    check(ooo_cid is not None, "out-of-order fixture needs at least one seed contact")
+    for body in ("Imported note A.", "Imported note B.", "Imported note C."):
+        rc, res = run_crm(current_step, current_feature, ["note", "add", "--contact", str(ooo_cid), "--channel", "note", "--body", body, "--actor", "notes-agent"], db_env=str(ooo_db))
+        check(rc == 0 and res.get("ok") is True, f"note add failed: {res}")
+    ooo_conn = sqlite3.connect(str(ooo_db))
+    try:
+        ooo_ids = [r[0] for r in ooo_conn.execute("SELECT id FROM notes ORDER BY id")]
+        # Interleave old and new timestamps (even ids get late dates, odd ids early ones, each half
+        # going back in time) so neither ascending nor descending created_at matches id order.
+        ooo_base = parse_ts("2025-01-01T00:00:00Z")
+        for pos, nid in enumerate(ooo_ids):
+            offset_days = (400 - pos) if pos % 2 == 0 else (200 - pos)
+            ooo_conn.execute("UPDATE notes SET created_at = ? WHERE id = ?", (fmt_ts(ooo_base + timedelta(days=offset_days)), nid))
+        ooo_conn.commit()
+    finally:
+        ooo_conn.close()
+    ooo_expected = oracle_notes(ooo_db)
+    by_time = sorted(ooo_expected, key=lambda n: (n["created_at"], n["id"]), reverse=True)
+    check(len(ooo_expected) >= 3 and [n["id"] for n in by_time] != [n["id"] for n in ooo_expected], f"fixture must put created_at and id out of order: {ooo_expected}")
+    rc, res = run_crm(current_step, current_feature, ["note", "list", "--limit", "500"], db_env=str(ooo_db))
+    check(rc == 0 and res["data"] == {"notes": ooo_expected, "truncated": False}, f"note list with out-of-order timestamps must be id descending: got {[n['id'] for n in res['data'].get('notes', [])] if res.get('ok') else res}, expected {[n['id'] for n in ooo_expected]}")
+    ooo_paged: List[Dict[str, Any]] = []
+    ooo_cursor: Optional[int] = None
+    ooo_pages = 0
+    for _ in range(len(ooo_expected) + 1):
+        argv = ["note", "list", "--limit", "2"] + (["--before-id", str(ooo_cursor)] if ooo_cursor is not None else [])
+        rc, res = run_crm(current_step, current_feature, argv, db_env=str(ooo_db))
+        check(rc == 0 and res.get("ok") is True and 1 <= len(res["data"]["notes"]) <= 2, f"note list page failed: {res}")
+        ooo_pages += 1
+        ooo_paged.extend(res["data"]["notes"])
+        if not res["data"]["truncated"]:
+            break
+        ooo_cursor = res["data"]["notes"][-1]["id"]
+    ooo_seen = [n["id"] for n in ooo_paged]
+    check(sorted(ooo_seen) == sorted(n["id"] for n in ooo_expected) and len(set(ooo_seen)) == len(ooo_seen), f"paging by the last returned id repeated or skipped notes: {ooo_seen} vs {[n['id'] for n in ooo_expected]}")
+    check(ooo_paged == ooo_expected, f"paged notes must equal the id-descending read from SQLite: {ooo_seen}")
+    record_step(current_step, current_feature, current_entry, True, f"created_at out of id order; --limit 2 paging by last returned id saw ids {ooo_seen} once each over {ooo_pages} pages")
 
     current_step, current_feature, current_entry = "notes.list_since", "notes-list", "./crm note list"
     since_note = expected_notes[len(expected_notes) // 2]

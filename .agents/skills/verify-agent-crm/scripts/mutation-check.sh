@@ -1380,7 +1380,12 @@ def mut_cadence_unknown_tier_empty(src: str) -> str:
 
 
 def mut_note_list_oldest_first(src: str) -> str:
-    return replace_once(src, '" ORDER BY n.created_at DESC, n.id DESC LIMIT ?"', '" ORDER BY n.created_at ASC, n.id ASC LIMIT ?"')
+    return replace_once(src, '" ORDER BY n.id DESC LIMIT ?"', '" ORDER BY n.id ASC LIMIT ?"')
+
+
+def mut_note_list_sort_by_created_at(src: str) -> str:
+    # Sort key no longer matches the --before-id cursor: paging repeats or skips notes.
+    return replace_once(src, '" ORDER BY n.id DESC LIMIT ?"', '" ORDER BY n.created_at DESC, n.id DESC LIMIT ?"')
 
 
 def mut_note_list_before_id_inclusive(src: str) -> str:
@@ -1537,6 +1542,7 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("cadence-due", "cadence_dangling_tier_listed", "cadence.due_untiered_skipped", mut_cadence_dangling_tier_listed),
     ("cadence-due", "note_list_oldest_first", "notes.list_all", mut_note_list_oldest_first),
     ("cadence-due", "note_list_before_id_inclusive", "notes.list_page", mut_note_list_before_id_inclusive),
+    ("cadence-due", "note_list_sort_by_created_at", "notes.list_page_out_of_order", mut_note_list_sort_by_created_at),
     ("cadence-due", "note_list_truncated_false", "notes.list_page", mut_note_list_truncated_false),
     ("cadence-due", "note_list_since_exclusive", "notes.list_since", mut_note_list_since_exclusive),
     ("cadence-due", "cadence_wrong_order", "cadence.due_order", mut_cadence_wrong_order),

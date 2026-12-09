@@ -167,6 +167,7 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
     "note_list_before_id_inclusive",
     "note_list_oldest_first",
     "note_list_since_exclusive",
+    "note_list_sort_by_created_at",
     "note_list_truncated_false",
     "notes_ordered_descending",
     "outside_repo_lexical_only",
@@ -1520,14 +1521,19 @@ def _readme_daily_loop_blocks(readme_text: str) -> Tuple[List[List[str]], List[D
     return argvs, envelopes, db_path
 
 
-def _stable_daily_loop_envelope(envelope: Dict[str, Any]) -> Dict[str, Any]:
-    """Drop the fields the README names as varying between runs: db_path and the added note's created_at."""
+def _stable_daily_loop_envelope(envelope: Dict[str, Any], argv: List[str]) -> Dict[str, Any]:
+    """Drop the fields the README names as varying between runs: db_path, the added note's created_at,
+    and as_of plus overdue_days of a cadence.due run without --as-of (both follow the current time)."""
     stable = json.loads(json.dumps(envelope))
     data = stable.get("data", {})
     if stable.get("command") == "init":
         data.pop("db_path", None)
     if stable.get("command") == "note.add":
         data.get("note", {}).pop("created_at", None)
+    if stable.get("command") == "cadence.due" and "--as-of" not in argv:
+        data.pop("as_of", None)
+        for item in data.get("due", []):
+            item.pop("overdue_days", None)
     return stable
 
 
@@ -1764,15 +1770,23 @@ class DocsContractTest(unittest.TestCase):
             self.assertIs(envelope.get("ok"), True, envelope)
             self.assertEqual(envelope.get("mode"), "demo", envelope)
         self.assertEqual(envelopes[0]["data"]["db_path"], db_path)
-        first_due, plain_note, second_due = envelopes[1]["data"], envelopes[4]["data"]["note"], envelopes[5]["data"]
+        self.assertEqual(argvs[1], ["cadence", "due", "--as-of", "2025-03-04"])
+        self.assertEqual(argvs[5], ["cadence", "due", "--tier", "key"], "The last step must run without --as-of so the plain note is in range.")
+        first_due, plain_note, now_due = envelopes[1]["data"], envelopes[4]["data"]["note"], envelopes[5]["data"]
         self.assertEqual([(i["contact"]["name"], i["overdue_days"]) for i in first_due["due"]], [("Mina Patel", 19)])
         self.assertEqual(first_due["due"][0]["last_note"]["id"], 2)
         self.assertEqual(first_due["due"][0]["last_note"]["channel"], "call")
         self.assertEqual([f["id"] for f in first_due["due"][0]["open_followups"]], [1])
         self.assertEqual(plain_note["channel"], "note")
-        self.assertEqual(second_due, first_due, "A plain note must not change the cadence result.")
+        # The plain note is at or before the run-time as_of, so it is in range and still must not reset the clock.
+        self.assertLessEqual(plain_note["created_at"], now_due["as_of"])
+        self.assertEqual([i["contact"]["name"] for i in now_due["due"]], ["Mina Patel"])
+        mina = now_due["due"][0]
+        self.assertEqual(mina["last_note"]["id"], 2, "A plain note must not reset the cadence clock.")
+        self.assertEqual(mina["last_interaction_at"], "2025-02-10T15:45:00Z")
+        self.assertEqual(mina["due_at"], "2025-02-13T15:45:00Z")
         notes = envelopes[2]["data"]["notes"]
-        self.assertEqual(notes, sorted(notes, key=lambda n: (n["created_at"], n["id"]), reverse=True))
+        self.assertEqual([n["id"] for n in notes], sorted((n["id"] for n in notes), reverse=True))
 
     def test_readme_daily_loop_reproduces_on_a_temp_db(self) -> None:
         argvs, envelopes, db_path = _readme_daily_loop_blocks(README_PATH.read_text(encoding="utf-8"))
@@ -1788,7 +1802,7 @@ class DocsContractTest(unittest.TestCase):
                 if actual.get("command") == "init":
                     self.assertEqual(actual["data"]["db_path"], env["AGENT_CRM_DB"])
                 self.assertEqual(
-                    _stable_daily_loop_envelope(actual), _stable_daily_loop_envelope(expected),
+                    _stable_daily_loop_envelope(actual, argv), _stable_daily_loop_envelope(expected, argv),
                     f"README daily-loop output for ./crm {' '.join(argv)} no longer matches a real run.",
                 )
         self.assertTrue(db_path)

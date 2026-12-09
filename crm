@@ -1991,7 +1991,7 @@ def handle_note_list(args: Dict[str, Any], _actor: Optional[str], target: Target
         rows = conn.execute(
             "SELECT n.id, n.contact_id, c.name AS contact_name, n.channel, n.body, n.created_at "
             "FROM notes n LEFT JOIN contacts c ON c.id = n.contact_id"
-            + where + " ORDER BY n.created_at DESC, n.id DESC LIMIT ?",
+            + where + " ORDER BY n.id DESC LIMIT ?",
             [*params, args["limit"] + 1],
         ).fetchall()
     notes = [dict(row) for row in rows[: args["limit"]]]
