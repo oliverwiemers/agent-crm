@@ -302,8 +302,9 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
         appendOp(conn.raw, opInput(secondId, { resultSummary: summarize(result.data), parentOp: firstId }));
         remember({ ok: true, data: result.data, op: secondId });
       } else {
-        appendOp(conn.raw, opInput(secondId, { ok: false, errorCode: result.error.code, parentOp: firstId }));
-        // A definite failure may be retried with the same key.
+        appendOp(conn.raw, opInput(secondId, { ok: false, errorCode: result.error.code, parentOp: firstId, resultSummary: result.summary ?? null }));
+        // Any refusal from `end` frees the key, whatever the effect did (a definite failure, an unknown outcome, a conflict), so the same key can be used again.
+        // That is safe because the command's own `begin` check, not the key, is what stops a second delivery: it refuses an email that is sending, sent or unknown.
         if (key !== undefined) conn.raw.prepare('DELETE FROM idempotency WHERE key = ? AND agent_id = ? AND args_hash = ? AND envelope IS NULL').run(key, actor!.id, argsHash);
       }
       return result;

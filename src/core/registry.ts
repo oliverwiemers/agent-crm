@@ -8,7 +8,8 @@ export interface HandlerCtx {
   globals: Globals; registry: Registry; newId(prefix: string): string;
 }
 export interface MetaCtx { rt: Runtime; registry: Registry; globals: Globals }
-export type StageOutcome = { ok: true; data: unknown } | { ok: false; error: AcrmError };
+/** A refusal from `end` may carry `summary`, which is stored as the op's result summary (for example what the provider answered). */
+export type StageOutcome = { ok: true; data: unknown } | { ok: false; error: AcrmError; summary?: unknown };
 
 export interface CommandDef {
   name: string;                    // one or two lowercase words, e.g. 'setup', 'person add'
@@ -23,6 +24,8 @@ export interface CommandDef {
   // false: `audit revert` refuses this command's operations (for example agent registration, because agents are never deleted).
   // Sensitive, bootstrap and non-write commands are never revertible whatever this says.
   revertible?: boolean;
+  // The hint `audit revert` gives when it refuses a `revertible: false` command: what to do instead.
+  notRevertibleHint?: string;
   sends?: boolean;                 // true only on 'email send'
   batchable?: boolean;             // default true for read and write, always false for meta, staged, bootstrap
   // Logged as "[redacted]" and left out of the idempotency args hash: two calls that differ only in a secret arg count as the same call.

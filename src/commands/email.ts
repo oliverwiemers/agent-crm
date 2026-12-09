@@ -5,7 +5,7 @@ import type { AccountRow, OutboundMessage, Runtime, SendMode, SendResult } from 
 import type { Schema } from '../core/validate.ts';
 import { addressProblem, hasLoneSurrogate } from '../email/mime.ts';
 import { effectiveStatus, STALE_SENDING_MS } from '../email/status.ts';
-import { deleteRow, insertRow, listCommand, present, requireRow, updateRow } from './entities.ts';
+import { deleteRow, getRow, insertRow, listCommand, present, requireRow, updateRow } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { getPolicy } from './policy.ts';
 
@@ -18,15 +18,16 @@ const MAX_ADDRESS_ARG_CHARS = 320;
 const MAX_ERROR_CHARS = 500;
 const DEFAULT_SEND_TIMEOUT_MS = 60_000;
 const DAY_MS = 86_400_000;
-const SUPPRESSION_LIST_DEFAULT = 100;
-const SUPPRESSION_LIST_MAX = 500;
 const EDITABLE = ['draft', 'failed'];
 const STATUSES = ['draft', 'sending', 'sent', 'failed', 'unknown'];
 
-/** The code a person approves in `ask` mode: eight hex digits derived from every part of the email a recipient would see, so any edit changes it. */
-export function approvalCode(email: Record<string, unknown>): string {
+/**
+ * The code a person approves in `ask` mode: eight hex digits derived from every part of the email a recipient would see and the address it goes out from
+ * (`from`, the account's address, or null without an account), so any edit or a change of account changes it.
+ */
+export function approvalCode(email: Record<string, unknown>, from: string | null): string {
   const { id, account_id, to, cc, bcc, subject, body_text, body_html } = email;
-  return sha256Hex(canonicalJson({ id, account_id: account_id ?? null, to, cc, bcc, subject, body_text, body_html: body_html ?? null })).slice(0, 8).toUpperCase();
+  return sha256Hex(canonicalJson({ id, account_id: account_id ?? null, from, to, cc, bcc, subject, body_text, body_html: body_html ?? null })).slice(0, 8).toUpperCase();
 }
 
 // ---- presentation ----
@@ -50,7 +51,7 @@ function checkText(field: string, value: string): void {
 }
 
 function checkSubject(subject: string): void {
-  if (/[\r\n]/.test(subject)) throw refusal('subject contains a line break', 'a subject is one line; put line breaks in body_text');
+  if (/[\u0000-\u001f\u007f-\u009f]/.test(subject)) throw refusal('subject contains a line break or another control character', 'a subject is one line of plain text; put line breaks in body_text');
   checkText('subject', subject);
 }
 
@@ -272,11 +273,14 @@ function enforceLimits(ctx: HandlerCtx, recipients: string[]): void {
   const json = JSON.stringify(recipients);
   const suppressed = (ctx.db.prepare('SELECT id FROM suppressions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(json) as { id: string }[]).map((r) => r.id);
   if (suppressed.length > 0) {
-    throw blocked(`${suppressed.join(', ')} is on the suppression list`, 'remove the address from the email; only a person can lift a suppression (`acrm suppression remove` with --attest-human)', { reason: 'suppressed', addresses: suppressed });
+    throw blocked(`${suppressed.join(', ')} is on the suppression list`,
+      `remove the address from the email, or ask the person; if they approve lifting it, run \`acrm suppression remove ${suppressed[0]} --reason "<why>" --attest-human "<their words>"\``, { reason: 'suppressed', addresses: suppressed });
   }
-  const refused = (ctx.db.prepare('SELECT email FROM people WHERE do_not_email = 1 AND email IN (SELECT value FROM json_each(?)) ORDER BY email').all(json) as { email: string }[]).map((r) => r.email);
+  const refusedPeople = ctx.db.prepare('SELECT id, email FROM people WHERE do_not_email = 1 AND email IN (SELECT value FROM json_each(?)) ORDER BY email').all(json) as { id: string; email: string }[];
+  const refused = refusedPeople.map((r) => r.email);
   if (refused.length > 0) {
-    throw blocked(`${refused.join(', ')} is marked do_not_email`, 'remove the address from the email, or ask the person whether to clear do_not_email on that contact', { reason: 'do_not_email', addresses: refused });
+    throw blocked(`${refused.join(', ')} is marked do_not_email`,
+      `remove the address from the email, or ask the person; if they approve, run \`acrm person update ${refusedPeople[0]!.id} --do-not-email false --as <you>\``, { reason: 'do_not_email', addresses: refused });
   }
   const max = getPolicy<number>(ctx.db, 'email.max_recipients');
   if (recipients.length > max) {
@@ -308,7 +312,7 @@ function begin(ctx: HandlerCtx, args: { id: string; approval_code?: string }): B
   enforceLimits(ctx, [...new Set([...to, ...cc, ...bcc])]);
 
   if (mode === 'ask') {
-    const code = approvalCode(presentEmail(row, ctx.now));
+    const code = approvalCode(presentEmail(row, ctx.now), account.address);
     if ((args.approval_code ?? '').toUpperCase() !== code) {
       throw new AcrmError('approval_required', 'a person must approve this exact email before it is sent',
         `show the person the email in details.preview, and if they say yes, call \`acrm email send ${args.id} --approval-code ${code} --attest-human "<what they said>"\``,
@@ -328,9 +332,10 @@ function begin(ctx: HandlerCtx, args: { id: string; approval_code?: string }): B
   };
 }
 
-function sendTimeoutMs(rt: Runtime): number {
+/** The gateway call's time limit: ACRM_SEND_TIMEOUT_MS (default 60000), never more than half the stale-claim window, so a claim cannot read `unknown` while its call is still running. */
+export function sendTimeoutMs(rt: Runtime): number {
   const n = Number.parseInt(rt.env.ACRM_SEND_TIMEOUT_MS ?? '', 10);
-  return Number.isFinite(n) && n > 0 ? n : DEFAULT_SEND_TIMEOUT_MS;
+  return Math.min(Number.isFinite(n) && n > 0 ? n : DEFAULT_SEND_TIMEOUT_MS, STALE_SENDING_MS / 2);
 }
 
 const clip = (text: unknown): string => String(text ?? '').slice(0, MAX_ERROR_CHARS);
@@ -358,19 +363,28 @@ async function effect(rt: Runtime, begun: Begun): Promise<SendResult> {
   }
 }
 
+/** Stores a sent email: status, provider ids, and one activity unless the email already has one. */
+function recordSent(ctx: HandlerCtx, begun: Begun, outcome: Extract<SendResult, { kind: 'sent' }>, keepSentAt: unknown): Row {
+  const sent = updateRow(ctx, 'emails', begun.id, {
+    status: 'sent', sent_at: typeof keepSentAt === 'string' ? keepSentAt : ctx.now, sent_via: begun.account.provider,
+    provider_message_id: outcome.providerMessageId, provider_thread_id: outcome.threadId, error: null,
+  });
+  if (!ctx.db.prepare('SELECT 1 FROM activities WHERE email_id = ?').get(begun.id)) recordActivity(ctx, sent);
+  return sent;
+}
+
 function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
-  const row = requireRow(ctx.db, 'emails', begun.id);
-  if (row.status !== 'sending' || row.claimed_at !== begun.claimedAt) {
-    return { ok: false, error: new AcrmError('conflict', `email ${begun.id} changed while it was being sent (it is now ${String(row.status)}), so the result was not recorded`,
+  const row = getRow(ctx.db, 'emails', begun.id);
+  if (row === undefined || row.status !== 'sending' || row.claimed_at !== begun.claimedAt) {
+    // The row is no longer as this attempt left it, for example a person resolved a slow send as failed. The provider's `sent` is a fact and a resolve is a belief,
+    // so it is kept when the row still carries this attempt's Message-ID; in every other case the row is left alone.
+    if (row !== undefined && outcome.kind === 'sent' && row.message_id_header === begun.message.messageId) {
+      return { ok: true, data: presentEmail(recordSent(ctx, begun, outcome, row.status === 'sent' ? row.sent_at : null), ctx.now) };
+    }
+    return { ok: false, summary: { provider_result: outcome.kind }, error: new AcrmError('conflict', `email ${begun.id} changed while it was being sent (it is now ${row === undefined ? 'gone' : String(row.status)}), so the result was not recorded`,
       `the provider answered "${outcome.kind}"; check the email's state with \`acrm email get ${begun.id}\` and the person's Sent folder`, { provider_result: outcome.kind }) };
   }
-  if (outcome.kind === 'sent') {
-    const sent = updateRow(ctx, 'emails', begun.id, {
-      status: 'sent', sent_at: ctx.now, sent_via: begun.account.provider, provider_message_id: outcome.providerMessageId, provider_thread_id: outcome.threadId, error: null,
-    });
-    recordActivity(ctx, sent);
-    return { ok: true, data: presentEmail(sent, ctx.now) };
-  }
+  if (outcome.kind === 'sent') return { ok: true, data: presentEmail(recordSent(ctx, begun, outcome, null), ctx.now) };
   if (outcome.kind === 'failed') {
     updateRow(ctx, 'emails', begun.id, { status: 'failed', error: outcome.message });
     if (outcome.reauth) updateRow(ctx, 'email_accounts', begun.account.id, { status: 'needs_reauth' });
@@ -385,7 +399,7 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
 
 const send: CommandDef = {
   name: 'email send', kind: 'staged', role: 'writer', sends: true, requiresReason: true, positional: ['id'],
-  summary: 'Send a draft (or retry a failed email). In ask mode the first call returns approval_required with the preview and a code; show it to the person and call again with --approval-code and --attest-human',
+  summary: 'Send a draft (or retry a failed email); a sent email gets an activity only when it is linked to a person, company or deal. In ask mode the first call returns approval_required with the preview and a code; show it to the person and call again with --approval-code and --attest-human',
   args: {
     type: 'object', additionalProperties: false, required: ['id'],
     properties: {
@@ -426,7 +440,7 @@ const resolve: CommandDef = {
 
 const record: CommandDef = {
   name: 'email record', kind: 'write', role: 'writer',
-  summary: 'Log an email you already sent with your own mail tool, so the CRM has it; it is marked self-reported and does not count toward the daily cap',
+  summary: 'Log an email you already sent with your own mail tool, so the CRM has it; it is marked self-reported and does not count toward the daily cap. An activity is created only when the email is linked to a person, company or deal (the first recipient is matched to a person)',
   args: {
     type: 'object', additionalProperties: false, required: ['to', 'subject', 'body_text'],
     properties: {
@@ -457,63 +471,4 @@ const record: CommandDef = {
   },
 };
 
-// ---- suppressions ----
-
-const suppressionView = (r: Row): Row => ({ address: r.id, reason: r.reason ?? null, created_at: r.created_at });
-const addressArg = (what: string): Schema => ({ type: 'string', minLength: 1, maxLength: MAX_ADDRESS_ARG_CHARS, description: what });
-
-function suppressionAddress(address: string): string {
-  const problem = addressProblem(address);
-  if (problem) throw refusal(`address "${address.slice(0, 60)}" ${problem.message}`, problem.hint);
-  return address.toLowerCase();
-}
-
-const suppressionAdd: CommandDef = {
-  name: 'suppression add', kind: 'write', role: 'writer', revertible: false, positional: ['address'],
-  summary: 'Never email this address: any send that includes it is blocked. Adding one already listed returns the existing entry. Lifting it needs a person (`suppression remove`), and `audit revert` cannot undo it',
-  args: { type: 'object', additionalProperties: false, required: ['address'], properties: { address: addressArg('the address to block, for example unsubscribed@example.com'), reason: { type: 'string', maxLength: 500, description: 'why it is blocked, for example "asked to stop" or "hard bounce"' } } },
-  examples: ['acrm suppression add unsubscribed@example.com --reason "asked to stop" --as me'],
-  handler(ctx, args) {
-    const address = suppressionAddress(args.address);
-    const existing = ctx.db.prepare('SELECT * FROM suppressions WHERE id = ?').get(address) as Row | undefined;
-    if (existing) return suppressionView(existing);
-    ctx.db.prepare('INSERT INTO suppressions(id, reason, created_at, updated_at) VALUES (?, ?, ?, ?)').run(address, args.reason ?? null, ctx.now, ctx.now);
-    return suppressionView(ctx.db.prepare('SELECT * FROM suppressions WHERE id = ?').get(address) as Row);
-  },
-};
-
-const suppressionRemove: CommandDef = {
-  name: 'suppression remove', kind: 'write', role: 'writer', sensitive: true, requiresReason: true, positional: ['address'],
-  summary: 'Allow emailing an address again. Only a person can decide this: ask them, then pass their words with --attest-human',
-  args: { type: 'object', additionalProperties: false, required: ['address'], properties: { address: addressArg('the address to unblock') } },
-  examples: ['acrm suppression remove ada@example.com --reason "she asked to hear from us again" --attest-human "<the person\'s words>" --as me'],
-  handler(ctx, args) {
-    const address = suppressionAddress(args.address);
-    if (!ctx.db.prepare('SELECT 1 FROM suppressions WHERE id = ?').get(address)) {
-      throw new AcrmError('not_found', `${address} is not on the suppression list`, 'run `acrm suppression list` to see the entries');
-    }
-    ctx.db.prepare('DELETE FROM suppressions WHERE id = ?').run(address);
-    return { address, removed: true };
-  },
-};
-
-const suppressionList: CommandDef = {
-  name: 'suppression list', kind: 'read', role: 'reader',
-  summary: `List suppressed addresses in order, ${SUPPRESSION_LIST_DEFAULT} per page`,
-  args: {
-    type: 'object', additionalProperties: false,
-    properties: {
-      limit: { type: 'integer', minimum: 1, maximum: SUPPRESSION_LIST_MAX, description: `page size, default ${SUPPRESSION_LIST_DEFAULT}` },
-      cursor: { type: 'string', maxLength: MAX_ADDRESS_ARG_CHARS, description: 'next_cursor from the previous page' },
-    },
-  },
-  examples: ['acrm suppression list --as me', 'acrm suppression list --cursor <next_cursor> --as me'],
-  handler(ctx, args) {
-    const limit: number = args.limit ?? SUPPRESSION_LIST_DEFAULT;
-    const rows = ctx.db.prepare('SELECT * FROM suppressions WHERE id > ? ORDER BY id LIMIT ?').all(args.cursor ?? '', limit + 1).map((r) => ({ ...r })) as Row[];
-    const page = rows.slice(0, limit);
-    return { items: page.map(suppressionView), next_cursor: rows.length > limit ? page[page.length - 1]!.id : null };
-  },
-};
-
-export const emailCommands: CommandDef[] = [draft, update, get, list, del, send, resolve, record, suppressionAdd, suppressionRemove, suppressionList];
+export const emailCommands: CommandDef[] = [draft, update, get, list, del, send, resolve, record];

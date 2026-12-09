@@ -16,6 +16,11 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
   const changes = db.prepare('SELECT tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[];
   if (op.ok !== 1) throw new AcrmError('not_revertible', `operation ${opId} failed, so it changed nothing`, 'only successful operations can be reverted');
   if (changes.length === 0) throw new AcrmError('not_revertible', `operation ${opId} changed no rows`, 'there is nothing to revert');
+  const suppressed = changes.find((c) => c.tbl === 'suppressions' && c.kind === 'insert');
+  if (suppressed) {
+    throw new AcrmError('not_revertible', `operation ${opId} put ${suppressed.row_id} on the never-email list, so it cannot be reverted`,
+      `this operation put ${suppressed.row_id} on the never-email list; lifting it takes \`acrm suppression remove ${suppressed.row_id}\` with the person's approval (--reason and --attest-human)`);
+  }
   if (!opts.revertible(op.command)) throw new AcrmError('not_revertible', `${op.command} cannot be reverted`, 'operations with outside effects, such as email sends, stay as they happened');
   if (op.schema_version !== opts.schemaVersion) {
     throw new AcrmError('schema_changed', `operation ${opId} ran under schema version ${op.schema_version}, the database is at ${opts.schemaVersion}`, 'an operation made under an older schema cannot be reverted; make the opposite change by hand');

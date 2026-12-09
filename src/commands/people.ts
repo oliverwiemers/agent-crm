@@ -13,8 +13,14 @@ export const personSpec: EntitySpec = {
     { name: 'company_id', type: 'string', ref: 'companies', filter: true, maxLength: 100 },
     { name: 'tags', type: 'tags' },
     { name: 'custom', type: 'custom' },
-    { name: 'do_not_email', type: 'boolean', filter: true },
+    { name: 'do_not_email', type: 'boolean', filter: true, description: 'true also puts the email address on the suppression list; clearing it later does not lift that (only `suppression remove` does)' },
   ],
+  /** An email block is lifted only with the person's approval: a do_not_email person's address goes on the suppression list, where only `suppression remove` can take it off. */
+  afterWrite(ctx, row) {
+    if (row.do_not_email !== true || typeof row.email !== 'string') return;
+    if (ctx.db.prepare('SELECT 1 FROM suppressions WHERE id = ?').get(row.email)) return;
+    ctx.db.prepare('INSERT INTO suppressions(id, reason, created_at, updated_at) VALUES (?, ?, ?, ?)').run(row.email, `do_not_email:${String(row.id)}`, ctx.now, ctx.now);
+  },
 };
 
 export const personCommands: CommandDef[] = [...crudCommands(personSpec), upsertCommand(personSpec, 'email')];

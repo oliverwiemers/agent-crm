@@ -444,3 +444,17 @@ test('audit verify answers with a report, not an error, when a stored integer is
     }
   }
 });
+
+test('reverting a suppression add is not_revertible with a hint about suppression remove, not about agent registration', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const added = await env.run('suppression add', { address: 'gone@x.test' });
+  assert.ok(added.ok);
+  const err = failure(await env.run('audit revert', { op: added.op! }, { reason: 'undo' }));
+  assert.equal(err.code, 'not_revertible');
+  assert.match(err.hint, /never-email list/);
+  assert.match(err.hint, /suppression remove gone@x\.test/);
+  assert.match(err.hint, /approval/);
+  assert.doesNotMatch(err.hint, /agent/);
+  assert.equal((await env.ok('suppression list')).items.length, 1);
+});

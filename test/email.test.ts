@@ -1,7 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { approvalCode } from '../src/commands/email.ts';
-import type { Envelope, Globals, SendResult } from '../src/core/types.ts';
+import { approvalCode, sendTimeoutMs } from '../src/commands/email.ts';
+import { createRuntime } from '../src/core/runtime.ts';
+import type { Envelope, Globals, MailGateway, OutboundMessage, SendResult } from '../src/core/types.ts';
 import { addAccount, fakeMail, makeEnv, withOp } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
 
@@ -17,8 +18,8 @@ const failure = (e: Envelope) => {
 interface Rig { env: TestEnv; mail: ReturnType<typeof fakeMail>; acct: string }
 
 /** An environment with a connected account and the given send mode (default auto, so most tests need no approval). */
-async function rig(t: { after(fn: () => void): void }, opts: { script?: Array<SendResult | Error | 'hang'>; mode?: 'auto' | 'ask' | 'off'; env?: Record<string, string> } = {}): Promise<Rig> {
-  const mail = fakeMail(opts.script);
+async function rig(t: { after(fn: () => void): void }, opts: { script?: Array<SendResult | Error | 'hang'>; mode?: 'auto' | 'ask' | 'off'; env?: Record<string, string>; mail?: ReturnType<typeof fakeMail> } = {}): Promise<Rig> {
+  const mail = opts.mail ?? fakeMail(opts.script);
   const env = makeEnv({ overrides: { mail }, ...(opts.env ? { env: opts.env } : {}) });
   t.after(() => env.dispose());
   const acct = await addAccount(env);
@@ -121,7 +122,7 @@ test('ask mode: send returns approval_required with preview and code; nothing is
   const details = e.details as { preview: Record<string, unknown>; approval_code: string };
   assert.deepEqual(details.preview, { from: 'me@example.com', to: ['ada@example.com'], cc: ['cc@x.test'], bcc: [], subject: 'Hello', body_text: 'Hi Ada', body_html: '<p>Hi</p>' });
   assert.match(details.approval_code, /^[0-9A-F]{8}$/);
-  assert.equal(details.approval_code, approvalCode(d));
+  assert.equal(details.approval_code, approvalCode(d, 'me@example.com'));
   assert.match(e.hint, /--approval-code/);
   assert.match(e.hint, /--attest-human/);
   assert.equal(r.mail.calls.length, 0);
@@ -156,8 +157,8 @@ test('ask mode: editing the draft changes the code; the old code is refused', as
   assert.notEqual((e.details as { approval_code: string }).approval_code, code);
   assert.equal(r.mail.calls.length, 0);
   for (const over of [{ to: ['other@x.test'] }, { cc: ['c@x.test'] }, { bcc: ['b@x.test'] }, { subject: 'Changed' }, { body_html: '<b>x</b>' }]) {
-    const before = approvalCode(await r.env.ok('email get', { id: d.id }));
-    const after = approvalCode(await r.env.ok('email update', { id: d.id, ...over }));
+    const before = approvalCode(await r.env.ok('email get', { id: d.id }), 'me@example.com');
+    const after = approvalCode(await r.env.ok('email update', { id: d.id, ...over }), 'me@example.com');
     assert.notEqual(before, after, JSON.stringify(over));
   }
 });
@@ -218,11 +219,12 @@ test('I9: suppressed recipient, do_not_email person, too many recipients, and da
     assert.deepEqual(await blockedWith(d.id), { reason: 'suppressed', addresses: ['bounced@x.test'] });
   }
 
-  const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test', do_not_email: true });
+  const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test' });
+  mutate(r.env, 'UPDATE people SET do_not_email = 1 WHERE id = ?', person.id); // a flag set outside the commands, so no suppression exists
   const dne = await draft(r, { to: ['ok@x.test'], bcc: ['DEE@x.test'] });
   assert.deepEqual(await blockedWith(dne.id), { reason: 'do_not_email', addresses: ['dee@x.test'] });
   await r.env.ok('person update', { id: person.id, do_not_email: false });
-  assert.ok((await send(r, dne.id)).ok, 'clearing do_not_email lifts that block');
+  assert.ok((await send(r, dne.id)).ok, 'with no suppression behind it, clearing the flag lifts that block');
 
   await r.env.ok('policy set', { key: 'email.max_recipients', value: 2 }, { reason: 'x', attestHuman: 'x' });
   const many = await draft(r, { to: ['a@x.test', 'b@x.test'], cc: ['c@x.test'] });
@@ -609,4 +611,184 @@ test('help for every email and suppression command describes each argument and h
   assert.equal(send.sends, true);
   assert.equal(send.requiresReason, true);
   assert.notEqual(send.sensitive, true);
+});
+
+// ---- review round 1 ----
+
+test('the approval code covers every field, including the account and the sending address', () => {
+  const base = { id: 'eml_1', account_id: 'acct_1', to: ['a@x.test'], cc: [] as string[], bcc: [] as string[], subject: 's', body_text: 'b', body_html: null as string | null };
+  const from = 'me@example.com';
+  const variants: Array<[string, string]> = [
+    ['base', approvalCode(base, from)],
+    ['id', approvalCode({ ...base, id: 'eml_2' }, from)],
+    ['account_id', approvalCode({ ...base, account_id: 'acct_2' }, from)],
+    ['no account', approvalCode({ ...base, account_id: null }, null)],
+    ['from', approvalCode(base, 'other@example.com')],
+    ['to', approvalCode({ ...base, to: ['b@x.test'] }, from)],
+    ['cc', approvalCode({ ...base, cc: ['a@x.test'] }, from)],
+    ['bcc', approvalCode({ ...base, bcc: ['a@x.test'] }, from)],
+    ['subject', approvalCode({ ...base, subject: 't' }, from)],
+    ['body_text', approvalCode({ ...base, body_text: 'c' }, from)],
+    ['body_html', approvalCode({ ...base, body_html: '<p>b</p>' }, from)],
+  ];
+  assert.equal(new Set(variants.map(([, code]) => code)).size, variants.length, JSON.stringify(variants));
+  assert.equal(approvalCode({ ...base }, from), variants[0]![1]);
+});
+
+test('ask mode: moving the draft to another account changes the code and the preview address', async (t) => {
+  const r = await rig(t, { mode: 'ask' });
+  const second = await addAccount(r.env, 'outlook', 'other@example.com');
+  const d = await draft(r);
+  const first = failure(await send(r, d.id)).details as { approval_code: string; preview: { from: string } };
+  assert.equal(first.preview.from, 'me@example.com');
+  await r.env.ok('email update', { id: d.id, account_id: second });
+  const e = failure(await send(r, d.id, { approval_code: first.approval_code }, ATTEST));
+  assert.equal(e.code, 'approval_required');
+  const next = e.details as { approval_code: string; preview: { from: string } };
+  assert.notEqual(next.approval_code, first.approval_code);
+  assert.equal(next.preview.from, 'other@example.com');
+  assert.equal(r.mail.calls.length, 0);
+});
+
+test('a subject refuses every control character on draft, update and record', async (t) => {
+  const r = await rig(t);
+  const d = await draft(r);
+  for (const ch of ['\t', '\u0000', '\u001b', '\u007f', '\u0085', '\u009f', '\r', '\n']) {
+    const subject = `a${ch}b`;
+    assert.equal(failure(await r.env.run('email draft', { to: ['a@x.test'], subject, body_text: 'b' })).code, 'validation', JSON.stringify(subject));
+    assert.equal(failure(await r.env.run('email update', { id: d.id, subject })).code, 'validation', JSON.stringify(subject));
+    assert.equal(failure(await r.env.run('email record', { to: ['a@x.test'], subject, body_text: 'b' })).code, 'validation', JSON.stringify(subject));
+  }
+  assert.equal((await draft(r, { subject: 'Grüße 🎉 Zoë' })).status, 'draft');
+});
+
+test('the gateway time limit is the configured value, but never more than half the stale-claim window', () => {
+  const limit = (value: string | undefined): number => sendTimeoutMs(createRuntime(value === undefined ? {} : { ACRM_SEND_TIMEOUT_MS: value }));
+  assert.equal(limit(undefined), 60_000);
+  assert.equal(limit('5'), 5);
+  assert.equal(limit('60000'), 60_000);
+  assert.equal(limit('60001'), 60_000);
+  assert.equal(limit('10000000'), 60_000);
+  for (const bad of ['abc', '0', '-5', '']) assert.equal(limit(bad), 60_000, bad);
+});
+
+/** A gateway the test answers by hand, so a send can be held between its two stages. */
+function heldMail() {
+  const pending: Array<{ msg: OutboundMessage; answer(result: SendResult): void }> = [];
+  const mail: MailGateway & { calls: OutboundMessage[] } = {
+    calls: [],
+    deliver: (_rt, _account, msg) => new Promise<SendResult>((answer) => { mail.calls.push(msg); pending.push({ msg, answer }); }),
+  };
+  const called = async (n: number): Promise<void> => { while (pending.length < n) await new Promise((done) => setTimeout(done, 2)); };
+  return { mail, pending, called };
+}
+const SENT_ANSWER: SendResult = { kind: 'sent', providerMessageId: 'gm_late', threadId: 'gt_late' };
+
+test('a late sent answer after resolve failed is kept: the email ends sent with one activity, and the gateway was called once', async (t) => {
+  const held = heldMail();
+  const r = await rig(t, { mail: held.mail as ReturnType<typeof fakeMail> });
+  const person = await r.env.ok('person add', { name: 'Ada', email: 'ada@example.com' });
+  const d = await draft(r);
+  const first = send(r, d.id);
+  await held.called(1);
+  r.env.clock.advance(121_000);
+  assert.equal((await r.env.ok('email get', { id: d.id })).status, 'unknown');
+  assert.equal((await r.env.ok('email resolve', { id: d.id, outcome: 'failed' }, ATTEST)).status, 'failed');
+  held.pending[0]!.answer(SENT_ANSWER);
+  const done = await first;
+  assert.ok(done.ok, JSON.stringify(done));
+  const got = await r.env.ok('email get', { id: d.id });
+  assert.equal(got.status, 'sent');
+  assert.equal(got.provider_message_id, 'gm_late');
+  assert.equal(got.sent_via, 'gmail');
+  assert.equal(got.error, null);
+  const acts = rows(r.env, 'SELECT person_id FROM activities WHERE email_id = ?', d.id);
+  assert.deepEqual(acts.map((a) => a.person_id), [person.id]);
+  assert.equal(held.mail.calls.length, 1);
+  assert.equal(failure(await send(r, d.id)).code, 'conflict', 'a sent email is not sendable');
+});
+
+test('a late sent answer after resolve sent adds provider ids and no second activity', async (t) => {
+  const held = heldMail();
+  const r = await rig(t, { mail: held.mail as ReturnType<typeof fakeMail> });
+  await r.env.ok('person add', { name: 'Ada', email: 'ada@example.com' });
+  const d = await draft(r);
+  const first = send(r, d.id);
+  await held.called(1);
+  r.env.clock.advance(121_000);
+  await r.env.ok('email resolve', { id: d.id, outcome: 'sent' }, ATTEST);
+  held.pending[0]!.answer(SENT_ANSWER);
+  assert.ok((await first).ok);
+  assert.equal((await r.env.ok('email get', { id: d.id })).provider_message_id, 'gm_late');
+  assert.equal(rows(r.env, 'SELECT COUNT(*) AS n FROM activities WHERE email_id = ?', d.id)[0].n, 1);
+});
+
+test('a late sent answer when a newer attempt is already claimed leaves the row alone and reports the conflict', async (t) => {
+  const held = heldMail();
+  const r = await rig(t, { mail: held.mail as ReturnType<typeof fakeMail> });
+  await r.env.ok('person add', { name: 'Ada', email: 'ada@example.com' });
+  const d = await draft(r);
+  const first = send(r, d.id);
+  await held.called(1);
+  r.env.clock.advance(121_000);
+  await r.env.ok('email resolve', { id: d.id, outcome: 'failed' }, ATTEST);
+  const second = send(r, d.id);
+  await held.called(2);
+  const before = rows(r.env, 'SELECT * FROM emails WHERE id = ?', d.id)[0];
+  assert.equal(before.attempt_count, 2);
+  held.pending[0]!.answer(SENT_ANSWER);
+  const lost = await first;
+  const e = failure(lost);
+  assert.equal(e.code, 'conflict');
+  assert.deepEqual(rows(r.env, 'SELECT * FROM emails WHERE id = ?', d.id)[0], before, 'the row is as the newer attempt left it');
+  assert.equal(rows(r.env, 'SELECT COUNT(*) AS n FROM activities')[0].n, 0);
+  assert.deepEqual(JSON.parse(rows(r.env, 'SELECT result_summary FROM audit_op WHERE id = ?', (lost as { op: string }).op)[0].result_summary), { provider_result: 'sent' });
+  held.pending[1]!.answer(SENT_ANSWER);
+  assert.ok((await second).ok);
+  assert.equal(rows(r.env, 'SELECT COUNT(*) AS n FROM activities')[0].n, 1);
+});
+
+test('reverting the claim op of a send that is between its stages is not_revertible and leaves the row unchanged', async (t) => {
+  const held = heldMail();
+  const r = await rig(t, { mail: held.mail as ReturnType<typeof fakeMail> });
+  const d = await draft(r);
+  const inFlight = send(r, d.id);
+  await held.called(1);
+  const claim = rows(r.env, "SELECT id FROM audit_op WHERE command = 'email send' AND parent_op IS NULL")[0].id as string;
+  const before = rows(r.env, 'SELECT * FROM emails WHERE id = ?', d.id)[0];
+  assert.equal(before.status, 'sending');
+  assert.equal(failure(await r.env.run('audit revert', { op: claim }, { reason: 'undo' })).code, 'not_revertible');
+  assert.deepEqual(rows(r.env, 'SELECT * FROM emails WHERE id = ?', d.id)[0], before);
+  held.pending[0]!.answer(SENT_ANSWER);
+  assert.ok((await inFlight).ok);
+});
+
+test('do_not_email puts the address on the suppression list; clearing the flag does not lift it; only suppression remove does', async (t) => {
+  const r = await rig(t);
+  const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test', do_not_email: true });
+  assert.deepEqual(rows(r.env, 'SELECT id, reason FROM suppressions'), [{ id: 'dee@x.test', reason: `do_not_email:${person.id}` }]);
+  const d = await draft(r, { to: ['dee@x.test'] });
+  const blocked = failure(await send(r, d.id));
+  assert.deepEqual(blocked.details, { reason: 'suppressed', addresses: ['dee@x.test'] });
+  assert.match(blocked.hint, /acrm suppression remove dee@x\.test/);
+  assert.match(blocked.hint, /attest-human/);
+  await r.env.ok('person update', { id: person.id, do_not_email: false });
+  assert.equal(failure(await send(r, d.id)).code, 'policy_blocked', 'clearing the flag leaves the suppression');
+  await r.env.ok('suppression remove', { address: 'dee@x.test' }, ATTEST);
+  assert.ok((await send(r, d.id)).ok);
+});
+
+test('the do_not_email block names the next command', async (t) => {
+  const r = await rig(t);
+  const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test' });
+  mutate(r.env, 'UPDATE people SET do_not_email = 1 WHERE id = ?', person.id);
+  const d = await draft(r, { to: ['dee@x.test'] });
+  const e = failure(await send(r, d.id));
+  assert.equal((e.details as { reason: string }).reason, 'do_not_email');
+  assert.ok(e.hint.includes(`acrm person update ${person.id} --do-not-email false`), e.hint);
+});
+
+test('help for email send and email record says the activity needs a link', async (t) => {
+  const r = await rig(t);
+  for (const name of ['email send', 'email record']) assert.match(r.env.registry.get(name)!.summary, /activity.*only.*linked|only.*linked.*activity/i, name);
 });

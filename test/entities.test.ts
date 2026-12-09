@@ -366,3 +366,51 @@ test('a refused delete lists at most 50 references and reports the real count', 
   const d2 = failure(await env.run('company delete', { id: small.id })).details as { references: Row[]; count: number };
   assert.deepEqual([d2.count, d2.references.length], [1, 1]);
 });
+
+test('do_not_email puts the address on the suppression list in the same operation; clearing, changing the address and deleting the person leave it', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const added = await env.run('person add', { name: 'Dee', email: 'Dee@X.test', do_not_email: true });
+  assert.ok(added.ok);
+  const person = (added as { data: { id: string } }).data;
+  assert.deepEqual(raw(env, 'SELECT id, reason FROM suppressions'), [{ id: 'dee@x.test', reason: `do_not_email:${person.id}` }]);
+  assert.equal(raw(env, "SELECT COUNT(*) AS n FROM audit_change WHERE op_id = ? AND tbl = 'suppressions'", added.op!)[0]!.n, 1);
+
+  await env.ok('person update', { id: person.id, do_not_email: false });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 1, 'clearing the flag keeps the suppression');
+  await env.ok('person update', { id: person.id, do_not_email: true });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 1, 'setting it again adds nothing');
+  await env.ok('person update', { id: person.id, email: 'dee2@x.test' });
+  assert.deepEqual(raw(env, 'SELECT id FROM suppressions ORDER BY id').map((r) => r.id), ['dee2@x.test', 'dee@x.test'], 'the new address is suppressed too; the old one stays');
+  await env.ok('person update', { id: person.id, email: null });
+  await env.ok('person delete', { id: person.id });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 2, 'deleting the person keeps the addresses');
+
+  const up = await env.ok('person upsert', { email: 'eve@x.test', name: 'Eve', do_not_email: true });
+  assert.equal(up.created, true);
+  assert.ok(raw(env, 'SELECT id FROM suppressions').some((r) => r.id === 'eve@x.test'));
+  await env.ok('person add', { name: 'No address', do_not_email: true });
+  await env.ok('person add', { name: 'Fine', email: 'fine@x.test' });
+  assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 3);
+});
+
+test('an operation that put an address on the suppression list cannot be reverted, and the refusal changes nothing; other person ops still can', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const added = await env.run('person add', { name: 'Dee', email: 'dee@x.test', do_not_email: true });
+  const person = (added as { data: { id: string } }).data;
+  const plain = await env.run('person add', { name: 'Plain', email: 'plain@x.test' });
+  const flagged = await env.run('person update', { id: (plain as { data: { id: string } }).data.id, do_not_email: true });
+  const cleared = await env.run('person update', { id: person.id, do_not_email: false });
+  const before = snapshot(env);
+  for (const op of [added.op!, flagged.op!]) {
+    const err = failure(await env.run('audit revert', { op }, { reason: 'undo' }));
+    assert.equal(err.code, 'not_revertible');
+    assert.match(err.hint, /never-email list/);
+    assert.match(err.hint, /suppression remove (dee|plain)@x\.test/);
+  }
+  assert.equal(snapshot(env), before);
+  // the op that only cleared the flag put nothing on the list, so it reverts
+  assert.ok((await env.run('audit revert', { op: cleared.op! }, { reason: 'undo' })).ok);
+  assert.equal(raw(env, 'SELECT do_not_email AS d FROM people WHERE id = ?', person.id)[0]!.d, 1);
+});

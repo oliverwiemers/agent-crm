@@ -217,7 +217,7 @@ const head: CommandDef = {
 
 const revert: CommandDef = {
   name: 'audit revert', kind: 'write', role: 'admin', requiresReason: true, positional: ['op'],
-  summary: 'Undo one operation by applying its inverse as a new operation. Refused for: operations that needed a human attestation (policy set, agent update), agent register, email sends and other outside effects, failed operations, and any whose rows a later operation changed',
+  summary: 'Undo one operation by applying its inverse as a new operation. Refused for: operations that needed a human attestation (policy set, agent update), agent register, email sends and other outside effects, any operation that put an address on the never-email list, failed operations, and any whose rows a later operation changed',
   args: { type: 'object', required: ['op'], additionalProperties: false, properties: { op: opArg } },
   examples: ['acrm audit revert op_<id> --reason "deleted by mistake" --as me'],
   handler(ctx, args) {
@@ -227,7 +227,7 @@ const revert: CommandDef = {
       throw new AcrmError('not_revertible', `${def.name} cannot be reverted`,
         def.sensitive
           ? `${def.name} needed a human attestation, and a revert would bypass it; make the opposite change with the original command, \`acrm ${def.name}\`, with the person's approval (--attest-human)`
-          : `agents are never deleted, so a registration stays; make the opposite change with the original command (\`acrm agent update\` disables an agent), with the person's approval`);
+          : def.notRevertibleHint ?? `operations of ${def.name} stay as they happened; make the opposite change with a new command`);
     }
     const { reverted, rows } = revertOp(ctx.db, args.op, {
       schemaVersion: ctx.schemaVersion,

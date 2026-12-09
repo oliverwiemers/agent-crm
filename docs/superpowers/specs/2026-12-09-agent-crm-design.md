@@ -192,7 +192,7 @@ Tokens and pending sign-in state live in `secrets/`, never in the database, the 
 
 **At most once.** `draft -> sending` is committed, with its audit entry, before any network call. Then `sending -> sent` on success, `failed` on a definite failure (nothing was accepted; `email send` may be called again), or `unknown` on an ambiguous one (timeout or dropped connection after the request left). `unknown` is never retried automatically: `email resolve <id> --outcome sent|failed` needs the person to check their Sent folder. A crash mid-send leaves the stored status at `sending`; any command that reads an email whose `sending` claim is older than two minutes reports it as `unknown` without writing anything, and it is just as un-retryable. Only `email resolve` changes the stored status. A refresh token that stops working marks the account `needs_reauth`.
 
-**Also:** `email record` logs an email the agent sent with its own mail tool (`sent_via: external`, marked self-reported). `suppression add|remove|list`. `account list|disconnect`. A sent email creates an activity on the linked person, matched by recipient address.
+**Also:** `email record` logs an email the agent sent with its own mail tool (`sent_via: external`, marked self-reported). `suppression add|remove|list`. Marking a person `do_not_email` also puts their address on the suppression list. A suppression is lifted only by `suppression remove`, which needs the person's approval; no other command and no revert removes one. `account list|disconnect`. A sent email creates an activity on the linked person, matched by recipient address.
 
 **Command names.** Every command is one or two words, so email accounts and suppressions are their own groups (`account`, `suppression`). There is no separate retry command: `email send` on a `failed` email is the retry, so sending keeps a single spelling. There is no test-send command: `doctor --online` checks that each account's token still refreshes, without sending anything.
 
@@ -205,7 +205,7 @@ What the design does give:
 - Mistakes and well-meaning but wrong agents are caught: nothing changes without a log entry, sends need approval by default, limits cap the damage, everything in the CRM is revertible.
 - Partial tampering is detected by `audit verify`. A full rewrite is detected by comparing `audit head` with an anchor stored elsewhere.
 - The real human gate is the agent harness's own permission prompt on `acrm email send` (or the `acrm_send_email` MCP tool). The install guide tells agents not to allowlist it. For that gate to hold against ordinary use, a send has exactly one spelling: the group and verb are always the first two words after `acrm`, global flags are rejected before them, `--json` carries args only and never the command, and neither `batch` nor `acrm_run` will send. The skill tells agents to pass identity as `--as` after the verb and not as an environment prefix, so the command always starts with `acrm email send`. `docs/security.md` gives the exact rule to configure per harness, checked against that harness's documentation, and says what it does not stop (an agent deliberately wrapping the command in another shell).
-- Sensitive commands need `--attest-human "<the person's words>"`, recorded verbatim: sends in `ask` mode, `policy set`, role or send-mode changes on agents, connecting or disconnecting an email account, `email resolve`.
+- Sensitive commands need `--attest-human "<the person's words>"`, recorded verbatim: sends in `ask` mode, `policy set`, role or send-mode changes on agents, connecting or disconnecting an email account, `email resolve`, `suppression remove`.
 
 Roles: `reader` reads; `writer` also changes CRM data, drafts, and sends subject to the send mode; `admin` also manages agents, policy, email accounts, and reverts. The first agent registered by `setup` is admin; later ones default to writer.
 
@@ -233,6 +233,7 @@ Each is a named property test. Random command sequences are generated with fast-
 | I16 | Every command prints exactly one JSON object on stdout, on success and on failure |
 | I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb |
 | I18 | I1, I2, and I3 still hold across a schema migration that adds a column and rebuilds a table |
+| I19 | A suppression is removed only by `suppression remove` with an attestation |
 
 ## 11. Agent interface
 

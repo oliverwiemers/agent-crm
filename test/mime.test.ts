@@ -122,22 +122,32 @@ test('isValidAddress rejects CR, LF, commas, display names, and empty', () => {
   assert.match(addressProblem('a@bücher.test')!.hint, /punycode/);
 });
 
+const longTokens = fc.constantFrom('x'.repeat(70), 'y'.repeat(300), 'z'.repeat(998), 'ü'.repeat(500), '😀'.repeat(100));
 const subjects = fc.oneof(
   fc.string({ unit: 'grapheme', maxLength: 300 }),
-  fc.string({ unit: 'grapheme-ascii', maxLength: 300 }),
-  fc.array(fc.constantFrom('word', 'é', '🎉', ' ', '  ', '=?', '?=', 'x'.repeat(40), 'ü'.repeat(30), '😀'.repeat(12)), { maxLength: 40 }).map((a) => a.join('')),
+  fc.string({ unit: 'grapheme-ascii', maxLength: 998 }),
+  fc.array(fc.constantFrom('word', 'é', '🎉', ' ', '  ', '=?', '?=', 'x'.repeat(40), 'ü'.repeat(30), '😀'.repeat(12), ' tail'), { maxLength: 40 }).map((a) => a.join('')),
+  fc.array(fc.oneof(longTokens, fc.constantFrom('word', ' ', 'a b c')), { minLength: 1, maxLength: 6 }).map((a) => a.join(' ').slice(0, 998)),
 ).filter((s) => !hasLoneSurrogate(s) && !/[\r\n]/.test(s));
 
-test('property: any Unicode subject decodes back, encoded words stay within 75 characters, and no header line passes 78 apart from one unfoldable token', () => {
+test('a 998-character subject in one token goes through encoded words: every Subject line is at most 78 characters', () => {
+  for (const subject of ['x'.repeat(998), `${'a'.repeat(60)} ${'b'.repeat(70)}`, 'x'.repeat(70)]) {
+    const mime = buildMime({ ...MSG, subject });
+    const { headers, rawHeaders } = parse(mime);
+    for (const line of rawHeaders.split('\r\n')) assert.ok(line.length <= 78 || line.startsWith('To:') || line.startsWith('From:') || line.startsWith('Message-ID:'), `line of ${line.length}`);
+    for (const line of mime.split('\r\n')) assert.ok(line.length <= 998, `line of ${line.length}`);
+    assert.equal(decodeWords(headers.find((h) => h.startsWith('Subject: '))!.slice(9)), subject);
+  }
+});
+
+test('property: any Unicode subject up to 998 characters decodes back, encoded words stay within 75 characters, every Subject line is at most 78, and no message line passes 998', () => {
   fc.assert(fc.property(subjects, (subject) => {
-    const { headers, rawHeaders } = parse(buildMime({ ...MSG, subject }));
+    const mime = buildMime({ ...MSG, subject });
+    const { headers, rawHeaders } = parse(mime);
     const line = headers.find((h) => h.startsWith('Subject: '))!;
-    const value = line.slice('Subject: '.length);
-    // Unfolding removes only the CRLF, so a plain subject comes back byte for byte (leading and trailing blanks aside).
-    assert.equal(decodeWords(value), subject);
-    for (const physical of rawHeaders.split('\r\n')) {
-      const token = physical.replace(/^Subject: /, '').replace(/^ /, '');
-      assert.ok(physical.length <= 78 || !token.includes(' '), `line of ${physical.length}: ${physical}`);
-    }
+    assert.equal(decodeWords(line.slice('Subject: '.length)), subject);
+    const subjectLines = rawHeaders.split('\r\n').slice(rawHeaders.split('\r\n').findIndex((l) => l.startsWith('Subject:'))).filter((l, i) => i === 0 || /^[ \t]/.test(l));
+    for (const physical of subjectLines) assert.ok(physical.length <= 78, `Subject line of ${physical.length}: ${physical}`);
+    for (const physical of mime.split('\r\n')) assert.ok(physical.length <= 998, `message line of ${physical.length}`);
   }), { numRuns: RUNS * 5 });
 });

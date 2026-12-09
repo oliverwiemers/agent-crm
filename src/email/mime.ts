@@ -56,7 +56,7 @@ function addressHeader(name: string, addresses: string[]): string {
   return `${name}: ${addresses.join(',\r\n ')}`;
 }
 
-/** The Subject header. Plain printable ASCII is folded at its spaces; anything else (or text that could pass for an encoded word) becomes RFC 2047 B words that never split a character. */
+/** The Subject header. Plain printable ASCII is folded at its spaces when every line then fits in 78 characters; anything else (a token that does not fit, text that could pass for an encoded word) becomes RFC 2047 B words that never split a character. */
 function subjectHeader(subject: string): string {
   if (subject === '') return 'Subject: ';
   const lines: string[] = [];
@@ -67,7 +67,8 @@ function subjectHeader(subject: string): string {
       line += ` ${token}`;
     }
     lines.push(line);
-    return lines.join('\r\n');
+    if (lines.every((l) => l.length <= MAX_LINE)) return lines.join('\r\n');
+    lines.length = 0;
   }
   let chunk = '';
   let bytes = 0;

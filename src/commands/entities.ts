@@ -34,6 +34,8 @@ export interface EntitySpec {
   addExample: string; // flags for the `add` example, for example `--name "Ada Lovelace"`
   /** Runs before an insert (`existing` undefined) or update; returns the values to write. The place for defaults and cross-field rules. */
   beforeWrite?(ctx: HandlerCtx, existing: Row | undefined, values: Row): Row;
+  /** Runs in the same operation after an insert or update, with the row as stored. The place for effects on other tables. */
+  afterWrite?(ctx: HandlerCtx, row: Row): void;
   /** Filters beyond the equality filters, as list args. */
   extraFilters?: Record<string, ExtraFilter>;
 }
@@ -277,13 +279,17 @@ function toValues(ctx: HandlerCtx, spec: EntitySpec, args: Row, existing: Row | 
 
 export function createEntity(ctx: HandlerCtx, spec: EntitySpec, args: Row): Row {
   const values = spec.beforeWrite ? spec.beforeWrite(ctx, undefined, toValues(ctx, spec, args, undefined)) : toValues(ctx, spec, args, undefined);
-  return insertRow(ctx, spec.table, values);
+  const row = insertRow(ctx, spec.table, values);
+  spec.afterWrite?.(ctx, row);
+  return row;
 }
 
 export function updateEntity(ctx: HandlerCtx, spec: EntitySpec, id: string, args: Row): Row {
   const existing = requireRow(ctx.db, spec.table, id);
   const values = toValues(ctx, spec, args, existing);
-  return updateRow(ctx, spec.table, id, spec.beforeWrite ? spec.beforeWrite(ctx, existing, values) : values);
+  const row = updateRow(ctx, spec.table, id, spec.beforeWrite ? spec.beforeWrite(ctx, existing, values) : values);
+  spec.afterWrite?.(ctx, row);
+  return row;
 }
 
 function addProperties(spec: EntitySpec, nullable: boolean): Record<string, Schema> {

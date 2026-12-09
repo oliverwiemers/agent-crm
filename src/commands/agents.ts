@@ -24,6 +24,7 @@ const kindArg: Schema = { type: 'string', minLength: 1, maxLength: 100, descript
 
 const register: CommandDef = {
   name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin', revertible: false,
+  notRevertibleHint: 'agents are never deleted, so a registration stays; make the opposite change with the original command (`acrm agent update` disables an agent), with the person\'s approval',
   args: {
     type: 'object', required: ['name', 'kind'], additionalProperties: false,
     properties: { name: { type: 'string', pattern: AGENT_NAME_PATTERN }, kind: kindArg, role: { type: 'string', enum: ['reader', 'writer', 'admin'], default: 'writer' } },
