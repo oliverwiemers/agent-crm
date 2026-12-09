@@ -1,0 +1,290 @@
+# agent-crm: design
+
+Date: 2026-12-09. Status: approved by delegation (the owner asked Claude to make the calls).
+
+## 1. Intent
+
+A CRM that only AI agents operate. There is no UI of any kind. The owner uses it himself with his own agents and publishes it as open source so anyone can benefit. No monetization.
+
+What the owner asked for, in his words:
+
+- "an agent only crm without a ui"
+- "an audit log to check what each agent did"
+- "installed by agent by sharing the github repo with the agent and ask it to install it"
+- "connect to gmail or outlook to send mails for the user"
+- "make it great"
+
+Everything else in this document is Claude's call, made on the owner's behalf. The owner also asked that implementation not be done by the Fable model.
+
+## 2. Goals, non-goals, anti-goals
+
+### Goals
+
+1. **One-sentence install.** A person pastes the repo URL to a coding agent and says "install this". The agent finishes without asking the person anything, except for the email sign-in. Install is idempotent and verifies itself.
+2. **An audit log that can be trusted.** Every command is logged against the agent that ran it. Every row change is captured with before and after images. The log is append-only and hash-chained. The whole CRM state can be rebuilt from the log, and any logged operation can be reverted.
+3. **Email sent as the user** through Gmail or Outlook, with the narrowest permission each provider offers (send only, no inbox access), safe defaults, and never twice.
+4. **Built for agents.** JSON in and out, self-describing commands, errors that say what to do next, idempotent writes, compact output, tiny footprint in the agent's context.
+5. **Invariants are written down and attacked by tests** (section 10).
+
+### Non-goals for v1
+
+- Any UI, web page, or TUI.
+- Reading the inbox, syncing replies, attachments, templates, sequences, bulk campaigns, reply threading.
+- Hosting, multi-user accounts, syncing between machines.
+- Native Windows (WSL is fine).
+- Publishing to npm.
+- A shared OAuth app shipped in the repo, and generic SMTP. The code leaves room for both.
+
+### Anti-goals (these make it a failure even if it "works")
+
+- Data changes without a log entry.
+- An email goes out twice, or goes out without a record.
+- Install needs the person to do anything beyond the email sign-in.
+- The docs claim protection the design cannot give (section 9 is deliberately honest).
+- The tool bloats the agent's context with dozens of tool definitions.
+- Any telemetry or network call other than Google or Microsoft during email operations and `git pull` during `acrm update`.
+
+## 3. Constraints
+
+- Zero runtime dependencies. Node >= 22.18 and git are the only prerequisites. No `npm install`, no build step for users.
+- TypeScript run directly by Node (native type stripping), so only erasable syntax: no enums, no parameter properties, no namespaces; imports carry `.ts` extensions; `import type` for types.
+- Storage is Node's built-in `node:sqlite`.
+- macOS and Linux.
+- Everything is local to the user's machine.
+- Dev dependencies are allowed for contributors only: `typescript`, `@types/node`, `fast-check`.
+- The repo is not on GitHub yet. Nothing is pushed without the owner's go-ahead.
+
+Verified on this machine (Node 26.14, SQLite 3.54.1): FTS5 is available; a trigger that calls a per-connection function blocks every write made outside an operation, including writes from a second raw connection ("no such function"); an abort trigger makes a table append-only.
+
+## 4. Approaches considered
+
+**A. Local CLI with a thin MCP wrapper over one SQLite file (chosen).** One command registry drives both the CLI and the MCP server. Agents with a shell use the CLI; chat apps without a shell use MCP. Nothing runs in the background. Trade-off: each user registers their own Google or Microsoft app for email, about ten minutes once.
+
+**B. MCP server only, one tool per operation.** Works in chat apps, but 40+ tool definitions load into every conversation, it cannot be scripted from a shell, and the owner's own rules prefer CLIs over MCPs. Rejected.
+
+**C. Hosted service with a verified OAuth app.** Email sign-in would be one click. But it needs hosting, accounts, running costs, and Google's review, and people's customer data would sit on someone else's server. It contradicts "no monetization" and "anyone can benefit". Rejected.
+
+**D. Plain files in a git repo, with git history as the audit log.** Agents are good with files and it needs no tooling. But an agent can edit a file without committing, nothing enforces integrity, concurrent agents conflict, and sending email still needs a tool. The audit log is the product, so it cannot be optional. Rejected.
+
+Chosen: **A**, because it is the only one where the audit log is enforced by the storage layer and install stays a clone plus one command.
+
+## 5. Shape of the system
+
+Name: **agent-crm**. Command: `acrm`. Home directory: `~/.agent-crm` (override with `ACRM_HOME`), containing `app/` (the git clone), `crm.db`, `secrets/` (mode 0700, files 0600), `backups/`.
+
+```
+bin/acrm            POSIX sh launcher: resolves its real path, runs node with
+                    --disable-warning=ExperimentalWarning on src/cli.ts
+src/cli.ts          argv -> registry -> one JSON object on stdout
+src/mcp.ts          stdio JSON-RPC server, three tools
+src/registry.ts     every command: name, description, JSON Schema for args,
+                    role needed, flags (read/write, sensitive, sends), handler
+src/core/           db (open, pragmas, functions, migrations), schema and
+                    generated triggers, pipeline, audit (chain, verify, replay,
+                    revert), ids, clock, errors, canonical JSON
+src/commands/       people, companies, deals, activities, tasks, search, email,
+                    agents, policy, audit, system
+src/email/          mime, gmail, outlook, oauth, secrets
+skill/SKILL.md      usage instructions for agents (template with the agent name)
+INSTALL.md          the runbook an installing agent follows
+docs/               email-gmail.md, email-outlook.md, security.md
+test/               unit, property, end-to-end
+```
+
+**One registry, two front ends.** The CLI parser, the MCP tool list, `acrm help`, and the docs are all generated from `registry.ts`. A command cannot exist in one front end and not the other.
+
+**One pipeline.** Every command, read or write, goes through `execute(command, args, actor)`: identify the agent, check its role, validate args against the schema, open a `BEGIN IMMEDIATE` transaction, run the handler, write the audit entry, commit. No handler touches the database outside the pipeline.
+
+**Staged commands never hold the write lock across the network.** Commands that talk to the network (`email send`, `email retry`, `email account connect`, `email account test`, `update`) are declared `staged` in the registry. They run as a first operation that commits on its own (the claim or the start), then the network call with no transaction open, then a second operation that commits the result with `parent_op` pointing at the first. Both operations belong to the calling agent. If the process dies in between, there is no result operation, and the state left by the first one is what later commands see.
+
+**No daemon.** Each CLI call and each MCP server is its own process. SQLite in WAL mode with `busy_timeout=5000`, `foreign_keys=ON`, `synchronous=FULL` handles several agents at once.
+
+## 6. Data
+
+IDs are a type prefix plus 12 Crockford base32 characters of randomness: `per_`, `com_`, `deal_`, `act_`, `tsk_`, `eml_`, `acct_`, `agt_`, `op_`. Timestamps are ISO-8601 UTC with milliseconds. The clock and the ID source are injectable for tests.
+
+| Table | Holds |
+|---|---|
+| `people` | name, email (unique, case-insensitive, nullable), phone, title, company, tags (JSON array), custom (JSON object), do_not_email |
+| `companies` | name, domain (unique, case-insensitive, nullable), tags, custom |
+| `deals` | title, company, person, stage, amount, currency, expected_close, closed_at, tags, custom |
+| `activities` | kind (note, call, meeting, email, other), body, occurred_at, links to person, company, deal (at least one), optional link to an email |
+| `tasks` | title, body, due_at, status (open, done, cancelled), links, assigned agent, completed_at |
+| `emails` | the outbox: account, to, cc, bcc, subject, body_text, body_html, status, links, provider ids, our Message-ID, error, attempt_count, sent_at, sent_via, created_by_agent |
+| `email_accounts` | provider (gmail, outlook), address, client_id, tenant, is_default, status (connected, needs_reauth). Tokens are never in the database |
+| `suppressions` | addresses that must never be emailed, with a reason |
+| `agents` | name (unique), kind, role (admin, writer, reader), email_send override, disabled. A seeded `system` agent runs setup and migrations |
+| `policy` | key and JSON value: `email.send_mode`, `email.daily_cap`, `email.max_recipients`, `deals.stages`, `deals.default_currency` |
+| `idempotency` | key, agent, command, args hash, stored result |
+| `audit_op`, `audit_change` | the chained log (section 7) |
+| `access_log` | successful reads, unchained and pruned (section 7) |
+| `search_index` | FTS5 over names, emails, titles, bodies. Derived data, not audited |
+
+Rules that keep the log complete:
+
+- Deletes are hard deletes. They are safe because the before image is in the log and `audit revert` can bring the row back.
+- Deleting a record that others point at is refused with `conflict`, listing what points at it. With `--force`, the same operation clears the link on records that can live without it and deletes activities that would be left with no link at all. Outbox emails are never deleted this way; their link is cleared. One revert restores everything.
+- Agents and email accounts are never deleted, because the log refers to them. Agents are disabled; accounts are disconnected (tokens removed, row kept).
+- No `INSERT OR REPLACE` and no cascading foreign-key actions anywhere, because both can change rows without firing triggers. Handlers clean up references with explicit statements inside the same operation. Foreign keys stay as a `RESTRICT` safety net.
+- Default deal stages: lead, qualified, proposal, negotiation, won, lost. `won` and `lost` always exist and set `closed_at`.
+- Migrations are forward-only, keyed on `PRAGMA user_version`. Before migrating an existing database, a consistent copy goes to `backups/`.
+- A migration is an ordered list of steps of two kinds. A `schema` step is DDL only and must not change what any row contains. A `data` step is ordinary INSERT, UPDATE, and DELETE statements run with the audit triggers active, so its row changes are captured like any other. Dropping or rebuilding a table means emptying it in a `data` step first. After each `schema` step, all generated audit and search triggers are dropped and regenerated from the live schema, so they cannot drift from the columns.
+- Each migration is logged as a `system` operation (`system.migrate`, with the from and to versions), and every operation records the schema version it ran under. Replay re-runs a migration's `schema` steps when it reaches that operation and takes row changes from the log. `audit revert` refuses an operation made under an older schema version.
+- v1 ships one migration. The tests carry a synthetic second one (an added column and a table rebuild) to prove the invariants hold across a schema change.
+
+## 7. The audit log
+
+Two tables.
+
+`audit_op`, one row per command invocation: `seq` (gapless integer), `id`, `ts`, `agent_id`, `agent_name` (copied, so it survives renames), `session`, `interface` (cli, mcp, system), `command`, `args` (secrets redacted), `reason`, `attest_human`, `ok`, `error_code`, `result_summary`, `parent_op`, `evidence`, `change_count`, `prev_hash`, `hash`.
+
+`audit_change`, one row per changed row: `op_id`, `tbl`, `row_id`, `kind` (insert, update, delete), `before`, `after` (full JSON images).
+
+How it works:
+
+- **Capture is done by the database.** For every audited table, three generated triggers write the row images into `audit_change`, tagged with `acrm_op()`. That function is registered per connection by the pipeline and throws when no operation is active. So a write that does not go through the pipeline fails, from any connection.
+- **Append-only.** Triggers abort any UPDATE or DELETE on the two audit tables.
+- **Hash chain.** At the end of an operation the pipeline inserts the `audit_op` row with `hash = sha256(prev_hash + canonical_json(op fields + its ordered changes))`. The previous hash is read under the write lock.
+- **Every write, failure, and refusal is in the chain, forever.** That includes bad args, permission denied, policy blocks, and calls with no identity. A failed write rolls back, then its op row is written in a second small transaction. The chain is never pruned or archived in v1.
+- **Reads are logged separately.** A successful read goes to `access_log` (agent, command, args, result summary, evidence, time), which is not part of the chain, is written without forcing a disk sync, and is pruned after `audit.read_retention_days` (default 90). This keeps the chain small and keeps reads from queueing behind the write lock. `audit log --include-reads` merges both by time.
+- `help`, `version`, and `doctor` are the only unlogged commands, because they must work with no database.
+- **Claimed and observed identity.** The agent states who it is (`--as` or `ACRM_AGENT`; unknown names are refused). The op also records what was observed: pid, parent process, cwd, hostname, harness hints from the environment, the MCP client's name and version, the acrm version.
+- **Why.** `--reason` is optional on most commands and required on email sends, reverts, and policy changes.
+- **Secrets.** Args marked `secret` in the registry are stored as `[redacted]`.
+
+Reading the log, all as JSON with a `--format text` option for a person at a terminal:
+
+- `audit log` with filters for agent, time, command, entity, and whether to include reads
+- `audit show <op>` with the row diffs
+- `audit history <entity id>`: every change to one record, who and why
+- `audit verify`: recomputes the chain, checks `seq` has no gaps, checks every change belongs to an op
+- `audit head`: the latest hash, which a person can store elsewhere as an anchor
+- `audit revert <op>`: applies the inverse changes in reverse order, only if every touched row still equals the op's after image; otherwise it refuses and changes nothing. A revert is a new op and never rewrites history. Ops with outside effects (email sends) cannot be reverted.
+
+## 8. Email
+
+**Providers.** Gmail and Outlook, each behind `send(account, message) -> provider ids`. The interface leaves room for SMTP later.
+
+**Bring your own app.** Each user registers their own OAuth app once, guided by `docs/email-gmail.md` or `docs/email-outlook.md`, which are written for the agent to walk the person through. Config has empty slots for built-in client IDs so a maintainer can ship verified ones later.
+
+- Gmail: Desktop-type OAuth client, loopback redirect on `127.0.0.1` with PKCE, scopes `gmail.send` plus `openid email` to learn the address. Send with `users.messages.send` and a raw MIME message. The guide must cover the trap that an app left in "Testing" loses its refresh token after seven days.
+- Outlook: device code flow, scopes `Mail.Send offline_access User.Read`, send with Graph `POST /me/sendMail`.
+- Builders must check the current Google and Microsoft documentation for endpoints, scopes, and console steps instead of relying on memory.
+
+**Connecting takes two calls**, each returning one JSON object, so it works the same from a shell, over MCP, and on a headless machine.
+
+1. `acrm email account connect gmail|outlook --client-id ...` returns at once with `status: "pending"`, the URL to open (and for Outlook the code to type), when it expires, and the exact next command. For Gmail it also opens the browser when it can and starts a short-lived detached helper that listens on the loopback port for up to ten minutes, exchanges the code when the redirect arrives, and records the account through the pipeline as the same agent.
+2. `acrm email account connect --finish` waits up to a minute and returns `connected` or `pending` (call again). For Outlook this call does the device-code polling. On a headless machine the Gmail redirect lands on a dead page; the person copies that address and the agent passes it with `--finish --redirect-url '<pasted>'`.
+
+Tokens and pending sign-in state live in `secrets/`, never in the database, the log, stdout, or exports.
+
+**Message ids.** The record of an email is our own row and our own generated `Message-ID`, stored at claim time. Gmail returns an id and thread id, which are stored. Outlook's `sendMail` returns `202` with no body, so its provider id stays empty; nothing in the design depends on it.
+
+**Sending is one command.** `acrm email send <id>` is the only thing that sends. Drafting is separate and free: `email draft`, `update`, `get`, `list`, `delete`. `acrm batch` refuses to include a send. This lets a person gate that one command in their agent's permission settings and allow everything else.
+
+**Send modes.** `email.send_mode`, with a per-agent override:
+
+- `ask` (the default): `email send` refuses with `approval_required`, returning the full preview and an `approval_code` derived from the exact content. The agent shows the person the email. On a yes it calls `email send <id> --approval-code <code> --attest-human "<what the person said>"`. Any edit changes the code.
+- `auto`: sends within the limits.
+- `off`: never sends.
+
+**Checks at send time**, inside the claiming transaction: account connected; recipients within `email.max_recipients` (default 5); rolling 24-hour count within `email.daily_cap` (default 25); no recipient suppressed or marked do_not_email; role allows it.
+
+**At most once.** `draft -> sending` is committed, with its audit entry, before any network call. Then `sending -> sent` on success, `failed` on a definite failure (nothing was accepted; `email retry` is allowed), or `unknown` on an ambiguous one (timeout or dropped connection after the request left). `unknown` is never retried automatically: `email resolve <id> --outcome sent|failed` needs the person to check their Sent folder. A crash mid-send leaves the stored status at `sending`; any command that reads an email whose `sending` claim is older than two minutes reports it as `unknown` without writing anything, and it is just as un-retryable. Only `email resolve` changes the stored status. A refresh token that stops working marks the account `needs_reauth`.
+
+**Also:** `email record` logs an email the agent sent with its own mail tool (`sent_via: external`, marked self-reported). `email suppress add|remove|list`. `email account list|disconnect|test`. A sent email creates an activity on the linked person, matched by recipient address.
+
+## 9. Trust model, stated honestly
+
+Every agent on the machine runs as the user. A hostile process with file access could read the tokens, or rewrite the whole database including the chain. Nothing local can prevent that, and `docs/security.md` says so.
+
+What the design does give:
+
+- Mistakes and well-meaning but wrong agents are caught: nothing changes without a log entry, sends need approval by default, limits cap the damage, everything in the CRM is revertible.
+- Partial tampering is detected by `audit verify`. A full rewrite is detected by comparing `audit head` with an anchor stored elsewhere.
+- The real human gate is the agent harness's own permission prompt on `acrm email send` (or the `acrm_send_email` MCP tool). The install guide tells agents not to allowlist it. For that gate to hold against ordinary use, a send has exactly one spelling: the group and verb are always the first two words after `acrm`, global flags are rejected before them, `--json` carries args only and never the command, and neither `batch` nor `acrm_run` will send. The skill tells agents to pass identity as `--as` after the verb and not as an environment prefix, so the command always starts with `acrm email send`. `docs/security.md` gives the exact rule to configure per harness, checked against that harness's documentation, and says what it does not stop (an agent deliberately wrapping the command in another shell).
+- Sensitive commands need `--attest-human "<the person's words>"`, recorded verbatim: sends in `ask` mode, `policy set`, role or send-mode changes on agents, connecting or disconnecting an email account, `email resolve`.
+
+Roles: `reader` reads; `writer` also changes CRM data, drafts, and sends subject to the send mode; `admin` also manages agents, policy, email accounts, and reverts. The first agent registered by `setup` is admin; later ones default to writer.
+
+## 10. Invariants
+
+Each is a named property test. Random command sequences are generated with fast-check; mail providers and the clock are fakes.
+
+| # | Invariant |
+|---|---|
+| I1 | Every row change in an audited table has exactly one `audit_change` row tied to an existing `audit_op` |
+| I2 | Replaying `audit_change` from an empty database reproduces every audited table exactly |
+| I3 | `audit verify` passes after any command sequence, including several processes writing at once; changing, deleting, or reordering any audit row makes it fail |
+| I4 | UPDATE and DELETE on audit tables fail from any connection |
+| I5 | Direct writes to audited tables outside the pipeline fail |
+| I6 | Every op has a registered agent or is a logged refusal; observed evidence is always present |
+| I7 | Under any interleaving of sends, retries, crashes, and provider faults, the provider accepts each email at most once |
+| I8 | Every provider call is preceded by a committed `sending` claim |
+| I9 | No send when suppressed, do_not_email, over a limit, mode `off`, or mode `ask` without the approval code for the exact current content |
+| I10 | `revert` restores the pre-op rows exactly or refuses and changes nothing |
+| I11 | Same idempotency key and args returns the stored result and runs once; same key with different args is a conflict |
+| I12 | CLI and MCP give the same result for the same command and args; every command is reachable from both, except that MCP `acrm_run` cannot send |
+| I13 | No two people share an email; no two companies share a domain |
+| I14 | Token and secret values never appear in the database, stdout, the log, or exports |
+| I15 | Running `setup` twice changes nothing the second time |
+| I16 | Every command prints exactly one JSON object on stdout, on success and on failure |
+| I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb |
+| I18 | I1, I2, and I3 still hold across a schema migration that adds a column and rebuilds a table |
+
+## 11. Agent interface
+
+**CLI.** `acrm <group> <verb> [id] [--flag value]`. The group and verb come first, always; a flag before them is a usage error. `--json '<object>'` or `--json -` (stdin) passes all args at once, which avoids shell quoting for email bodies; it cannot name the command. Global flags, after the verb: `--as`, `--reason`, `--session`, `--idempotency-key`, `--attest-human`, `--fields`, `--limit`, `--cursor`, `--pretty`.
+
+Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":false,"error":{"code","message","hint","details"},"op":"op_..."}`. Exit codes: 0 ok, 1 internal, 2 usage or validation, 3 not found, 4 denied or approval needed, 5 conflict. Every error has a `hint` that names the next command to run.
+
+**Commands.**
+
+- System: `setup`, `doctor`, `help`, `version`, `update`, `export` (JSONL of everything except secrets), `batch` (JSONL of commands on stdin, one transaction, all or nothing), `brief`, `context <id>`, `search <query>`
+- `agent register|list|show|update|whoami`
+- `person`, `company`, `deal`, `activity`, `task`: `add|get|list|update|delete`, generated from one field spec per entity. Plus `person upsert` (by email), `company upsert` (by domain), `deal move`, `task done`
+- `email ...` as in section 8
+- `policy get|set`
+- `audit ...` as in section 7
+
+`brief` is the call an agent makes at the start of a session: tasks overdue and due today, deals by stage with totals, deals with no activity in 14 days, emails that are draft, failed, or unknown, and what other agents did in the last 24 hours.
+
+`context <id>` returns one record with everything linked to it: related records, recent activities and emails, open tasks.
+
+`search` uses FTS5 and falls back to a LIKE scan when FTS5 is missing; `doctor` reports which.
+
+**MCP.** `acrm mcp` speaks JSON-RPC over stdio (hand-written; `initialize`, `ping`, `tools/list`, `tools/call`) and exposes three tools:
+
+- `acrm_help`: the command list, or one command's schema
+- `acrm_run`: any command except a send
+- `acrm_send_email`: the only tool that can send, annotated as having outside effects
+
+Identity comes from `ACRM_AGENT` in the server's env; the client name and version from `initialize` go into the evidence.
+
+## 12. Install
+
+`INSTALL.md` is written for an agent: numbered steps, each with the exact command and how to check it worked.
+
+1. Check `node --version` is at least 22.18 and git exists. If not, tell the person and offer to install Node with their permission.
+2. Clone the repo to `~/.agent-crm/app`, or `git pull --ff-only` if it is already there.
+3. Run `~/.agent-crm/app/bin/acrm setup --agent-name <name> --harness <kind>`. It creates the home directory and database, registers the agent, links `acrm` into `~/.local/bin` without overwriting anything foreign, renders the skill file, and prints what it did and what is next. It never edits shell startup files.
+4. Run `~/.agent-crm/app/bin/acrm doctor` and expect every check to pass. The runbook and the rendered skill always use the absolute launcher path, so nothing depends on PATH. Whether `acrm` is on PATH is an informational check with a one-line fix the agent can offer the person.
+5. Make future sessions aware of acrm. `setup` writes the skill file itself for harnesses whose location the builders have verified and whose config directory exists. In every case it also returns the rendered instructions and an MCP config snippet, so the agent can store them in its own memory.
+6. Ask the person whether they want Gmail or Outlook connected now, and follow the matching guide.
+7. Tell the person what was installed, that sending asks for approval by default, and how to ask "what did the agents do?".
+
+`doctor` returns `{ok, checks:[{name, ok, detail, fix}]}`: Node version, SQLite features, home permissions, schema version, chain verification, whether `acrm` is on PATH, email account status (no network unless `--online`).
+
+`README.md` is for people: what it is, the sentence to paste to an agent, what it does, the trust model in plain words. Also `LICENSE` (MIT), `SECURITY.md`, a short `CONTRIBUTING.md`, and a GitHub Actions workflow running the tests on Node 22, 24, and 26 on Linux and macOS.
+
+## 13. Done means
+
+- All tests pass, including every invariant in section 10.
+- `tsc --noEmit` is clean.
+- A fresh, small-model agent given only the repo and "install this" completes the install in a sandboxed home with `doctor` green and no help.
+- An end-to-end script drives a realistic session through the CLI and through MCP against fake providers, then `audit verify` and replay both pass.
+- Known gap: sending against real Gmail and Outlook cannot be verified during the build, because it needs the owner's OAuth app and sign-in. Requests are tested against the documented shapes; the owner's first real send is the live check.
+
+## 14. Left to the builders
+
+Exact flag names and help text, DDL details, file layout inside `src/`, the table of harness skill locations (only ones verified against that harness's docs), the wording of hints, the text output format, and anything this document does not pin down. When a choice would change something a person or agent sees, prefer the option that is easier for an agent to use correctly on the first try.
