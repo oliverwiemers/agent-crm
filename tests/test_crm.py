@@ -172,6 +172,7 @@ class CrmCliTest(unittest.TestCase):
                 "contacts": len(seed["contacts"]),
                 "notes": len(seed["notes"]),
                 "followups": len(seed["followups"]),
+                "tiers": len(seed["tiers"]),
                 "audit_entries": 0,
             },
         )
@@ -489,6 +490,7 @@ class CrmCliTest(unittest.TestCase):
                 "contacts": len(seed["contacts"]),
                 "notes": len(seed["notes"]),
                 "followups": len(seed["followups"]),
+                "tiers": len(seed["tiers"]),
                 "audit_entries": 1,
                 "audit_id": 1,
             },
@@ -510,6 +512,7 @@ class CrmCliTest(unittest.TestCase):
                 "contacts": len(seed["contacts"]),
                 "notes": len(seed["notes"]),
                 "followups": len(seed["followups"]),
+                "tiers": len(seed["tiers"]),
             },
         )
 
@@ -1189,7 +1192,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res["mode"], "demo")
         self.assertEqual(res["data"]["kind"], "current")
         self.assertEqual(res["data"]["mode"], "demo")
-        self.assertEqual(res["data"]["schema_version"], 3)
+        self.assertEqual(res["data"]["schema_version"], 4)
         self.assertIsInstance(res["data"]["db_id"], str)
         self.assertRegex(res["data"]["db_id"], r"^[0-9a-f]{32}$")
         self.assertEqual(res["data"]["head_hash"], crm_mod.genesis_hash(res["data"]["db_id"], "demo"))
@@ -1332,7 +1335,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
         self.assertEqual(st_after["data"]["mode"], "demo")
-        self.assertEqual(st_after["data"]["schema_version"], 3)
+        self.assertEqual(st_after["data"]["schema_version"], 4)
         self.assertTrue(st_after["data"]["db_id"])
         self.assertRegex(st_after["data"]["head_hash"], r"^[0-9a-f]{64}$")
 
@@ -1396,7 +1399,7 @@ class CrmCliTest(unittest.TestCase):
                 orig_row,
             )
             # schema_version update is permitted for future migrations.
-            conn.execute("UPDATE crm_meta SET schema_version = 4")
+            conn.execute("UPDATE crm_meta SET schema_version = 5")
             conn.commit()
         finally:
             conn.close()
@@ -1552,7 +1555,7 @@ class CrmCliTest(unittest.TestCase):
             "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
         )
         conn.execute(
-            f"INSERT INTO crm_meta VALUES (1, 3, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z', '{'0' * 64}')"
+            f"INSERT INTO crm_meta VALUES (1, 4, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z', '{'0' * 64}')"
         )
         conn.commit()
         conn.close()
@@ -1675,7 +1678,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
         self.assertEqual(st_after["data"]["mode"], "demo")
-        self.assertEqual(st_after["data"]["schema_version"], 3)
+        self.assertEqual(st_after["data"]["schema_version"], 4)
         self.assertEqual(st_after["data"]["db_id"], orig_db_id)
         self.assertEqual(st_after["data"]["contacts"], orig_contacts)
 
@@ -1714,7 +1717,7 @@ class CrmCliTest(unittest.TestCase):
     def test_r2_v2_older_schema_demo_and_real(self) -> None:
         seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
 
-        # Demo v2 -> older, db_error with reset hint, status reports head_hash=null, reset rebuilds to v3.
+        # Demo v2 -> older, db_error with reset hint, status reports head_hash=null, reset rebuilds to v4.
         demo_v2 = os.path.join(self.tmpdir.name, "older_demo_v2.db")
         self._create_v2_db_with_mode(demo_v2, "demo", db_id="d" * 32)
         before_demo = Path(demo_v2).read_bytes()
@@ -1746,7 +1749,7 @@ class CrmCliTest(unittest.TestCase):
         code, st_after, _ = self.run_crm("status", db_path=demo_v2)
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
-        self.assertEqual(st_after["data"]["schema_version"], 3)
+        self.assertEqual(st_after["data"]["schema_version"], 4)
         self.assertNotEqual(st_after["data"]["db_id"], "d" * 32)
         self.assertRegex(st_after["data"]["head_hash"], r"^[0-9a-f]{64}$")
 
@@ -3614,6 +3617,7 @@ class CrmCliTest(unittest.TestCase):
                 "contacts": 0,
                 "notes": 0,
                 "followups": 0,
+                "tiers": 0,
                 "audit_entries": 0,
             },
         )
@@ -3631,7 +3635,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(st["mode"], "real")
         self.assertEqual(st["data"]["kind"], "current")
         self.assertEqual(st["data"]["mode"], "real")
-        self.assertEqual(st["data"]["schema_version"], 3)
+        self.assertEqual(st["data"]["schema_version"], 4)
         self.assertTrue(st["data"]["path_ok"])
         self.assertTrue(st["data"]["expect_mode_ok"])
         self.assertEqual(st["data"]["contacts"], 0)
@@ -3992,6 +3996,10 @@ class CrmCliTest(unittest.TestCase):
             ("contact", "add"): [["contact", "add", "--kind", "person", "--name", "X", "--actor", "ops"]],
             ("contact", "list"): [["contact", "list"]],
             ("contact", "show"): [["contact", "show", str(cid)], ["contact", "show", "9999"]],
+            ("contact", "tier"): [["contact", "tier", str(cid), "--clear", "--actor", "ops"]],
+            ("tier", "list"): [["tier", "list"]],
+            ("tier", "add"): [["tier", "add", "--name", "key", "--cadence-days", "3", "--actor", "ops"]],
+            ("tier", "set"): [["tier", "set", "--name", "key", "--cadence-days", "3", "--actor", "ops"]],
             ("note", "add"): [["note", "add", "--contact", str(cid), "--body", "Hi", "--actor", "ops"]],
             ("followup", "add"): [[
                 "followup", "add", "--contact", str(cid), "--summary", "S", "--due", "2026-12-01", "--actor", "ops",
@@ -4589,6 +4597,7 @@ class CrmCliTest(unittest.TestCase):
                 "contacts": 4,
                 "notes": 3,
                 "followups": 4,
+                "tiers": 3,
                 "audit_entries": 0,
                 "head_hash": gen_hash,
                 "chain_ok": True,
@@ -5758,6 +5767,336 @@ class CrmCliTest(unittest.TestCase):
         self.assertTrue(cli_res["data"]["chain_ok"])
         self.assertLess(inproc_s, 1.0, f"10k-contact in-process backup took {inproc_s:.4f}s (>= 1.0s)")
         self.assertLess(cli_s, 1.0, f"10k-contact CLI backup took {cli_s:.4f}s (>= 1.0s)")
+
+    # --- Relationship tiers (schema v4) ---
+
+    def _create_v3_db(self, db_path: str, mode: str, db_id: str) -> None:
+        """Build a schema v3 file: the v4 DDL minus `tiers`, `contacts.tier_id`, and the widened audit CHECKs."""
+        crm_mod = self._load_crm_module()
+        v3_stmts = []
+        for stmt in crm_mod.SCHEMA_STMTS:
+            if stmt.startswith("CREATE TABLE tiers"):
+                continue
+            if stmt.startswith("CREATE TABLE contacts"):
+                old = "        created_at TEXT NOT NULL,\n        tier_id INTEGER REFERENCES tiers(id)\n"
+                self.assertIn(old, stmt)
+                stmt = stmt.replace(old, "        created_at TEXT NOT NULL\n")
+            if stmt.startswith("CREATE TABLE audit_entries"):
+                for old, new in (
+                    (",\n            'tier.add', 'tier.set', 'contact.tier'", ""),
+                    (", 'database', 'tier')", ", 'database')"),
+                ):
+                    self.assertIn(old, stmt)
+                    stmt = stmt.replace(old, new)
+            v3_stmts.append(stmt)
+        conn = sqlite3.connect(db_path, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for stmt in v3_stmts:
+                conn.execute(stmt)
+            conn.execute(
+                "INSERT INTO crm_meta (id, schema_version, mode, db_id, created_at, genesis_hash) "
+                "VALUES (1, 3, ?, ?, '2026-01-01T00:00:00Z', ?)",
+                (mode, db_id, crm_mod.genesis_hash(db_id, mode)),
+            )
+            conn.execute(
+                "INSERT INTO contacts (id, kind, name, email, created_at) "
+                "VALUES (1, 'person', 'V3 Person', NULL, '2026-01-01T00:00:00Z')"
+            )
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def test_v4_manifest_and_v3_files_classify_as_older(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.assertEqual(crm_mod.SCHEMA_VERSION, 4)
+        self.assertEqual(crm_mod.SCHEMA_MANIFESTS[4], crm_mod.SCHEMA_MANIFESTS[3] | {("table", "tiers")})
+        self.assertNotIn(("table", "tiers"), crm_mod.SCHEMA_MANIFESTS[3])
+        v4_cols = crm_mod.SCHEMA_TABLE_COLUMNS[4]
+        self.assertEqual(v4_cols["tiers"], frozenset({"id", "name", "cadence_days"}))
+        self.assertEqual(v4_cols["contacts"], crm_mod.SCHEMA_TABLE_COLUMNS[3]["contacts"] | {"tier_id"})
+        self.assertNotIn("tier_id", crm_mod.SCHEMA_TABLE_COLUMNS[3]["contacts"])
+        self.assertIn("tiers", crm_mod.CRM_OBJECT_NAMES)
+
+        seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
+
+        # Older demo v3: status says older, reads/init fail with a reset hint, reset rebuilds to v4 with tiers.
+        demo_v3 = os.path.join(self.tmpdir.name, "older_demo_v3.db")
+        self._create_v3_db(demo_v3, "demo", "c" * 32)
+        before = Path(demo_v3).read_bytes()
+        code, st, _ = self.run_crm("status", db_path=demo_v3)
+        self.assertEqual(code, 0, st)
+        self.assertEqual(st["data"]["kind"], "older")
+        self.assertEqual(st["data"]["schema_version"], 3)
+        self.assertIsNone(st["data"]["tiers"])
+        for argv in (("contact", "list"), ("tier", "list"), ("init",)):
+            code, err, _ = self.run_crm(*argv, db_path=demo_v3)
+            self.assertEqual(code, 1, f"argv={argv}: {err}")
+            self.assertEqual(err["error"]["code"], "db_error")
+            self.assertIn("reset --yes", err["error"]["message"])
+        self.assertEqual(Path(demo_v3).read_bytes(), before)
+        code, res, _ = self.run_crm("reset", "--yes", "--actor", "ops", db_path=demo_v3)
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["data"]["tiers"], len(seed["tiers"]))
+        code, st, _ = self.run_crm("status", db_path=demo_v3)
+        self.assertEqual((st["data"]["kind"], st["data"]["schema_version"]), ("current", 4))
+
+        # Older real v3: needs migration, never resettable, bytes unchanged.
+        real_v3 = os.path.join(self.tmpdir.name, "older_real_v3.db")
+        self._create_v3_db(real_v3, "real", "d" * 32)
+        before = Path(real_v3).read_bytes()
+        code, st, _ = self.run_crm("status", db_path=real_v3)
+        self.assertEqual((st["data"]["kind"], st["data"]["mode"], st["data"]["schema_version"]), ("older", "real", 3))
+        code, err, _ = self.run_crm("tier", "list", db_path=real_v3)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "db_error")
+        self.assertIn("needs migration", err["error"]["message"])
+        code, err, _ = self.run_crm("reset", "--yes", "--actor", "ops", db_path=real_v3)
+        self.assertEqual(code, 1)
+        self.assertEqual(err["error"]["code"], "refused")
+        self.assertEqual(Path(real_v3).read_bytes(), before)
+
+        # Legacy v1 status reports a null tiers count (the table does not exist there).
+        legacy = os.path.join(self.tmpdir.name, "legacy_v1.db")
+        self._create_legacy_v1_db(legacy)
+        code, st, _ = self.run_crm("status", db_path=legacy)
+        self.assertEqual(st["data"]["kind"], "legacy_v1")
+        self.assertEqual(st["data"]["contacts"], 1)
+        self.assertIsNone(st["data"]["tiers"])
+
+    def test_tier_check_constraints_are_typed(self) -> None:
+        self.init_db()
+        conn = sqlite3.connect(self.db_path)
+        try:
+            for name, days, label in (
+                ("t-zero", 0, "cadence 0"),
+                ("t-367", 367, "cadence 367"),
+                ("t-neg", -5, "negative cadence"),
+                ("t-real", 3.5, "real cadence"),
+                ("t-text", "abc", "text cadence"),
+                ("t-blob", b"\x07", "blob cadence"),
+                ("t-null", None, "null cadence"),
+                ("Key", 3, "uppercase name"),
+                ("a b", 3, "space in name"),
+                ("", 3, "empty name"),
+                ("x" * 41, 3, "41-char name"),
+                (b"key2", 3, "blob name"),
+                (None, 3, "null name"),
+                ("key", 9, "duplicate name"),
+            ):
+                with self.assertRaises(sqlite3.IntegrityError, msg=label):
+                    conn.execute("INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", (name, days))
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("UPDATE tiers SET cadence_days = -1 WHERE name = 'key'")
+            conn.execute("INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", ("x" * 40, 366))
+            conn.execute("INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", ("a-1", 1))
+            conn.rollback()
+        finally:
+            conn.close()
+
+    def test_tier_commands_envelopes_and_audit(self) -> None:
+        seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
+        self.assertEqual(
+            seed["tiers"],
+            [
+                {"id": 1, "name": "key", "cadence_days": 3},
+                {"id": 2, "name": "weekly", "cadence_days": 7},
+                {"id": 3, "name": "monthly", "cadence_days": 30},
+            ],
+        )
+        self.assertEqual({c["id"]: c["tier_id"] for c in seed["contacts"]}, {1: None, 2: 1, 3: 3, 4: 2})
+        init = self.init_db()
+        self.assertEqual(init["tiers"], 3)
+
+        def audit_count() -> int:
+            code, st, _ = self.run_crm("status")
+            self.assertEqual(code, 0)
+            return st["data"]["audit_entries"]
+
+        def latest_audit() -> dict:
+            code, res, _ = self.run_crm("audit", "--limit", "1")
+            self.assertEqual(code, 0)
+            return res["data"]["entries"][0]
+
+        # tier list on the seed: cadence ascending, one contact each.
+        code, res, _ = self.run_crm("tier", "list")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["command"], "tier.list")
+        self.assertEqual(res["mode"], "demo")
+        self.assertEqual(
+            res["data"],
+            {"tiers": [
+                {"id": 1, "name": "key", "cadence_days": 3, "contacts": 1},
+                {"id": 2, "name": "weekly", "cadence_days": 7, "contacts": 1},
+                {"id": 3, "name": "monthly", "cadence_days": 30, "contacts": 1},
+            ]},
+        )
+
+        # Contact outputs carry the tier name or null.
+        code, res, _ = self.run_crm("contact", "list")
+        self.assertEqual({c["id"]: c["tier"] for c in res["data"]["contacts"]}, {1: None, 2: "key", 3: "monthly", 4: "weekly"})
+        code, res, _ = self.run_crm("contact", "show", "2")
+        self.assertEqual(res["data"]["contact"]["tier"], "key")
+        code, res, _ = self.run_crm("contact", "add", "--kind", "person", "--name", "Tierless", "--actor", "ops")
+        self.assertEqual(code, 0, res)
+        new_contact = res["data"]["contact"]
+        self.assertIsNone(new_contact["tier"])
+        self.assertEqual(latest_audit()["changes"], new_contact)
+
+        # tier add: row, audit entry with the new row as changes.
+        code, res, _ = self.run_crm("tier", "add", "--name", "vip", "--cadence-days", "2", "--actor", "ops")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["command"], "tier.add")
+        vip = res["data"]["tier"]
+        self.assertEqual(vip, {"id": 4, "name": "vip", "cadence_days": 2})
+        entry = latest_audit()
+        self.assertEqual(entry["id"], res["data"]["audit_id"])
+        self.assertEqual(
+            (entry["actor"], entry["action"], entry["entity_type"], entry["entity_id"], entry["changes"]),
+            ("ops", "tier.add", "tier", 4, vip),
+        )
+
+        # tier add on an existing name: invalid_args with reason tier_exists, nothing written.
+        before = audit_count()
+        code, err, _ = self.run_crm("tier", "add", "--name", "vip", "--cadence-days", "9", "--actor", "ops")
+        self.assertEqual(code, 2, err)
+        self.assertEqual(err["error"]["code"], "invalid_args")
+        self.assertEqual(err["error"]["details"], {"reason": "tier_exists"})
+        self.assertEqual(audit_count(), before)
+
+        # tier set on a missing name: not_found, no tier created.
+        code, err, _ = self.run_crm("tier", "set", "--name", "weekyl", "--cadence-days", "7", "--actor", "ops")
+        self.assertEqual(code, 1, err)
+        self.assertEqual(err["error"]["code"], "not_found")
+        code, res, _ = self.run_crm("tier", "list")
+        self.assertNotIn("weekyl", [t["name"] for t in res["data"]["tiers"]])
+        self.assertEqual(audit_count(), before)
+
+        # tier set no-op: changed false, audit_id null, no audit entry.
+        code, res, _ = self.run_crm("tier", "set", "--name", "key", "--cadence-days", "3", "--actor", "ops")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["data"], {"tier": {"id": 1, "name": "key", "cadence_days": 3}, "changed": False, "audit_id": None})
+        self.assertEqual(audit_count(), before)
+
+        # tier set change: audit from/to; list order ties on cadence break by name.
+        code, res, _ = self.run_crm("tier", "set", "--name", "key", "--cadence-days", "2", "--actor", "ops")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["data"]["tier"], {"id": 1, "name": "key", "cadence_days": 2})
+        self.assertTrue(res["data"]["changed"])
+        entry = latest_audit()
+        self.assertEqual(entry["id"], res["data"]["audit_id"])
+        self.assertEqual(
+            (entry["action"], entry["entity_type"], entry["entity_id"], entry["changes"]),
+            ("tier.set", "tier", 1, {"cadence_days": {"from": 3, "to": 2}}),
+        )
+        code, res, _ = self.run_crm("tier", "list")
+        self.assertEqual([t["name"] for t in res["data"]["tiers"]], ["key", "vip", "weekly", "monthly"])
+
+        # contact tier: set, no-op, clear.
+        code, res, _ = self.run_crm("contact", "tier", "1", "--tier", "monthly", "--actor", "ops")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["command"], "contact.tier")
+        self.assertEqual(res["data"]["contact_id"], 1)
+        self.assertEqual(res["data"]["tier"], "monthly")
+        self.assertTrue(res["data"]["changed"])
+        entry = latest_audit()
+        self.assertEqual(entry["id"], res["data"]["audit_id"])
+        self.assertEqual(
+            (entry["action"], entry["entity_type"], entry["entity_id"], entry["changes"]),
+            ("contact.tier", "contact", 1, {"tier": {"from": None, "to": "monthly"}}),
+        )
+        code, res, _ = self.run_crm("contact", "show", "1")
+        self.assertEqual(res["data"]["contact"]["tier"], "monthly")
+
+        before = audit_count()
+        code, res, _ = self.run_crm("contact", "tier", "1", "--tier", "monthly", "--actor", "ops")
+        self.assertEqual(res["data"], {"contact_id": 1, "tier": "monthly", "changed": False, "audit_id": None})
+        self.assertEqual(audit_count(), before)
+
+        code, res, _ = self.run_crm("contact", "tier", "1", "--clear", "--actor", "ops")
+        self.assertEqual(code, 0, res)
+        self.assertEqual((res["data"]["tier"], res["data"]["changed"]), (None, True))
+        self.assertEqual(latest_audit()["changes"], {"tier": {"from": "monthly", "to": None}})
+        before = audit_count()
+        code, res, _ = self.run_crm("contact", "tier", "1", "--clear", "--actor", "ops")
+        self.assertEqual(res["data"], {"contact_id": 1, "tier": None, "changed": False, "audit_id": None})
+        self.assertEqual(audit_count(), before)
+
+        # Unknown contact or tier -> not_found; both or neither flag -> invalid_args (before missing_actor).
+        for argv, exit_code, err_code in (
+            (("contact", "tier", "999", "--tier", "key", "--actor", "ops"), 1, "not_found"),
+            (("contact", "tier", "1", "--tier", "nope", "--actor", "ops"), 1, "not_found"),
+            (("contact", "tier", "1", "--tier", "key", "--clear", "--actor", "ops"), 2, "invalid_args"),
+            (("contact", "tier", "1", "--actor", "ops"), 2, "invalid_args"),
+            (("contact", "tier", "1", "--tier", "key", "--clear"), 2, "invalid_args"),
+            (("contact", "tier", "1", "--tier", "key"), 2, "missing_actor"),
+        ):
+            code, err, _ = self.run_crm(*argv)
+            self.assertEqual(code, exit_code, f"argv={argv}: {err}")
+            self.assertEqual(err["command"], "contact.tier")
+            self.assertEqual(err["error"]["code"], err_code, f"argv={argv}")
+        self.assertEqual(audit_count(), before)
+
+        # Bad names and cadences are invalid_args from the parser, never db_error.
+        for argv in (
+            ("tier", "add", "--name", "bad", "--cadence-days", "0"),
+            ("tier", "add", "--name", "bad", "--cadence-days", "367"),
+            ("tier", "add", "--name", "bad", "--cadence-days", "abc"),
+            ("tier", "add", "--name", "bad", "--cadence-days", "-1"),
+            ("tier", "add", "--name", "bad", "--cadence-days", "2.5"),
+            ("tier", "add", "--name", "bad", "--cadence-days", ""),
+            ("tier", "add", "--name", "Key", "--cadence-days", "3"),
+            ("tier", "add", "--name", "a b", "--cadence-days", "3"),
+            ("tier", "add", "--name", "", "--cadence-days", "3"),
+            ("tier", "add", "--name", "x" * 41, "--cadence-days", "3"),
+            ("tier", "add", "--name", " key", "--cadence-days", "3"),
+            ("tier", "set", "--name", "key", "--cadence-days", "0"),
+            ("tier", "set", "--name", "KEY", "--cadence-days", "3"),
+            ("contact", "tier", "1", "--tier", "Key"),
+            ("tier", "add", "--name", "vip2"),
+        ):
+            code, err, _ = self.run_crm(*argv, "--actor", "ops")
+            self.assertEqual(code, 2, f"argv={argv}: {err}")
+            self.assertEqual(err["error"]["code"], "invalid_args", f"argv={argv}")
+        code, res, _ = self.run_crm("tier", "add", "--name", "x" * 40, "--cadence-days", "366", "--actor", "ops")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["data"]["tier"]["cadence_days"], 366)
+
+        # Every write above kept the chain intact.
+        code, va, _ = self.run_crm("verify-audit")
+        self.assertEqual(code, 0, va)
+        self.assertEqual(va["data"]["bad_count"], 0)
+        self.assertEqual(va["data"]["entries"], audit_count())
+
+        # A dangling tier_id (only possible through a direct SQLite edit with foreign keys off) reads as null.
+        conn = sqlite3.connect(self.db_path)
+        try:
+            conn.execute("PRAGMA foreign_keys = OFF")
+            conn.execute("UPDATE contacts SET tier_id = 99 WHERE id = 4")
+            conn.commit()
+        finally:
+            conn.close()
+        code, res, _ = self.run_crm("contact", "show", "4")
+        self.assertEqual(code, 0, res)
+        self.assertIsNone(res["data"]["contact"]["tier"])
+        code, res, _ = self.run_crm("contact", "list")
+        self.assertEqual([c["id"] for c in res["data"]["contacts"]][:4], [1, 2, 3, 4])
+        self.assertIsNone(res["data"]["contacts"][3]["tier"])
+
+    def test_tier_commands_listed_in_help(self) -> None:
+        proc = subprocess.run([sys.executable, str(CRM_BIN), "--help"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        for usage in (
+            "crm tier list",
+            "crm tier add --name <name> --cadence-days <1..366> [--actor <name>]",
+            "crm tier set --name <name> --cadence-days <1..366> [--actor <name>]",
+            "crm contact tier <id> (--tier <name> | --clear) [--actor <name>]",
+        ):
+            self.assertIn(usage, proc.stdout)
+        proc = subprocess.run([sys.executable, str(CRM_BIN), "tier", "-h"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("crm tier set", proc.stdout)
+        self.assertNotIn("crm contact add", proc.stdout)
 
 
 class PerfCiSkipTest(unittest.TestCase):

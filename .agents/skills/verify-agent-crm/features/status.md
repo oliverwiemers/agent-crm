@@ -5,9 +5,9 @@ I inspect any database path without creating a file to learn its file `kind`, `m
 ## Tasks
 | Task | An agent wants to | Command | Expected envelope | Proof step |
 | --- | --- | --- | --- | --- |
-| `status.demo` | inspect an initialized demo DB, an absent path, or `AGENT_CRM_EXPECT_MODE` mismatch | `./crm status` | exit 0; `ok: true`, `command: "status"`, `mode`, `data{db_path,kind,mode,schema_version,db_id,head_hash,contacts,notes,followups,audit_entries,expect_mode_ok,path_ok}` | `status.demo` |
+| `status.demo` | inspect an initialized demo DB, an absent path, or `AGENT_CRM_EXPECT_MODE` mismatch | `./crm status` | exit 0; `ok: true`, `command: "status"`, `mode`, `data{db_path,kind,mode,schema_version,db_id,head_hash,contacts,notes,followups,tiers,audit_entries,expect_mode_ok,path_ok}` | `status.demo` |
 | `status.damaged_and_foreign` | classify a damaged or non-SQLite foreign file without modifying bytes | `./crm status` | exit 0; `ok: true`, `command: "status"`, `mode: null`, `data{db_path,kind:"damaged"\|"foreign",mode:null,schema_version:null,db_id:null,head_hash:null,expect_mode_ok:null,path_ok:null}` | `status.damaged_kind`, `status.lookalike_object` |
-| `status.legacy_v1` | classify a legacy v1 database and see its row counts | `./crm status` | exit 0; `ok: true`, `command: "status"`, `mode: null`, `data{db_path,kind:"legacy_v1",mode:null,schema_version:null,db_id:null,head_hash:null,contacts,notes,followups,audit_entries,expect_mode_ok:null,path_ok:null}` | `legacy.refused` |
+| `status.legacy_v1` | classify a legacy v1 database and see its row counts | `./crm status` | exit 0; `ok: true`, `command: "status"`, `mode: null`, `data{db_path,kind:"legacy_v1",mode:null,schema_version:null,db_id:null,head_hash:null,contacts,notes,followups,tiers:null,audit_entries,expect_mode_ok:null,path_ok:null}` | `legacy.refused` |
 | `status.real_path_bad` | inspect a `real` database that violates the path guard | `./crm status` | exit 0; `ok: true`, `command: "status"`, `mode: "real"`, `data{db_path,kind:"current",mode:"real",path_ok:false}` | `real.copied_into_data_refused` |
 
 ## Gotchas

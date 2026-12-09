@@ -5,8 +5,8 @@ I take consistent read-only (`0400`) SQLite snapshots into a separate directory,
 ## Tasks
 | Task | An agent wants to | Command | Expected envelope | Proof step |
 | --- | --- | --- | --- | --- |
-| `backup.demo` | back up a `demo` DB (clean, broken chain, or uncheckpointed WAL) | `./crm backup --out <path>` | exit 0; `ok: true`, `command: "backup"`, `mode: "demo"`, `data{path,mode,db_id,contacts,notes,followups,audit_entries,head_hash,chain_ok}` | `backup.demo` |
-| `backup.real_outside` | back up a `real` database to a separate directory outside the repo | `./crm backup --out <path>` | exit 0; `ok: true`, `command: "backup"`, `mode: "real"`, `data{path,mode:"real",db_id,contacts,notes,followups,audit_entries,head_hash,chain_ok}` | `backup.real_outside` |
+| `backup.demo` | back up a `demo` DB (clean, broken chain, or uncheckpointed WAL) | `./crm backup --out <path>` | exit 0; `ok: true`, `command: "backup"`, `mode: "demo"`, `data{path,mode,db_id,contacts,notes,followups,tiers,audit_entries,head_hash,chain_ok}` | `backup.demo` |
+| `backup.real_outside` | back up a `real` database to a separate directory outside the repo | `./crm backup --out <path>` | exit 0; `ok: true`, `command: "backup"`, `mode: "real"`, `data{path,mode:"real",db_id,contacts,notes,followups,tiers,audit_entries,head_hash,chain_ok}` | `backup.real_outside` |
 | `backup.readonly_mode` | rely on `0400` permissions blocking direct writes against a backup file | `./crm backup --out <path>` | exit 0; backup file is `0400`, and writing to it exits 1 `db_error` | `backup.readonly_mode` |
 | `backup.refuse_existing` | refuse overwriting an existing file or following a dangling symlink | `./crm backup --out <path>` | exit 1; `ok: false`, `command: "backup"`, `error.code: "refused"` | `backup.refuse_existing`, `backup.refuse_dangling_symlink` |
 | `backup.refuse_same_dir` | refuse writing a backup into the source database's directory | `./crm backup --out <path>` | exit 1; `ok: false`, `command: "backup"`, `error.code: "refused"` | `backup.refuse_same_dir` |
