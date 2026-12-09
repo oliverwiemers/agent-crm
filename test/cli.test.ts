@@ -21,6 +21,7 @@ const echo: CommandDef = {
       tags: { type: 'array', items: { type: 'string' } }, nums: { type: 'array', items: { type: 'integer' } },
       obj: { type: 'object' }, objs: { type: 'array', items: { type: 'object' } }, any: {}, maybe: { type: ['string', 'null'] },
       long_name: { type: 'string' }, no_thing: { type: 'boolean' },
+      maybe_flag: { type: ['null', 'boolean'] }, maybe_list: { type: ['null', 'array'], items: { type: 'string' } },
     },
   },
   handler: (_ctx, args) => ({ args }),
@@ -93,6 +94,24 @@ test('I17: a flag before the command is a usage error', async (t) => {
   }
   assert.equal((await env.cli([])).code, 2);
   assert.match(json((await env.cli([])).stdout).error.hint, /acrm help/);
+});
+
+test('I17: a command token must be one command word', async (t) => {
+  const env = env0();
+  t.after(env.dispose);
+  for (const argv of [['agent list'], ['policy set', 'k', 'v'], [' agent', 'list'], ['agent ', 'list'], ['agent', ' list'], ['agent', 'list '], ['\tagent', 'list'], ['agent\tlist'], ['Agent', 'list'], ['agent', 'List'], ['AGENT list'], [''], ['', 'agent', 'list'], ['version\n'], ['agent', 'list\n--as']]) {
+    const r = await env.cli([...argv, '--as', 'tester']);
+    assert.equal(r.code, 2, JSON.stringify(argv));
+    assert.equal(json(r.stdout).error.code, 'usage', JSON.stringify(argv));
+  }
+  assert.throws(() => parseArgv(['agent list'], env.registry), (e: unknown) => e instanceof AcrmError && e.code === 'usage');
+  assert.throws(() => parseArgv(['policy set', 'k', 'v'], env.registry), (e: unknown) => e instanceof AcrmError && e.code === 'usage');
+  // refused lines are logged under no command name that could be taken for a real one
+  const db = env.openRaw();
+  try {
+    const names = (db.raw.prepare("SELECT command FROM audit_op WHERE error_code = 'usage'").all() as { command: string }[]).map((r) => r.command);
+    assert.ok(names.length > 0 && !names.some((n) => env.registry.get(n)));
+  } finally { db.close(); }
 });
 
 test('I17: --json cannot name the command', async (t) => {
@@ -321,6 +340,27 @@ test('--pretty indents; --fields projects', async (t) => {
   assert.ok(err.stdout.includes('\n  '));
 });
 
+test('--fields with nothing in it is a usage error', async (t) => {
+  const env = env0();
+  t.after(env.dispose);
+  for (const value of [',', '', ' , ']) {
+    const e = await usageOf(env, ['agent', 'list', '--as', 'tester', '--fields', value]);
+    assert.match(e.hint, /--fields/);
+  }
+});
+
+test('union types are detected the same way everywhere: [null, boolean] is a no-value flag, [null, array] repeats', async (t) => {
+  const env = env0();
+  t.after(env.dispose);
+  assert.deepEqual(await echoed(env, ['--maybe-flag']), { maybe_flag: true });
+  assert.deepEqual(await echoed(env, ['--no-maybe-flag']), { maybe_flag: false });
+  assert.deepEqual(await echoed(env, ['--maybe-flag=false']), { maybe_flag: false });
+  assert.deepEqual(await echoed(env, ['--maybe-list', 'a', '--maybe-list=b']), { maybe_list: ['a', 'b'] });
+  const help = json((await env.cli(['help', 't', 'echo'])).stdout).data.usage as string;
+  assert.match(help, /\[--maybe-flag\]/);
+  assert.match(help, /--maybe-list <value, repeatable>/);
+});
+
 test('globals reach the pipeline: reason, session, idempotency key', async (t) => {
   const env = env0();
   t.after(env.dispose);
@@ -508,6 +548,21 @@ test('main never rejects: a throwing io still ends in an exit code', async (t) =
   let calls = 0;
   const code = await main(['agent', 'list', '--as', 'tester'], env.rt, { stdout: () => { calls++; if (calls === 1) throw new Error('EPIPE'); }, stderr: () => {}, readStdin: async () => '' }, env.registry);
   assert.equal(typeof code, 'number');
+  assert.equal(calls, 1, 'stdout is written exactly once');
+});
+
+test('main: a registry that blows up still yields one internal JSON object and exit 1', async (t) => {
+  const env = env0();
+  t.after(env.dispose);
+  const exploding = new Proxy({}, { get() { throw new Error('registry exploded'); } }) as unknown as Registry;
+  let out = '';
+  let writes = 0;
+  const code = await main(['agent', 'list'], env.rt, { stdout: (x) => { out += x; writes++; }, stderr: () => {}, readStdin: async () => '' }, exploding);
+  assert.equal(code, 1);
+  assert.equal(writes, 1);
+  assert.ok(out.endsWith('\n'));
+  assert.equal(JSON.parse(out).error.code, 'internal');
+  assert.doesNotMatch(out, /exploded/);
 });
 
 test('a database written by a newer version is reported, not touched', async (t) => {

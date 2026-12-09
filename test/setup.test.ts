@@ -134,3 +134,16 @@ test('link: a path that cannot be created is an error that names --no-link, and 
   assert.match((out as { error: { hint: string } }).error.hint, /--no-link/);
   assert.equal(raw(env, "SELECT * FROM agents WHERE id <> 'agt_system'").length, 0);
 });
+
+test('link: ~/.local/bin being a regular file is reported as foreign, naming the path in the way; setup still registers the agent', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  const bin = dirname(linkPath(env));
+  mkdirSync(dirname(bin), { recursive: true });
+  writeFileSync(bin, 'a file');
+  const out = await env.ok('setup', { agent_name: 'alpha' });
+  assert.deepEqual(out.link, { path: linkPath(env), status: 'foreign' });
+  assert.ok(out.next_steps.some((s: string) => s.includes(bin) && /not a directory/.test(s)), JSON.stringify(out.next_steps));
+  assert.equal(readFileSync(bin, 'utf8'), 'a file');
+  assert.equal(out.agent.created, true);
+});

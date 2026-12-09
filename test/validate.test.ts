@@ -81,3 +81,12 @@ test('inherited property names are not declared properties', () => {
   assert.ok(open.ok);
   assert.equal(Object.getPrototypeOf(open.value), Object.prototype, 'the output object keeps its prototype');
 });
+test('inherited keys do not satisfy required or suppress defaults', () => {
+  bad({ type: 'object', required: ['toString'], properties: { toString: { type: 'string' } } }, {});
+  const withDefault = validate({ type: 'object', properties: { valueOf: { type: 'string', default: 'd' } } }, {});
+  assert.ok(withDefault.ok);
+  assert.equal(Object.hasOwn(withDefault.value as object, 'valueOf'), true);
+  assert.equal((withDefault.value as { valueOf: unknown }).valueOf, 'd');
+  const inheritedInput = Object.create({ name: 'x' }) as Record<string, unknown>;
+  bad({ type: 'object', required: ['name'], properties: { name: { type: 'string' } } }, inheritedInput);
+});

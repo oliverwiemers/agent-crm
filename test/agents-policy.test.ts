@@ -32,6 +32,21 @@ test('agent register: admin only, role defaults to writer, names are unique and 
   assert.equal(raw(env, "SELECT * FROM agents WHERE name = 'zed'").length, 0);
 });
 
+test('agent register --role admin needs an attestation; writer and reader do not', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const refused = failure(await env.run('agent register', { name: 'boss', kind: 'x', role: 'admin' }));
+  assert.equal(refused.code, 'attestation_required');
+  assert.match(refused.hint, /attest-human/);
+  assert.equal(raw(env, "SELECT * FROM agents WHERE name = 'boss'").length, 0);
+  const words = 'Sam: make boss an admin';
+  assert.equal((await env.ok('agent register', { name: 'boss', kind: 'x', role: 'admin' }, { attestHuman: words })).role, 'admin');
+  assert.equal(raw(env, "SELECT attest_human FROM audit_op WHERE command = 'agent register' AND ok = 1 AND attest_human IS NOT NULL")[0]!.attest_human, words);
+  assert.equal((await env.ok('agent register', { name: 'w', kind: 'x', role: 'writer' })).role, 'writer');
+  assert.equal((await env.ok('agent register', { name: 'r', kind: 'x', role: 'reader' })).role, 'reader');
+  assert.equal((await env.ok('agent register', { name: 'd', kind: 'x' })).role, 'writer');
+});
+
 test('agent list, show and whoami are readable by a reader', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);
@@ -109,7 +124,7 @@ test('the last enabled admin cannot be demoted or disabled; with two admins one 
   // changes that keep the admin are fine
   await env.ok('agent update', { name: 'tester', role: 'admin', email_send: 'ask' }, { attestHuman: 'ok' });
 
-  await env.ok('agent register', { name: 'second', kind: 'x', role: 'admin' });
+  await env.ok('agent register', { name: 'second', kind: 'x', role: 'admin' }, { attestHuman: 'ok' });
   const demoted = await env.ok('agent update', { name: 'tester', role: 'writer' }, { attestHuman: 'ok' });
   assert.equal(demoted.role, 'writer');
   // now `second` is the only one left, and it is the one acting

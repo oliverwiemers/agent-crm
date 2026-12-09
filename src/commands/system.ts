@@ -21,17 +21,27 @@ function exists(path: string): boolean {
   try { lstatSync(path); return true; } catch { return false; }
 }
 
+interface LinkReport { path: string; status: LinkStatus; blocker?: string }
+
 /** Links <HOME>/.local/bin/acrm to the launcher. Never replaces anything that is already there. */
-function linkLauncher(rt: Runtime, skip: boolean): { path: string; status: LinkStatus } {
+function linkLauncher(rt: Runtime, skip: boolean): LinkReport {
   const path = join(rt.env.HOME || homedir(), '.local', 'bin', 'acrm');
   if (skip) return { path, status: 'skipped' };
   const target = join(rt.paths.appDir, 'bin', 'acrm');
   const settled = (): LinkStatus => (isLauncherLink(path, target) ? 'exists' : 'foreign');
   if (exists(path)) return { path, status: settled() };
+  const dir = dirname(path);
   try {
-    mkdirSync(dirname(path), { recursive: true });
+    mkdirSync(dir, { recursive: true });
+  } catch (e) {
+    // The directory itself is a regular file: report it, and leave it alone.
+    if ((e as { code?: string }).code === 'EEXIST') return { path, status: 'foreign', blocker: dir };
+    throw new AcrmError('internal', `could not create ${dir}: ${(e as { code?: string }).code ?? 'unknown error'}`, 'fix the permissions on that directory, or run `acrm setup` again with --no-link');
+  }
+  try {
     symlinkSync(target, path);
   } catch (e) {
+    // Something appeared at the path since it was checked.
     if ((e as { code?: string }).code === 'EEXIST') return { path, status: settled() };
     throw new AcrmError('internal', `could not create ${path}: ${(e as { code?: string }).code ?? 'unknown error'}`, 'fix the permissions on that directory, or run `acrm setup` again with --no-link');
   }
@@ -60,13 +70,14 @@ const setup: CommandDef = {
         .run(ctx.newId('agt'), args.agent_name, args.harness, role, ctx.now, ctx.now);
       agent = { name: args.agent_name, role };
     }
-    const link = linkLauncher(ctx.rt, args.no_link === true);
+    const { blocker, ...link } = linkLauncher(ctx.rt, args.no_link === true);
     const launcher = join(ctx.rt.paths.appDir, 'bin', 'acrm');
     const nextSteps = [
       `Check it works: ${launcher} agent whoami --as ${agent.name}`,
       `See every command: ${launcher} help (pass --as ${agent.name} after the command)`,
     ];
-    if (link.status === 'foreign') nextSteps.push(`${link.path} already exists and was left alone; use ${launcher} directly`);
+    if (blocker) nextSteps.push(`${blocker} exists but is not a directory, so acrm was not linked there and it was left alone; use ${launcher} directly`);
+    else if (link.status === 'foreign') nextSteps.push(`${link.path} already exists and was left alone; use ${launcher} directly`);
     if (link.status === 'created' || link.status === 'exists') nextSteps.push(`To type just acrm, make sure ${dirname(link.path)} is on PATH`);
     return { home: ctx.rt.paths.home, db: ctx.rt.paths.dbPath, agent: { name: agent.name, role: agent.role, created }, link, next_steps: nextSteps };
   },
@@ -87,7 +98,9 @@ function usageLine(def: CommandDef): string {
   for (const [name, schema] of Object.entries(props)) {
     if (positional.includes(name)) continue;
     const flag = `--${name.replaceAll('_', '-')}`;
-    const text = flag + (schema.type === 'boolean' ? '' : ` <${schema.type === 'array' ? 'value, repeatable' : Array.isArray(schema.type) ? schema.type[0]! : schema.type ?? 'json'}>`);
+    const types = schema.type === undefined ? [] : Array.isArray(schema.type) ? schema.type : [schema.type];
+    const shown = types.find((t) => t !== 'null') ?? 'json';
+    const text = flag + (shown === 'boolean' ? '' : ` <${shown === 'array' ? 'value, repeatable' : shown}>`);
     parts.push(required.has(name) ? text : `[${text}]`);
   }
   if (def.role !== 'none' && !def.bootstrap && def.kind !== 'meta') parts.push('--as <agent>');

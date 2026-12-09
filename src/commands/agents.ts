@@ -28,8 +28,9 @@ const register: CommandDef = {
     type: 'object', required: ['name', 'kind'], additionalProperties: false,
     properties: { name: { type: 'string', pattern: AGENT_NAME_PATTERN }, kind: kindArg, role: { type: 'string', enum: ['reader', 'writer', 'admin'], default: 'writer' } },
   },
-  examples: ['acrm agent register --name wendy --kind claude-code --as me', 'acrm agent register --name rita --kind codex --role reader --as me'],
+  examples: ['acrm agent register --name wendy --kind claude-code --as me', 'acrm agent register --name boss --kind codex --role admin --as me --attest-human "<the person\'s words>"'],
   handler(ctx, args) {
+    if (args.role === 'admin' && !ctx.globals.attestHuman) throw new AcrmError('attestation_required', 'registering an admin needs a human attestation', 'ask the person, then add --attest-human "<the person\'s words>" quoting what they said');
     const taken = ctx.db.prepare('SELECT id FROM agents WHERE name = ?').get(args.name);
     if (taken) throw new AcrmError('conflict', `an agent named "${args.name}" already exists`, 'pick another name, or run `acrm agent show` to see the existing one');
     const id = ctx.newId('agt');

@@ -14,6 +14,8 @@ export interface Io { stdout(s: string): void; stderr(s: string): void; readStdi
 const GLOBAL_FLAGS = ['as', 'reason', 'session', 'idempotency-key', 'attest-human', 'fields', 'pretty'];
 const MAX_STDIN_CHARS = 16 * 1024 * 1024;
 const NOT_A_COMMAND = '(none)';
+// One command word: the shape every token of a command name must have, before any registry lookup.
+const COMMAND_WORD = /^[a-z][a-z0-9-]*$/;
 const NUMBER = /^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 
 const usage = (message: string, hint: string): AcrmError => new AcrmError('usage', message, hint);
@@ -23,6 +25,8 @@ const flagOf = (name: string): string => `--${name.replaceAll('_', '-')}`;
 function typesOf(schema: Schema): string[] {
   return schema.type === undefined ? [] : Array.isArray(schema.type) ? schema.type : [schema.type];
 }
+
+const hasType = (schema: Schema, type: string): boolean => typesOf(schema).includes(type);
 
 function parseJson(text: string, label: string, hint: string): unknown {
   try { return JSON.parse(text); } catch { throw usage(`${label} is not valid JSON`, hint); }
@@ -102,7 +106,8 @@ export function parseArgv(argv: string[], registry: Registry): { def: CommandDef
   const first = argv[0];
   if (first === undefined) throw usage('no command given', 'run `acrm help` to list the commands');
   if (first.startsWith('-')) throw usage(`"${clip(first)}" comes before the command`, 'put the command first and flags after it, for example `acrm agent list --as <name>`; run `acrm help` to list the commands');
-  const second = argv[1] !== undefined && !argv[1].startsWith('-') ? argv[1] : undefined;
+  if (!COMMAND_WORD.test(first)) throw usage(`"${clip(first)}" is not a command word`, 'the group and verb are separate arguments in lower case, for example `acrm agent list`; run `acrm help` to list the commands');
+  const second = argv[1] !== undefined && COMMAND_WORD.test(argv[1]) ? argv[1] : undefined;
   const twoWords = second === undefined ? undefined : registry.get(`${first} ${second}`);
   const def = twoWords ?? registry.get(first);
   if (!def) throw usage(`unknown command: ${clip(second === undefined ? first : `${first} ${second}`)}`, commandHint(registry, first, second));
@@ -122,11 +127,10 @@ export function parseArgv(argv: string[], registry: Registry): { def: CommandDef
   const assign = (name: string, raw: string): void => {
     const schema = props[name]!;
     const label = flagOf(name);
-    if (typesOf(schema).includes('array') && !Array.isArray(args[name]) && Object.hasOwn(args, name)) throw usage(`${label} was given twice`, helpHint);
-    if (typesOf(schema)[0] === 'array') {
+    if (hasType(schema, 'array')) {
       const items = schema.items ?? {};
       const list = (Array.isArray(args[name]) ? args[name] : []) as unknown[];
-      if (typesOf(items).includes('object')) {
+      if (hasType(items, 'object')) {
         const value = parseJson(raw, label, helpHint);
         if (Array.isArray(value) && value.every(isObject)) list.push(...value);
         else if (isObject(value)) list.push(value);
@@ -171,7 +175,10 @@ export function parseArgv(argv: string[], registry: Registry): { def: CommandDef
       if (seenGlobals.has(flagName)) throw usage(`--${flagName} was given twice`, helpHint);
       seenGlobals.add(flagName);
       if (flagName === 'pretty') globals.pretty = inline === undefined ? true : parseBoolean(inline, '--pretty', helpHint);
-      else if (flagName === 'fields') globals.fields = take().split(',').map((f) => f.trim()).filter((f) => f !== '');
+      else if (flagName === 'fields') {
+        globals.fields = take().split(',').map((f) => f.trim()).filter((f) => f !== '');
+        if (globals.fields.length === 0) throw usage('--fields names no field', 'give a comma-separated list such as --fields id,name, or leave --fields out to get every field');
+      }
       else if (flagName === 'as') globals.as = take();
       else if (flagName === 'reason') globals.reason = take();
       else if (flagName === 'session') globals.session = take();
@@ -182,14 +189,14 @@ export function parseArgv(argv: string[], registry: Registry): { def: CommandDef
     const name = flagName.replaceAll('-', '_');
     const schema = Object.hasOwn(props, name) ? props[name] : undefined;
     if (schema) {
-      if (typesOf(schema)[0] === 'boolean') {
+      if (hasType(schema, 'boolean')) {
         if (Object.hasOwn(args, name)) throw usage(`${flagOf(name)} was given twice`, helpHint);
         args[name] = inline === undefined ? true : parseBoolean(inline, flagOf(name), helpHint);
       } else assign(name, take());
       continue;
     }
     const negated = name.startsWith('no_') ? name.slice(3) : undefined;
-    if (negated !== undefined && Object.hasOwn(props, negated) && typesOf(props[negated]!)[0] === 'boolean') {
+    if (negated !== undefined && Object.hasOwn(props, negated) && hasType(props[negated]!, 'boolean')) {
       if (inline !== undefined) throw usage(`--${flagName} takes no value`, helpHint);
       if (Object.hasOwn(args, negated)) throw usage(`${flagOf(negated)} was given twice`, helpHint);
       args[negated] = false;
@@ -206,7 +213,7 @@ export function parseArgv(argv: string[], registry: Registry): { def: CommandDef
 function looseParse(argv: string[]): { command: string; args: Record<string, unknown>; globals: Globals } {
   const words: string[] = [];
   let i = 0;
-  while (i < argv.length && words.length < 2 && !argv[i]!.startsWith('-')) words.push(argv[i++]!);
+  while (i < argv.length && words.length < 2 && COMMAND_WORD.test(argv[i]!)) words.push(argv[i++]!);
   const args: Record<string, unknown> = {};
   const globals: Globals = {};
   for (; i < argv.length; i++) {
@@ -269,10 +276,10 @@ async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registr
 }
 
 /** Runs one command line. Prints exactly one JSON object and a newline, and returns the exit code. */
-export async function main(argv: string[], rt: Runtime, io: Io, registry: Registry = buildRegistry()): Promise<number> {
+export async function main(argv: string[], rt: Runtime, io: Io, registry?: Registry): Promise<number> {
   let outcome: Outcome;
   try {
-    outcome = await runCommand(argv, rt, io, registry);
+    outcome = await runCommand(argv, rt, io, registry ?? buildRegistry());
   } catch (e) {
     if (rt.env.ACRM_DEBUG === '1') { try { io.stderr(`${(e as Error)?.stack ?? String(e)}\n`); } catch { /* nothing more to do */ } }
     outcome = { envelope: errorEnvelope(new AcrmError('internal', 'unexpected failure', 're-run with ACRM_DEBUG=1 to see the stack, then report it')), pretty: false };

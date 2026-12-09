@@ -90,10 +90,10 @@ function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): 
       else put(out, key, v);
     }
     for (const [key, sub] of Object.entries(props)) {
-      if (!(key in input) && sub.default !== undefined) out[key] = structuredClone(sub.default);
+      if (!Object.hasOwn(input, key) && sub.default !== undefined) out[key] = structuredClone(sub.default);
     }
     for (const key of schema.required ?? []) {
-      if (!(key in out)) errors.push({ path: join(path, key), message: 'is required' });
+      if (!Object.hasOwn(out, key)) errors.push({ path: join(path, key), message: 'is required' });
     }
     return out;
   }
