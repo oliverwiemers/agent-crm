@@ -55,7 +55,7 @@ The install works if every command exits 0, every envelope has `"ok": true`, `co
 
 ## Run the CRM loop
 
-Every write command (`contact add`, `contact tier`, `note add`, `followup add`, `followup close`, `tier add`, `tier set`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `tier list`, `audit`, `verify-audit`, `status`, and `backup`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
+Every write command (`contact add`, `contact tier`, `note add`, `followup add`, `followup close`, `tier add`, `tier set`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `note list`, `followup due`, `tier list`, `cadence due`, `audit`, `verify-audit`, `status`, and `backup`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.
 
 Run these commands top to bottom after `./crm init`:
 
@@ -95,13 +95,15 @@ Pass `--actor` after the subcommand on write commands; passing `--actor` before 
 | `contact list` | `--name <substring>` (optional, case-insensitive substring match; `%` and `_` match literally, not as SQL wildcards), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns contacts ordered by `id` ascending. No pagination in v1. |
 | `contact show <id>` | Positional `<id>` (required) | Returns contact, notes (`id` ascending), and follow-ups (`due_at` then `id` ascending). |
 | `contact tier <id>` | Positional `<id>` (required), exactly one of `--tier <name>` or `--clear`, `--actor` | Puts the contact in a tier or takes it out. Passing both or neither flag returns `invalid_args`; an unknown contact or tier returns `not_found`. Returns `changed: false` and `audit_id: null` with no audit entry when the contact already has that tier (or none). |
-| `note add` | `--contact <id>` (required), `--body` (required), `--channel` (`note`, `call`, `email`, or `meeting`, default `note`), `--actor` | Fails with `not_found` if contact is absent. |
+| `note add` | `--contact <id>` (required), `--body` (required), `--channel` (`note`, `call`, `email`, or `meeting`, default `note`), `--actor` | Fails with `not_found` if contact is absent. Only `call`, `email`, and `meeting` notes reset a contact's cadence clock. |
+| `note list` | `--since <ts>` (optional, inclusive), `--before-id <id>` (optional), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns notes across all contacts with `contact_name`, ordered by `id` descending (newest first). `id` is insertion order, the order notes were added; it is also the paging cursor, so paging never repeats or skips a note even if `created_at` values are out of order (for example after the clock moved back or imported data). `--since` filters on `created_at`. `--before-id` keeps notes with a lower `id`; pass the last returned `id` to read the next page while `truncated` is `true`. |
 | `followup add` | `--contact <id>` (required), `--summary` (required), `--due <ts>` (required), `--actor` | Fails with `not_found` if contact is absent. |
 | `followup due` | `--as-of <ts>` (optional, default current UTC time) | Returns open follow-ups with `due_at <= as_of`, ordered by `due_at` then `id` ascending. |
 | `followup close <id>` | Positional `<id>` (required), `--actor` | Fails with `not_found` if absent or `already_closed` if closed. |
 | `tier list` | None | Returns tiers with `contacts` (number of contacts in the tier), ordered by `cadence_days` then `name` ascending. |
 | `tier add` | `--name <name>` (required), `--cadence-days <n>` (required, `1` to `366`), `--actor` | Creates a tier. An existing name returns `invalid_args` with `error.details.reason` set to `"tier_exists"`. |
 | `tier set` | `--name <name>` (required), `--cadence-days <n>` (required, `1` to `366`), `--actor` | Changes an existing tier's cadence. A missing name returns `not_found` and creates nothing. Returns `changed: false` and `audit_id: null` with no audit entry when the cadence is unchanged. |
+| `cadence due` | `--as-of <ts>` (optional, default current UTC time), `--tier <name>` (optional), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns contacts in a tier whose cadence has run out (`due_at <= as_of`), most overdue first, then shorter cadence, then contact `id`. An unknown `--tier` returns `not_found`. See [Daily outreach loop](#daily-outreach-loop-relationship-cadence). |
 | `audit` | `--by <actor>` (optional exact match), `--limit <n>` (optional, `1` to `500`, default `20`) | Returns entries newest first (`id` descending). No pagination in v1. |
 | `verify-audit` | `--anchor-file <path>` (optional), `--anchor-new` (optional, requires `--anchor-file`) | Verifies the full audit hash chain from genesis and continues past breaks. Reads the DB and writes only the anchor file. For a `real` database, `--anchor-file` must also be outside the repository (`refused` otherwise). Fails with `audit_broken` (with `error.details`) on chain or anchor errors, or `refused` on a foreign anchor `db_id` or in-repo real anchor path. |
 | `backup` | `--out <path>` (required) | Refuses writing into the same directory as the source database or its symlink target or when an existing SQLite sidecar (`<out>-journal`, `<out>-wal`, `<out>-shm`) is present (`refused`), claims `--out` with `O_CREAT\|O_EXCL` (refusing any existing file, directory, or symlink including dangling symlinks), fails with `db_error` if the parent directory is missing, not a directory, or unwritable (never creating parent directories), copies with SQLite's online backup API (waiting about 5 seconds to open plus about 5 seconds for the copy), sets the backup file read-only (`0400`), and removes any partial file on failure. For a `real` database, `--out` must be outside the repository (`refused` otherwise). Reads `mode`, `db_id`, counts, `head_hash`, and `chain_ok` from the destination; a broken chain is still backed up and reported with `chain_ok: false`. |
@@ -109,11 +111,11 @@ Pass `--actor` after the subcommand on write commands; passing `--actor` before 
 Shared validation rules apply across all commands:
 
 - Passed text arguments (`--name` on `contact add` and `contact list`, `--body`, `--summary`, `--email`, `--actor`, `AGENT_CRM_ACTOR`, `--by`, `--anchor-file`, and `--out`) are trimmed of surrounding whitespace. An empty value returns `invalid_args`, except an empty or absent actor, which returns `missing_actor`.
-- All IDs (`<id>` and `--contact`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`. Oversized positive integers pass syntax validation and return `not_found` (exit `1`) on an initialized database rather than `invalid_args`.
-- Tier names (`--name` on `tier add` and `tier set`, `--tier` on `contact tier`) must be 1 to 40 characters from `a-z`, `0-9`, and `-`, are not trimmed, and otherwise return `invalid_args`. `--cadence-days` accepts a base-10 integer from `1` to `366`; other values return `invalid_args`.
-- `--limit` accepts a base-10 integer from `1` to `500`, with a default of `20`. Non-integer or out-of-range values return `invalid_args`. Both `contact list` and `audit` cap at 500 with no pagination in v1.
-- Timestamps (`--due` and `--as-of`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
-- A date-only `--due` such as `2026-12-07` stores `2026-12-07T00:00:00Z`. A date-only `--as-of` such as `2026-12-07` evaluates as `2026-12-07T23:59:59Z`.
+- All IDs (`<id>`, `--contact`, and `--before-id`) must be positive base-10 integers. Empty, zero, negative, or non-integer values return `invalid_args`. Oversized positive integers pass syntax validation and return `not_found` (exit `1`) on an initialized database rather than `invalid_args`. Exception: `--before-id` is a filter, not a lookup, so an oversized value matches every note.
+- Tier names (`--name` on `tier add` and `tier set`, `--tier` on `contact tier` and `cadence due`) must be 1 to 40 characters from `a-z`, `0-9`, and `-`, are not trimmed, and otherwise return `invalid_args`. `--cadence-days` accepts a base-10 integer from `1` to `366`; other values return `invalid_args`.
+- `--limit` accepts a base-10 integer from `1` to `500`, with a default of `20`. Non-integer or out-of-range values return `invalid_args`. `contact list` and `audit` cap at 500 with no pagination in v1; `note list` pages with `--before-id`, and `note list` and `cadence due` report `truncated: true` when more rows match than `--limit`.
+- Timestamps (`--due`, `--as-of`, and `--since`) accept only `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM:SSZ` with uppercase `T` and `Z` and a valid calendar date. Offsets, lowercase `z`, fractional seconds, and invalid dates return `invalid_args`.
+- A date-only `--due` such as `2026-12-07` stores `2026-12-07T00:00:00Z`. A date-only `--as-of` such as `2026-12-07` evaluates as `2026-12-07T23:59:59Z`. A date-only `--since` such as `2026-12-07` evaluates as `2026-12-07T00:00:00Z`.
 
 ## Output contract
 
@@ -130,6 +132,8 @@ The database stores five record types. All timestamps use UTC ISO 8601 format (`
 | `audit_entry` | `id` integer (or `null` if undecodable), `actor` string (or `null`), `action` string (or `null`), `entity_type` `"contact"`, `"note"`, `"followup"`, `"tier"`, or `"database"` (or `null`), `entity_id` integer or `null`, `changes` object or `null`, `created_at` string (or `null`), `undecodable` boolean |
 
 Each item in `followup.due` includes all `followup` fields plus an embedded `contact` object with `id`, `kind`, and `name`.
+
+Each item in `note.list` includes all `note` fields plus `contact_name`. Each item in `cadence.due` has `contact` (`id`, `kind`, `name`), `tier` (`id`, `name`, `cadence_days`), `last_interaction_at`, `last_note` (`id`, `channel`, `body` of the newest `call`, `email`, or `meeting` note at or before `as_of`, or `null`), `due_at` (`last_interaction_at` plus `cadence_days`), `overdue_days` (whole days from `due_at` to `as_of`, `0` or more), and `open_followups` (`id`, `summary`, `due_at` of the contact's open follow-ups, ordered by `due_at` then `id`).
 
 The `audit_entry.changes` object has a fixed shape per action:
 
@@ -159,12 +163,14 @@ Each command returns fixed keys inside `data`:
 - `contact.show` returns `contact`, `notes`, and `followups`.
 - `contact.tier` returns `contact_id` (integer), `tier` (name or `null`), `changed` (boolean), and `audit_id` (integer, or `null` when `changed` is `false`).
 - `note.add` returns `note` and `audit_id`.
+- `note.list` returns `notes` and `truncated` (boolean).
 - `followup.add` returns `followup` and `audit_id`.
 - `followup.due` returns `as_of` and `followups`.
 - `followup.close` returns `followup` and `audit_id`.
 - `tier.list` returns `tiers`, each with `id`, `name`, `cadence_days`, and `contacts`.
 - `tier.add` returns `tier` and `audit_id`.
 - `tier.set` returns `tier`, `changed` (boolean), and `audit_id` (integer, or `null` when `changed` is `false`).
+- `cadence.due` returns `as_of`, `due`, and `truncated` (boolean).
 - `audit` returns `entries`.
 - `verify-audit` returns `entries`, `head_hash` (genesis hash when the chain is empty), `redacted`, `bad_count` (total, uncapped), `bad_ids` (at most 100), and `first_bad_id` (integer or `null`). With `--anchor-file`, it also returns `known_bad` (`B` of the last anchor line, or the recorded baseline `B` on a fresh `--anchor-new` file) and `new_bad_ids` (bad IDs of entries after position `N` of the last anchor line, capped at 100).
 - `backup` returns `path` (string), `mode` (`"demo"` or `"real"`), `db_id` (string), integer row counts `contacts`, `notes`, `followups`, `tiers`, and `audit_entries`, `head_hash` (64-char hex string — genesis hash when the chain is empty — or `null` if the head hash is undecodable), and `chain_ok` (boolean), all read from the destination file.
@@ -247,7 +253,46 @@ Schema v4 adds relationship tiers for a cadence-based outreach loop (the 5/25/15
 ./crm contact tier 1 --tier quarterly --actor outreach-agent
 ```
 
-`tier set` and `contact tier` return `changed: false`, `audit_id: null`, and write no audit entry when nothing changes. `followup close` differs on purpose: it returns `already_closed`, because closing is a state change an agent should notice. A planned `cadence due` read command will list who is overdue; see [Design: relationship cadence](docs/design-relationship-cadence.md).
+`tier set` and `contact tier` return `changed: false`, `audit_id: null`, and write no audit entry when nothing changes. `followup close` differs on purpose: it returns `already_closed`, because closing is a state change an agent should notice. `cadence due` lists who is overdue; see [Daily outreach loop](#daily-outreach-loop-relationship-cadence) and [Design: relationship cadence](docs/design-relationship-cadence.md).
+
+## Daily outreach loop (relationship cadence)
+
+Each tier's `cadence_days` says how often Oliver wants to be in touch with its contacts. `cadence due` lists the tiered contacts whose cadence has run out: the clock starts at the newest `call`, `email`, or `meeting` note at or before `as_of` (or at the contact's `created_at` if there is none), and the contact is due once that time plus `cadence_days` has passed. A plain `note`-channel note never resets the clock, so private remarks don't hide anyone. Contacts without a tier are never listed. Finding ways to help or introduce people is the agent's job: it reads every note with `note list` and does the matching itself. The CLI only lists; it contacts no one.
+
+Run on a fresh demo database:
+
+```sh
+export AGENT_CRM_DB=/tmp/agent-crm-daily-loop/crm.db
+./crm init
+./crm cadence due --as-of 2025-03-04
+./crm note list --limit 500
+./crm followup due --as-of 2025-03-04
+./crm note add --contact 2 --channel note --body "Private remark: prefers mornings." --actor outreach-agent
+./crm cadence due --tier key
+```
+
+Output of an actual run, one line per `./crm` command in order:
+
+```json
+{"ok": true, "command": "init", "mode": "demo", "data": {"db_path": "/tmp/agent-crm-daily-loop/crm.db", "created": true, "contacts": 4, "notes": 3, "followups": 4, "tiers": 3, "audit_entries": 0}}
+{"ok": true, "command": "cadence.due", "mode": "demo", "data": {"as_of": "2025-03-04T23:59:59Z", "due": [{"contact": {"id": 2, "kind": "person", "name": "Mina Patel"}, "tier": {"id": 1, "name": "key", "cadence_days": 3}, "last_interaction_at": "2025-02-10T15:45:00Z", "last_note": {"id": 2, "channel": "call", "body": "Reviewed timeline for quarterly pilot review."}, "due_at": "2025-02-13T15:45:00Z", "overdue_days": 19, "open_followups": [{"id": 1, "summary": "Send revised pilot checklist", "due_at": "2025-03-15T14:00:00Z"}]}], "truncated": false}}
+{"ok": true, "command": "note.list", "mode": "demo", "data": {"notes": [{"id": 3, "contact_id": 4, "contact_name": "Jonas Lindholm", "channel": "meeting", "body": "Walked through warehouse reporting requirements.", "created_at": "2025-03-01T13:00:00Z"}, {"id": 2, "contact_id": 2, "contact_name": "Mina Patel", "channel": "call", "body": "Reviewed timeline for quarterly pilot review.", "created_at": "2025-02-10T15:45:00Z"}, {"id": 1, "contact_id": 1, "contact_name": "Northwind Foundry", "channel": "email", "body": "Shared synthetic v1 integration checklist with Northwind Foundry.", "created_at": "2025-01-15T10:30:00Z"}], "truncated": false}}
+{"ok": true, "command": "followup.due", "mode": "demo", "data": {"as_of": "2025-03-04T23:59:59Z", "followups": []}}
+{"ok": true, "command": "note.add", "mode": "demo", "data": {"note": {"id": 4, "contact_id": 2, "channel": "note", "body": "Private remark: prefers mornings.", "created_at": "2026-12-09T16:04:08Z"}, "audit_id": 1}}
+{"ok": true, "command": "cadence.due", "mode": "demo", "data": {"as_of": "2026-12-09T16:04:08Z", "due": [{"contact": {"id": 2, "kind": "person", "name": "Mina Patel"}, "tier": {"id": 1, "name": "key", "cadence_days": 3}, "last_interaction_at": "2025-02-10T15:45:00Z", "last_note": {"id": 2, "channel": "call", "body": "Reviewed timeline for quarterly pilot review."}, "due_at": "2025-02-13T15:45:00Z", "overdue_days": 664, "open_followups": [{"id": 1, "summary": "Send revised pilot checklist", "due_at": "2025-03-15T14:00:00Z"}]}], "truncated": false}}
+```
+
+Only these values differ between runs: the `created_at` of the added note and the last `cadence due`'s `as_of` (both the time of the run), that call's `overdue_days` (it grows with the run date), and `db_path` if you use another directory. Everything else is fixed by `demo.json` and the `--as-of` date.
+
+Only Mina Patel is due on 2025-03-04: her `key` tier allows 3 days, and her last interaction was the call on 2025-02-10, so she has been due since 2025-02-13, 19 whole days. Jonas Lindholm (`weekly`, meeting on 2025-03-01) is due on 2025-03-08, Bramble Logistics (`monthly`, no notes, created 2025-02-03) on 2025-03-05, and Northwind Foundry has no tier. The last step proves a plain note does not reset the clock. `./crm cadence due --tier key` runs without `--as-of`, so `as_of` is the current time and the plain note `4` (logged just before) is within range. Mina is still due, with `last_note` id `2` (the call), `last_interaction_at` `2025-02-10T15:45:00Z`, and `due_at` `2025-02-13T15:45:00Z`; the plain note did not move her clock.
+
+The agent's daily loop:
+
+1. `./crm cadence due`: who is due, how overdue, the last conversation (`last_note`), and open follow-ups.
+2. `./crm note list --limit 500`, then `--before-id <last id>` while `truncated` is `true`: scan every note for ways to help or introduce people. The agent does the matching.
+3. `./crm followup due`: promised tasks, kept separate from the cadence.
+4. Write Oliver one daily list: person, tier, days overdue, last note, open follow-ups, and a suggested intro or way to help. The agent contacts no one.
+5. After Oliver reports a real conversation, log it with `./crm note add --contact <id> --channel call|email|meeting --body <text>`. That resets the contact's clock from the time it is logged; there is no backdating. Use `--channel note` for remarks that should not reset it.
 
 ## Storage and reset
 

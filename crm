@@ -3,7 +3,7 @@ from __future__ import annotations
 
 from contextlib import contextmanager
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 import errno
 try:
     import fcntl
@@ -43,6 +43,9 @@ VALID_KINDS = ("person", "organization")
 VALID_CHANNELS = ("note", "call", "email", "meeting")
 VALID_MODES = ("demo", "real")
 TIER_CADENCE_MAX_DAYS = 366
+# Note channels that count as an interaction for the cadence clock (Oliver, 2026-12-09).
+INTERACTION_CHANNELS = ("call", "email", "meeting")
+UTC_TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 Mode = Literal["demo", "real"]
 FileKind = Literal["absent", "legacy_v1", "current", "older", "newer", "damaged", "foreign"]
@@ -1879,6 +1882,122 @@ def handle_followup_close(args: Dict[str, Any], actor: Optional[str], target: Ta
     return info.mode, {"followup": followup, "audit_id": audit_id}
 
 
+def _parse_stored_ts(value: Any, table: str, row_id: Any) -> datetime:
+    # Stored timestamps are written by crm as UTC "YYYY-MM-DDTHH:MM:SSZ"; anything else came from a direct edit.
+    if isinstance(value, str) and UTC_TS_RE.fullmatch(value):
+        try:
+            return datetime.strptime(value, UTC_TS_FORMAT).replace(tzinfo=timezone.utc)
+        except ValueError:
+            pass
+    raise CrmError("db_error", f"Malformed timestamp in {table} row {row_id}: {value!r}.")
+
+
+def _format_ts(value: datetime) -> str:
+    return value.strftime(UTC_TS_FORMAT)
+
+
+def handle_cadence_due(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    as_of = now_utc() if args["as_of"] is None else args["as_of"]
+    as_of_dt = datetime.strptime(as_of, UTC_TS_FORMAT).replace(tzinfo=timezone.utc)
+    channel_marks = ", ".join("?" for _ in INTERACTION_CHANNELS)
+    with open_db(target, write=False, read_tx=True) as (conn, info):
+        tier_filter_id: Optional[int] = None
+        if args["tier"] is not None:
+            tier = _fetch_tier(conn, args["tier"])
+            if tier is None:
+                raise CrmError("not_found", f"Tier '{args['tier']}' was not found; run 'crm tier list' for tier names.")
+            tier_filter_id = tier["id"]
+        # LEFT JOIN plus "t.id IS NOT NULL": untiered contacts and dangling tier_ids are skipped.
+        sql = (
+            "SELECT c.id, c.kind, c.name, c.created_at, t.id AS tier_id, t.name AS tier_name, t.cadence_days "
+            "FROM contacts c LEFT JOIN tiers t ON t.id = c.tier_id WHERE t.id IS NOT NULL"
+        )
+        params: List[Any] = []
+        if tier_filter_id is not None:
+            sql += " AND t.id = ?"
+            params.append(tier_filter_id)
+        contact_rows = conn.execute(sql + " ORDER BY c.id ASC", params).fetchall()
+        # Only call/email/meeting notes are interactions (Oliver, 2026-12-09); a plain note never resets the clock.
+        note_rows = conn.execute(
+            "SELECT n.id, n.contact_id, n.channel, n.body, n.created_at FROM notes n "
+            f"JOIN contacts c ON c.id = n.contact_id JOIN tiers t ON t.id = c.tier_id WHERE n.channel IN ({channel_marks})",
+            INTERACTION_CHANNELS,
+        ).fetchall()
+        last_notes: Dict[int, Tuple[datetime, int, sqlite3.Row]] = {}
+        for note in note_rows:
+            note_dt = _parse_stored_ts(note["created_at"], "notes", note["id"])
+            if note_dt > as_of_dt:
+                continue
+            best = last_notes.get(note["contact_id"])
+            if best is None or (note_dt, note["id"]) > (best[0], best[1]):
+                last_notes[note["contact_id"]] = (note_dt, note["id"], note)
+
+        due_items: List[Tuple[int, int, int, Dict[str, Any]]] = []
+        for row in contact_rows:
+            cadence_days = row["cadence_days"]
+            if not isinstance(cadence_days, int) or isinstance(cadence_days, bool):
+                raise CrmError("db_error", f"Malformed cadence_days in tiers row {row['tier_id']}: {cadence_days!r}.")
+            best = last_notes.get(row["id"])
+            if best is not None:
+                last_dt = best[0]
+                last_note: Optional[Dict[str, Any]] = {
+                    "id": best[2]["id"], "channel": best[2]["channel"], "body": best[2]["body"],
+                }
+            else:
+                last_dt = _parse_stored_ts(row["created_at"], "contacts", row["id"])
+                last_note = None
+            try:
+                due_dt = last_dt + timedelta(days=cadence_days)
+            except OverflowError:
+                continue  # due after year 9999, so never due for any valid --as-of
+            if due_dt > as_of_dt:
+                continue
+            overdue_days = (as_of_dt - due_dt).days
+            item = {
+                "contact": {"id": row["id"], "kind": row["kind"], "name": row["name"]},
+                "tier": {"id": row["tier_id"], "name": row["tier_name"], "cadence_days": cadence_days},
+                "last_interaction_at": _format_ts(last_dt),
+                "last_note": last_note,
+                "due_at": _format_ts(due_dt),
+                "overdue_days": overdue_days,
+                "open_followups": [],
+            }
+            due_items.append((overdue_days, cadence_days, row["id"], item))
+
+        due_items.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))
+        truncated = len(due_items) > args["limit"]
+        due = [entry[3] for entry in due_items[: args["limit"]]]
+        for item in due:
+            followup_rows = conn.execute(
+                "SELECT id, summary, due_at FROM followups WHERE contact_id = ? AND status = 'open' "
+                "ORDER BY due_at ASC, id ASC",
+                (item["contact"]["id"],),
+            ).fetchall()
+            item["open_followups"] = [dict(r) for r in followup_rows]
+    return info.mode, {"as_of": as_of, "due": due, "truncated": truncated}
+
+
+def handle_note_list(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    clauses: List[str] = []
+    params: List[Any] = []
+    if args["since"] is not None:
+        clauses.append("n.created_at >= ?")
+        params.append(args["since"])
+    if args["before_id"] is not None and args["before_id"] <= SQLITE_MAX_INT:
+        clauses.append("n.id < ?")
+        params.append(args["before_id"])
+    where = (" WHERE " + " AND ".join(clauses)) if clauses else ""
+    with open_db(target, write=False) as (conn, info):
+        rows = conn.execute(
+            "SELECT n.id, n.contact_id, c.name AS contact_name, n.channel, n.body, n.created_at "
+            "FROM notes n LEFT JOIN contacts c ON c.id = n.contact_id"
+            + where + " ORDER BY n.id DESC LIMIT ?",
+            [*params, args["limit"] + 1],
+        ).fetchall()
+    notes = [dict(row) for row in rows[: args["limit"]]]
+    return info.mode, {"notes": notes, "truncated": len(rows) > args["limit"]}
+
+
 def _fetch_tier(conn: sqlite3.Connection, name: str) -> Optional[Dict[str, Any]]:
     row = conn.execute("SELECT id, name, cadence_days FROM tiers WHERE name = ?", (name,)).fetchone()
     return dict(row) if row is not None else None
@@ -2313,6 +2432,15 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
         "crm note add --contact <id> --body <text> [--channel <note|call|email|meeting>] [--actor <name>]",
         handle_note_add,
     ),
+    ("note", "list"): CommandSpec(
+        "note.list", None,
+        {
+            "--since": FlagSpec("since", parse_timestamp("T00:00:00Z")),
+            "--before-id": FlagSpec("before_id", parse_positive_int),
+            "--limit": FlagSpec("limit", parse_limit, default=20),
+        },
+        False, "crm note list [--since <ts>] [--before-id <id>] [--limit <1..500>]", handle_note_list,
+    ),
     ("followup", "add"): CommandSpec(
         "followup.add", None,
         {
@@ -2359,6 +2487,15 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
         "crm tier set --name <name> --cadence-days <1..366> [--actor <name>]",
         handle_tier_set,
     ),
+    ("cadence", "due"): CommandSpec(
+        "cadence.due", None,
+        {
+            "--as-of": FlagSpec("as_of", parse_timestamp("T23:59:59Z")),
+            "--tier": FlagSpec("tier", parse_tier_name),
+            "--limit": FlagSpec("limit", parse_limit, default=20),
+        },
+        False, "crm cadence due [--as-of <ts>] [--tier <name>] [--limit <1..500>]", handle_cadence_due,
+    ),
     ("audit",): CommandSpec(
         "audit", None,
         {"--by": FlagSpec("by", parse_text), "--limit": FlagSpec("limit", parse_limit, default=20)},
@@ -2379,7 +2516,7 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
     ),
 }
 
-COMMAND_GROUPS = {"contact", "note", "followup", "tier"}
+COMMAND_GROUPS = {"contact", "note", "followup", "tier", "cadence"}
 
 
 def format_help(prefix: Optional[Tuple[str, ...]] = None) -> str:

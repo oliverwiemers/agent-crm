@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from datetime import datetime, timezone
 import importlib.machinery
 import importlib.util
 import json
@@ -4001,6 +4002,8 @@ class CrmCliTest(unittest.TestCase):
             ("tier", "add"): [["tier", "add", "--name", "key", "--cadence-days", "3", "--actor", "ops"]],
             ("tier", "set"): [["tier", "set", "--name", "key", "--cadence-days", "3", "--actor", "ops"]],
             ("note", "add"): [["note", "add", "--contact", str(cid), "--body", "Hi", "--actor", "ops"]],
+            ("note", "list"): [["note", "list"]],
+            ("cadence", "due"): [["cadence", "due"], ["cadence", "due", "--tier", "key"]],
             ("followup", "add"): [[
                 "followup", "add", "--contact", str(cid), "--summary", "S", "--due", "2026-12-01", "--actor", "ops",
             ]],
@@ -6097,6 +6100,315 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(proc.returncode, 0)
         self.assertIn("crm tier set", proc.stdout)
         self.assertNotIn("crm contact add", proc.stdout)
+
+    # --- Cadence phase 2: cadence due and note list ---
+
+    def _sql(self, statements: Sequence[tuple]) -> None:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            for stmt in statements:
+                conn.execute(*stmt)
+            conn.commit()
+        finally:
+            conn.close()
+
+    def _fixture_contact(self, name: str, created_at: str, tier: str | None) -> int:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            tier_id = None
+            if tier is not None:
+                tier_id = conn.execute("SELECT id FROM tiers WHERE name = ?", (tier,)).fetchone()[0]
+            cur = conn.execute(
+                "INSERT INTO contacts (kind, name, email, created_at, tier_id) VALUES ('person', ?, NULL, ?, ?)",
+                (name, created_at, tier_id),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def _fixture_note(self, contact_id: int, channel: str, created_at: str, body: str = "fixture") -> int:
+        conn = sqlite3.connect(self.db_path)
+        try:
+            cur = conn.execute(
+                "INSERT INTO notes (contact_id, channel, body, created_at) VALUES (?, ?, ?, ?)",
+                (contact_id, channel, body, created_at),
+            )
+            conn.commit()
+            return int(cur.lastrowid)
+        finally:
+            conn.close()
+
+    def _due(self, *args: str) -> dict:
+        code, res, _ = self.run_crm("cadence", "due", *args)
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["command"], "cadence.due")
+        self.assertEqual(set(res["data"]), {"as_of", "due", "truncated"})
+        return res["data"]
+
+    def _empty_tier_db(self) -> None:
+        """Demo DB with every seed contact untiered and a 1-day and 30-day tier for fixtures."""
+        self.init_db()
+        self._sql([
+            ("UPDATE contacts SET tier_id = NULL",),
+            ("INSERT INTO tiers (name, cadence_days) VALUES ('one', 1)",),
+        ])
+
+    def test_cadence_due_demo_envelope_matches_design(self) -> None:
+        self.init_db()
+        data = self._due("--as-of", "2025-03-04")
+        self.assertEqual(data, {
+            "as_of": "2025-03-04T23:59:59Z",
+            "due": [{
+                "contact": {"id": 2, "kind": "person", "name": "Mina Patel"},
+                "tier": {"id": 1, "name": "key", "cadence_days": 3},
+                "last_interaction_at": "2025-02-10T15:45:00Z",
+                "last_note": {"id": 2, "channel": "call", "body": "Reviewed timeline for quarterly pilot review."},
+                "due_at": "2025-02-13T15:45:00Z",
+                "overdue_days": 19,
+                "open_followups": [{"id": 1, "summary": "Send revised pilot checklist", "due_at": "2025-03-15T14:00:00Z"}],
+            }],
+            "truncated": False,
+        })
+        # Default as_of is the current UTC time; every tiered seed contact is long overdue by now.
+        before = datetime.now(timezone.utc).replace(microsecond=0)
+        data = self._due()
+        after = datetime.now(timezone.utc)
+        as_of = datetime.strptime(data["as_of"], "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+        self.assertTrue(before <= as_of <= after, data["as_of"])
+        self.assertEqual(sorted(i["contact"]["id"] for i in data["due"]), [2, 3, 4])
+
+    def test_cadence_due_overdue_math_across_month_ends(self) -> None:
+        self._empty_tier_db()
+        leap = self._fixture_contact("Leap", "2024-01-01T00:00:00Z", "monthly")
+        self._fixture_note(leap, "email", "2024-01-31T10:00:00Z")
+        plain_feb = self._fixture_contact("Plain Feb", "2025-01-01T00:00:00Z", "monthly")
+        self._fixture_note(plain_feb, "meeting", "2025-01-31T10:00:00Z")
+        year_end = self._fixture_contact("Year End", "2024-12-31T23:00:00Z", "one")
+
+        data = self._due("--as-of", "2025-03-02T10:00:00Z", "--limit", "500")
+        items = {i["contact"]["id"]: i for i in data["due"]}
+        # 2024 is a leap year: 2024-01-31 + 30 days = 2024-03-01.
+        self.assertEqual(items[leap]["due_at"], "2024-03-01T10:00:00Z")
+        self.assertEqual(items[leap]["overdue_days"], 366)
+        # 2025 is not: 2025-01-31 + 30 days = 2025-03-02, due exactly at as_of.
+        self.assertEqual(items[plain_feb]["due_at"], "2025-03-02T10:00:00Z")
+        self.assertEqual(items[plain_feb]["overdue_days"], 0)
+        # Contact created_at runs the clock across the year end: 2024-12-31T23:00 + 1 day.
+        self.assertEqual(items[year_end]["last_interaction_at"], "2024-12-31T23:00:00Z")
+        self.assertIsNone(items[year_end]["last_note"])
+        self.assertEqual(items[year_end]["due_at"], "2025-01-01T23:00:00Z")
+        # 2025-01-01T23:00 -> 2025-03-02T10:00 is 59 days 11 hours: whole days only.
+        self.assertEqual(items[year_end]["overdue_days"], 59)
+        self.assertEqual([i["contact"]["id"] for i in data["due"]], [leap, year_end, plain_feb])
+
+        # One second short of a whole day still counts as 0 days.
+        data = self._due("--as-of", "2025-01-02T22:59:59Z", "--tier", "one")
+        self.assertEqual([(i["contact"]["id"], i["overdue_days"]) for i in data["due"]], [(year_end, 0)])
+        data = self._due("--as-of", "2025-01-02T23:00:00Z", "--tier", "one")
+        self.assertEqual([(i["contact"]["id"], i["overdue_days"]) for i in data["due"]], [(year_end, 1)])
+
+    def test_cadence_due_boundary_is_inclusive(self) -> None:
+        self._empty_tier_db()
+        cid = self._fixture_contact("Edge", "2025-06-01T08:00:00Z", "one")
+        data = self._due("--as-of", "2025-06-02T08:00:00Z")
+        self.assertEqual([(i["contact"]["id"], i["overdue_days"], i["due_at"]) for i in data["due"]], [(cid, 0, "2025-06-02T08:00:00Z")])
+        self.assertEqual(self._due("--as-of", "2025-06-02T07:59:59Z")["due"], [])
+        # A date-only --as-of means 23:59:59Z of that day.
+        data = self._due("--as-of", "2025-06-02")
+        self.assertEqual(data["as_of"], "2025-06-02T23:59:59Z")
+        self.assertEqual([i["contact"]["id"] for i in data["due"]], [cid])
+
+    def test_cadence_due_excludes_notes_after_as_of(self) -> None:
+        self._empty_tier_db()
+        cid = self._fixture_contact("Future", "2025-01-01T00:00:00Z", "one")
+        early = self._fixture_note(cid, "call", "2025-01-10T09:00:00Z", "early call")
+        late = self._fixture_note(cid, "email", "2025-01-20T09:00:00Z", "late email")
+        data = self._due("--as-of", "2025-01-15T00:00:00Z")
+        self.assertEqual(len(data["due"]), 1)
+        self.assertEqual(data["due"][0]["last_note"], {"id": early, "channel": "call", "body": "early call"})
+        self.assertEqual(data["due"][0]["last_interaction_at"], "2025-01-10T09:00:00Z")
+        data = self._due("--as-of", "2025-01-21T09:00:00Z")
+        self.assertEqual(data["due"][0]["last_note"]["id"], late)
+        self.assertEqual(data["due"][0]["overdue_days"], 0)
+        # A note at exactly as_of counts, so the clock restarts and the contact is not due.
+        self.assertEqual(self._due("--as-of", "2025-01-20T09:00:00Z")["due"], [])
+        data = self._due("--as-of", "2025-01-20T08:59:59Z")
+        self.assertEqual((data["due"][0]["last_note"]["id"], data["due"][0]["overdue_days"]), (early, 8))
+
+    def test_cadence_due_ignores_plain_notes(self) -> None:
+        self._empty_tier_db()
+        cid = self._fixture_contact("Plain", "2025-01-01T00:00:00Z", "one")
+        call = self._fixture_note(cid, "call", "2025-01-05T12:00:00Z", "call")
+        self._fixture_note(cid, "note", "2025-01-09T12:00:00Z", "private remark")
+        data = self._due("--as-of", "2025-01-10T12:00:00Z")
+        self.assertEqual(data["due"][0]["last_note"], {"id": call, "channel": "call", "body": "call"})
+        self.assertEqual(data["due"][0]["due_at"], "2025-01-06T12:00:00Z")
+        self.assertEqual(data["due"][0]["overdue_days"], 4)
+        # A contact with only plain notes runs from created_at.
+        only_plain = self._fixture_contact("Only Plain", "2025-01-02T00:00:00Z", "one")
+        self._fixture_note(only_plain, "note", "2025-01-09T00:00:00Z")
+        item = [i for i in self._due("--as-of", "2025-01-10T12:00:00Z")["due"] if i["contact"]["id"] == only_plain][0]
+        self.assertIsNone(item["last_note"])
+        self.assertEqual(item["last_interaction_at"], "2025-01-02T00:00:00Z")
+        # Through the CLI: a plain note leaves Mina due; a meeting note resets her clock.
+        code, res, _ = self.run_crm("contact", "tier", "2", "--tier", "key", "--actor", "a")
+        self.assertEqual(code, 0, res)
+        code, res, _ = self.run_crm("note", "add", "--contact", "2", "--channel", "note", "--body", "x", "--actor", "a")
+        self.assertEqual(code, 0, res)
+        mina = [i for i in self._due()["due"] if i["contact"]["id"] == 2]
+        self.assertEqual([i["last_note"]["id"] for i in mina], [2])
+        code, res, _ = self.run_crm("note", "add", "--contact", "2", "--channel", "meeting", "--body", "met", "--actor", "a")
+        self.assertEqual(code, 0, res)
+        self.assertNotIn(2, [i["contact"]["id"] for i in self._due()["due"]])
+
+    def test_cadence_due_order_limit_and_truncated(self) -> None:
+        self._empty_tier_db()
+        self._sql([("INSERT INTO tiers (name, cadence_days) VALUES ('two', 2)",)])
+        a = self._fixture_contact("A", "2025-01-01T00:00:00Z", "two")    # due 01-03, 7 days at 01-10
+        b = self._fixture_contact("B", "2025-01-02T00:00:00Z", "one")    # due 01-03, 7 days, shorter cadence
+        c = self._fixture_contact("C", "2025-01-02T06:00:00Z", "one")    # due 01-03T06, 6 days
+        d = self._fixture_contact("D", "2025-01-02T00:00:00Z", "one")    # ties with B: id breaks it
+        self._fixture_contact("E", "2025-01-09T12:00:00Z", "one")        # not due yet
+        data = self._due("--as-of", "2025-01-10T00:00:00Z")
+        self.assertEqual([i["contact"]["id"] for i in data["due"]], [b, d, a, c])
+        self.assertFalse(data["truncated"])
+        data = self._due("--as-of", "2025-01-10T00:00:00Z", "--limit", "2")
+        self.assertEqual([i["contact"]["id"] for i in data["due"]], [b, d])
+        self.assertTrue(data["truncated"])
+        data = self._due("--as-of", "2025-01-10T00:00:00Z", "--limit", "4")
+        self.assertFalse(data["truncated"])
+        data = self._due("--as-of", "2025-01-10T00:00:00Z", "--tier", "two")
+        self.assertEqual([i["contact"]["id"] for i in data["due"]], [a])
+
+    def test_cadence_due_skips_untiered_and_dangling_and_lists_open_followups(self) -> None:
+        self.init_db()
+        self._sql([
+            ("PRAGMA foreign_keys = OFF",),
+            ("UPDATE contacts SET tier_id = 99 WHERE id = 4",),
+        ])
+        data = self._due("--as-of", "2100-01-01")
+        self.assertEqual(sorted(i["contact"]["id"] for i in data["due"]), [2, 3])
+        code, res, _ = self.run_crm("contact", "tier", "3", "--clear", "--actor", "a")
+        self.assertEqual(code, 0, res)
+        self.assertEqual([i["contact"]["id"] for i in self._due("--as-of", "2100-01-01")["due"]], [2])
+        # open_followups: only open, ordered by due_at then id.
+        f_late = self.create_followup(2, "Later", "2025-05-01")["id"]
+        f_early = self.create_followup(2, "Earlier", "2025-01-01")["id"]
+        f_closed = self.create_followup(2, "Closed", "2025-01-01")["id"]
+        code, res, _ = self.run_crm("followup", "close", str(f_closed), "--actor", "a")
+        self.assertEqual(code, 0, res)
+        item = self._due("--as-of", "2100-01-01")["due"][0]
+        self.assertEqual([f["id"] for f in item["open_followups"]], [f_early, 1, f_late])
+        self.assertEqual(set(item["open_followups"][0]), {"id", "summary", "due_at"})
+
+    def test_cadence_due_error_envelopes(self) -> None:
+        code, res, _ = self.run_crm("cadence", "due")
+        self.assertEqual((code, res["error"]["code"], res["command"]), (1, "db_error", "cadence.due"))
+        self.init_db()
+        for args, exit_code, err in (
+            (("--tier", "nope"), 1, "not_found"),
+            (("--tier", "Key"), 2, "invalid_args"),
+            (("--as-of", "2025-02-30"), 2, "invalid_args"),
+            (("--as-of", "2025-03-04T10:00:00+00:00"), 2, "invalid_args"),
+            (("--limit", "0"), 2, "invalid_args"),
+            (("--limit", "501"), 2, "invalid_args"),
+            (("--actor", "a"), 2, "invalid_args"),
+            (("--bogus",), 2, "invalid_args"),
+        ):
+            code, res, _ = self.run_crm("cadence", "due", *args)
+            self.assertEqual((code, res["ok"], res["command"], res["error"]["code"]), (exit_code, False, "cadence.due", err), args)
+        code, res, _ = self.run_crm("cadence")
+        self.assertEqual((code, res["command"], res["error"]["code"]), (2, None, "invalid_args"))
+
+    def test_cadence_due_malformed_stored_timestamp_is_db_error(self) -> None:
+        self.init_db()
+        self._sql([("UPDATE notes SET created_at = '2025-02-10 15:45:00' WHERE id = 2",)])
+        code, res, _ = self.run_crm("cadence", "due")
+        self.assertEqual((code, res["error"]["code"]), (1, "db_error"))
+        self.assertIn("notes row 2", res["error"]["message"])
+        self._sql([
+            ("UPDATE notes SET created_at = '2025-02-10T15:45:00Z' WHERE id = 2",),
+            ("UPDATE contacts SET created_at = '2025-02-31T14:00:00Z' WHERE id = 3",),
+        ])
+        code, res, _ = self.run_crm("cadence", "due")
+        self.assertEqual((code, res["error"]["code"]), (1, "db_error"))
+        self.assertIn("contacts row 3", res["error"]["message"])
+
+    def test_note_list_envelope_order_paging_and_since(self) -> None:
+        self.init_db()
+        code, res, _ = self.run_crm("note", "list")
+        self.assertEqual(code, 0, res)
+        self.assertEqual(res["command"], "note.list")
+        self.assertEqual(res["mode"], "demo")
+        self.assertEqual(res["data"], {
+            "notes": [
+                {"id": 3, "contact_id": 4, "contact_name": "Jonas Lindholm", "channel": "meeting",
+                 "body": "Walked through warehouse reporting requirements.", "created_at": "2025-03-01T13:00:00Z"},
+                {"id": 2, "contact_id": 2, "contact_name": "Mina Patel", "channel": "call",
+                 "body": "Reviewed timeline for quarterly pilot review.", "created_at": "2025-02-10T15:45:00Z"},
+                {"id": 1, "contact_id": 1, "contact_name": "Northwind Foundry", "channel": "email",
+                 "body": "Shared synthetic v1 integration checklist with Northwind Foundry.", "created_at": "2025-01-15T10:30:00Z"},
+            ],
+            "truncated": False,
+        })
+        # Out-of-order timestamps (clock moved back, imported data): tie_a (id 4) is older than note 3,
+        # and old_b (id 5) is older than every seed note. Order is id descending (insertion order).
+        tie_a = self._fixture_note(1, "note", "2025-02-10T15:45:00Z")
+        old_b = self._fixture_note(4, "email", "2025-01-01T00:00:00Z")
+        self.assertEqual((tie_a, old_b), (4, 5))
+        code, res, _ = self.run_crm("note", "list")
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [old_b, tie_a, 3, 2, 1])
+        # Page with the LAST RETURNED id, as documented: every note exactly once.
+        pages, seen, cursor = [], [], None
+        for _ in range(10):
+            argv = ["note", "list", "--limit", "2"] + (["--before-id", str(cursor)] if cursor is not None else [])
+            code, res, _ = self.run_crm(*argv)
+            self.assertEqual(code, 0, res)
+            ids = [n["id"] for n in res["data"]["notes"]]
+            pages.append((ids, res["data"]["truncated"]))
+            seen.extend(ids)
+            if not res["data"]["truncated"]:
+                break
+            cursor = ids[-1]
+        self.assertEqual(pages, [([old_b, tie_a], True), ([3, 2], True), ([1], False)])
+        self.assertEqual(sorted(seen), [1, 2, 3, tie_a, old_b])
+        self.assertEqual(len(seen), len(set(seen)), f"paging repeated a note: {seen}")
+        code, res, _ = self.run_crm("note", "list", "--before-id", "1")
+        self.assertEqual(res["data"], {"notes": [], "truncated": False})
+        code, res, _ = self.run_crm("note", "list", "--before-id", "99999999999999999999999")
+        self.assertEqual((code, len(res["data"]["notes"])), (0, 5))
+        # --since still filters on created_at (inclusive); results stay in id order.
+        code, res, _ = self.run_crm("note", "list", "--since", "2025-02-10T15:45:00Z")
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [tie_a, 3, 2])
+        code, res, _ = self.run_crm("note", "list", "--since", "2025-02-10T15:45:01Z")
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [3])
+        code, res, _ = self.run_crm("note", "list", "--since", "2025-01-15")
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [tie_a, 3, 2, 1])
+        code, res, _ = self.run_crm("note", "list", "--since", "2025-01-16")
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [tie_a, 3, 2])
+        code, res, _ = self.run_crm("note", "list", "--since", "2025-01-01")
+        self.assertEqual([n["id"] for n in res["data"]["notes"]], [old_b, tie_a, 3, 2, 1])
+        # Default limit 20 and truncated at 21 notes.
+        for _ in range(16):
+            self._fixture_note(2, "email", "2025-04-01T00:00:00Z")
+        code, res, _ = self.run_crm("note", "list")
+        self.assertEqual((len(res["data"]["notes"]), res["data"]["truncated"]), (20, True))
+        code, res, _ = self.run_crm("note", "list", "--limit", "21")
+        self.assertEqual((len(res["data"]["notes"]), res["data"]["truncated"]), (21, False))
+        for args in (("--since", "2025-02-30"), ("--before-id", "0"), ("--before-id", "abc"), ("--limit", "501"), ("--actor", "a")):
+            code, res, _ = self.run_crm("note", "list", *args)
+            self.assertEqual((code, res["command"], res["error"]["code"]), (2, "note.list", "invalid_args"), args)
+
+    def test_cadence_commands_listed_in_help(self) -> None:
+        proc = subprocess.run([sys.executable, str(CRM_BIN), "--help"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("crm cadence due [--as-of <ts>] [--tier <name>] [--limit <1..500>]", proc.stdout)
+        self.assertIn("crm note list [--since <ts>] [--before-id <id>] [--limit <1..500>]", proc.stdout)
+        proc = subprocess.run([sys.executable, str(CRM_BIN), "cadence", "-h"], capture_output=True, text=True)
+        self.assertEqual(proc.returncode, 0)
+        self.assertIn("crm cadence due", proc.stdout)
+        self.assertNotIn("crm note list", proc.stdout)
 
 
 class PerfCiSkipTest(unittest.TestCase):

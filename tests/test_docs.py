@@ -7,6 +7,8 @@ import json
 import os
 from pathlib import Path
 import re
+import shlex
+import subprocess
 import sys
 import tempfile
 from types import ModuleType
@@ -101,7 +103,18 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
     "bare_group_prints_help",
     "blank_email_accepted",
     "blank_lines_on_stdout",
+    "cadence_boundary_exclusive",
+    "cadence_counts_future_notes",
+    "cadence_dangling_tier_listed",
     "cadence_days_parser_unbounded",
+    "cadence_ignores_tier",
+    "cadence_order_cadence_desc",
+    "cadence_order_id_desc",
+    "cadence_tier_filter_ignored",
+    "cadence_truncated_false",
+    "cadence_unknown_tier_empty",
+    "cadence_uses_contact_created_only",
+    "cadence_wrong_order",
     "close_not_persisted",
     "closing_twice_allowed",
     "contact_add_created_at_hardcoded",
@@ -151,9 +164,15 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
     "non_int_id_not_found",
     "noop_writes_audit",
     "note_add_created_at_hardcoded",
+    "note_list_before_id_inclusive",
+    "note_list_oldest_first",
+    "note_list_since_exclusive",
+    "note_list_sort_by_created_at",
+    "note_list_truncated_false",
     "notes_ordered_descending",
     "outside_repo_lexical_only",
     "outside_repo_no_realpath",
+    "plain_note_resets_clock",
     "read_creates_db_before_init",
     "real_anchor_outside_repo_removed",
     "real_case_folding_removed",
@@ -1472,6 +1491,52 @@ def _check_mutant_step_coverage(
     return problems
 
 
+DAILY_LOOP_HEADING = "## Daily outreach loop (relationship cadence)"
+DAILY_LOOP_COMMANDS = ("init", "cadence.due", "note.list", "followup.due", "note.add", "cadence.due")
+
+
+def _readme_daily_loop_blocks(readme_text: str) -> Tuple[List[List[str]], List[Dict[str, Any]], str]:
+    """Return the ./crm argv lists from the ```sh block, the parsed ```json lines, and the AGENT_CRM_DB path."""
+    match = re.search(
+        r"^" + re.escape(DAILY_LOOP_HEADING) + r"[ \t]*$(.*?)(?=^## )", readme_text, re.MULTILINE | re.DOTALL,
+    )
+    if match is None:
+        raise AssertionError(f"README.md is missing the '{DAILY_LOOP_HEADING}' section.")
+    section = match.group(1)
+    sh_blocks = re.findall(r"^```sh[ \t]*\n(.*?)^```[ \t]*$", section, re.MULTILINE | re.DOTALL)
+    json_blocks = re.findall(r"^```json[ \t]*\n(.*?)^```[ \t]*$", section, re.MULTILINE | re.DOTALL)
+    if len(sh_blocks) != 1 or len(json_blocks) != 1:
+        raise AssertionError(f"Expected one ```sh and one ```json block in '{DAILY_LOOP_HEADING}'.")
+    db_path = ""
+    argvs: List[List[str]] = []
+    for line in sh_blocks[0].splitlines():
+        line = line.strip()
+        if line.startswith("export AGENT_CRM_DB="):
+            db_path = line.split("=", 1)[1]
+        elif line.startswith("./crm "):
+            argvs.append(shlex.split(line)[1:])
+        elif line:
+            raise AssertionError(f"Unexpected line in the daily-loop ```sh block: {line!r}")
+    envelopes = [json.loads(line) for line in json_blocks[0].splitlines() if line.strip()]
+    return argvs, envelopes, db_path
+
+
+def _stable_daily_loop_envelope(envelope: Dict[str, Any], argv: List[str]) -> Dict[str, Any]:
+    """Drop the fields the README names as varying between runs: db_path, the added note's created_at,
+    and as_of plus overdue_days of a cadence.due run without --as-of (both follow the current time)."""
+    stable = json.loads(json.dumps(envelope))
+    data = stable.get("data", {})
+    if stable.get("command") == "init":
+        data.pop("db_path", None)
+    if stable.get("command") == "note.add":
+        data.get("note", {}).pop("created_at", None)
+    if stable.get("command") == "cadence.due" and "--as-of" not in argv:
+        data.pop("as_of", None)
+        for item in data.get("due", []):
+            item.pop("overdue_days", None)
+    return stable
+
+
 class DocsContractTest(unittest.TestCase):
     def test_relative_markdown_links_and_anchors_resolve(self) -> None:
         md_files = _collect_doc_files(include_all_agents=False)
@@ -1695,6 +1760,52 @@ class DocsContractTest(unittest.TestCase):
         for line in lines:
             envelope = json.loads(line)
             self.assertIs(envelope.get("ok"), True, line)
+
+    def test_readme_daily_loop_expected_output_parses(self) -> None:
+        argvs, envelopes, db_path = _readme_daily_loop_blocks(README_PATH.read_text(encoding="utf-8"))
+        self.assertTrue(db_path.startswith("/tmp/"), f"The daily loop must use a /tmp database, got {db_path!r}")
+        self.assertEqual(len(argvs), len(envelopes), "One JSON line per ./crm command in the daily-loop section.")
+        self.assertEqual(tuple(e.get("command") for e in envelopes), DAILY_LOOP_COMMANDS)
+        for envelope in envelopes:
+            self.assertIs(envelope.get("ok"), True, envelope)
+            self.assertEqual(envelope.get("mode"), "demo", envelope)
+        self.assertEqual(envelopes[0]["data"]["db_path"], db_path)
+        self.assertEqual(argvs[1], ["cadence", "due", "--as-of", "2025-03-04"])
+        self.assertEqual(argvs[5], ["cadence", "due", "--tier", "key"], "The last step must run without --as-of so the plain note is in range.")
+        first_due, plain_note, now_due = envelopes[1]["data"], envelopes[4]["data"]["note"], envelopes[5]["data"]
+        self.assertEqual([(i["contact"]["name"], i["overdue_days"]) for i in first_due["due"]], [("Mina Patel", 19)])
+        self.assertEqual(first_due["due"][0]["last_note"]["id"], 2)
+        self.assertEqual(first_due["due"][0]["last_note"]["channel"], "call")
+        self.assertEqual([f["id"] for f in first_due["due"][0]["open_followups"]], [1])
+        self.assertEqual(plain_note["channel"], "note")
+        # The plain note is at or before the run-time as_of, so it is in range and still must not reset the clock.
+        self.assertLessEqual(plain_note["created_at"], now_due["as_of"])
+        self.assertEqual([i["contact"]["name"] for i in now_due["due"]], ["Mina Patel"])
+        mina = now_due["due"][0]
+        self.assertEqual(mina["last_note"]["id"], 2, "A plain note must not reset the cadence clock.")
+        self.assertEqual(mina["last_interaction_at"], "2025-02-10T15:45:00Z")
+        self.assertEqual(mina["due_at"], "2025-02-13T15:45:00Z")
+        notes = envelopes[2]["data"]["notes"]
+        self.assertEqual([n["id"] for n in notes], sorted((n["id"] for n in notes), reverse=True))
+
+    def test_readme_daily_loop_reproduces_on_a_temp_db(self) -> None:
+        argvs, envelopes, db_path = _readme_daily_loop_blocks(README_PATH.read_text(encoding="utf-8"))
+        with tempfile.TemporaryDirectory(prefix="test-docs-daily-loop.") as tmp:
+            env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_CRM_")}
+            env["AGENT_CRM_DB"] = os.path.join(tmp, "crm.db")
+            for argv, expected in zip(argvs, envelopes):
+                proc = subprocess.run(
+                    [sys.executable, str(CRM_PATH), *argv], env=env, capture_output=True, text=True, timeout=60,
+                )
+                self.assertEqual(proc.returncode, 0, f"{argv}: {proc.stdout}{proc.stderr}")
+                actual = json.loads(proc.stdout)
+                if actual.get("command") == "init":
+                    self.assertEqual(actual["data"]["db_path"], env["AGENT_CRM_DB"])
+                self.assertEqual(
+                    _stable_daily_loop_envelope(actual, argv), _stable_daily_loop_envelope(expected, argv),
+                    f"README daily-loop output for ./crm {' '.join(argv)} no longer matches a real run.",
+                )
+        self.assertTrue(db_path)
 
     def test_readme_contract_rejects_stale_flags_and_unknown_error_codes(self) -> None:
         crm = _load_crm_module()

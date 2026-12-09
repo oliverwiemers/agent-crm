@@ -1,6 +1,6 @@
 # Design: relationship cadence
 
-Status: phase 1 implemented (schema v4, tiers). Phase 2 planned.
+Status: phase 1 (schema v4, tiers) and phase 2 (`cadence due`, `note list`) implemented.
 
 ## Goal
 
@@ -34,14 +34,22 @@ Phase 1 (shipped):
 - `contact add`, `contact list`, and `contact show` return `tier` (name or `null`).
 - `tier set` and `contact tier` with no effective change return `changed: false`, `audit_id: null`, and write no audit entry.
 
-Phase 2 (planned, not built): `cadence due [--as-of] [--tier] [--limit]` lists tiered contacts whose cadence has run out, with the last interaction note and open follow-ups. `note list [--since] [--before-id] [--limit]` lists notes across contacts, newest first, pageable, for the agent's intro scan.
+Phase 2 (shipped, no schema change):
 
-## Overdue rule (phase 2)
+- `cadence due [--as-of] [--tier] [--limit]`: tiered contacts whose cadence has run out, each with `tier`, `last_interaction_at`, `last_note` (the interaction note or `null`), `due_at`, `overdue_days`, and `open_followups`; `data` is `{as_of, due, truncated}`. An unknown `--tier` is `not_found`; `--limit` defaults to 20.
+- `note list [--since] [--before-id] [--limit]`: notes across contacts with `contact_name`, ordered by `id` descending (`id` is insertion order and the paging cursor, so pages never repeat or skip notes when `created_at` values are out of order), for the agent's intro scan. `--since` is inclusive (a date means `00:00:00Z`); `--before-id` keeps lower ids, so the last returned id pages back while `truncated` is `true`.
+- Both are reads: no actor, no audit entry. The README section "Daily outreach loop (relationship cadence)" shows a real demo run.
+
+## Overdue rule (phase 2, shipped)
 
 - Only contacts with a tier are listed.
 - Last interaction is the newest `call`, `email`, or `meeting` note at or before `as_of`; with none, the contact's `created_at`.
 - `due_at` = last interaction + `cadence_days`. Overdue when `due_at <= as_of`. A date-only `--as-of` means `23:59:59Z`.
+- `overdue_days` = whole days from `due_at` to `as_of`, `0` or more.
 - Order: most overdue first, then shorter cadence, then contact id. Date math runs in Python, not SQLite floats.
+- A note after `as_of` is ignored, so a past `--as-of` replays the list as it was. A malformed stored timestamp (only possible by a direct SQLite edit) returns `db_error` naming the table and row id.
+- A dangling `tier_id` counts as untiered and is skipped.
+- `note add` stamps the logging time, so a conversation reported days later resets the clock from then; there is no backdating flag.
 
 ## Audit entries
 
