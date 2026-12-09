@@ -34,10 +34,25 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
     throw new AcrmError('conflict', `${conflicts.length} row(s) changed after operation ${opId}`, 'revert the later operations that touched these rows first', { rows: conflicts });
   }
 
-  for (const c of [...changes].reverse()) {
-    if (c.kind === 'insert') deleteRow(db, c.tbl, c.row_id);
-    else if (c.kind === 'update') updateImage(db, c.tbl, c.row_id, JSON.parse(c.before!) as Image);
-    else insertImage(db, c.tbl, JSON.parse(c.before!) as Image);
+  // The caller holds the op's transaction, but the refusal must not depend on its rollback: a savepoint undoes a half-applied revert here.
+  db.exec('SAVEPOINT acrm_revert');
+  let current: ChangeRow | undefined;
+  try {
+    for (const c of [...changes].reverse()) {
+      current = c;
+      if (c.kind === 'insert') deleteRow(db, c.tbl, c.row_id);
+      else if (c.kind === 'update') updateImage(db, c.tbl, c.row_id, JSON.parse(c.before!) as Image);
+      else insertImage(db, c.tbl, JSON.parse(c.before!) as Image);
+    }
+    db.exec('RELEASE acrm_revert');
+  } catch (e) {
+    db.exec('ROLLBACK TO acrm_revert');
+    db.exec('RELEASE acrm_revert');
+    if (current !== undefined && e instanceof Error && /constraint/i.test(e.message)) {
+      throw new AcrmError('conflict', `cannot revert ${opId}: ${current.tbl} ${current.row_id} is blocked by a later row (${e.message})`,
+        'remove or re-point the records that reference this row, or revert the later operation that added them first', { rows: [{ tbl: current.tbl, row_id: current.row_id }] });
+    }
+    throw e;
   }
   return { reverted: changes.length, rows };
 }

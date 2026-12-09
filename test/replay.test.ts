@@ -131,3 +131,45 @@ test('replay refuses a logged step the migration list does not contain', () => {
       (e: unknown) => e instanceof AcrmError && e.code === 'internal');
   } finally { s.done(); }
 });
+
+test('diffAudited reports storage-type drift: a value stored as a blob instead of text', () => {
+  const s = setup();
+  try {
+    withOp(s.rt, s.db, () => s.db.raw.prepare('INSERT INTO companies(id,name,created_at,updated_at) VALUES(?,?,?,?)').run('com_1', '5', 't', 't'));
+    const target = replayed(s.db);
+    assert.deepEqual(diffAudited(s.db.raw, target), []);
+    const raw = rawConnection(s.rt);
+    for (const row of raw.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'acrm_%'").all() as { name: string }[]) raw.exec(`DROP TRIGGER "${row.name}"`);
+    raw.exec("UPDATE companies SET name = CAST(name AS BLOB) WHERE id = 'com_1'");
+    raw.close();
+    const diff = diffAudited(s.db.raw, target);
+    assert.ok(diff.some((d) => d.includes('companies') && d.includes('com_1')), diff.join('\n'));
+  } finally { s.done(); }
+});
+
+test('replay reproduces rows touched more than once in one op', () => {
+  const s = setup();
+  try {
+    withOp(s.rt, s.db, () => {
+      const run = (sql: string) => s.db.raw.exec(sql);
+      run("INSERT INTO companies(id,name,created_at,updated_at) VALUES('com_1','One','t','t')");
+      run("UPDATE companies SET name = 'One!' WHERE id = 'com_1'");
+      run("INSERT INTO companies(id,name,created_at,updated_at) VALUES('com_2','Two','t','t')");
+    });
+    withOp(s.rt, s.db, () => {
+      s.db.raw.exec("UPDATE companies SET name = 'Two!' WHERE id = 'com_2'");
+      s.db.raw.exec("DELETE FROM companies WHERE id = 'com_2'");
+    });
+    assert.deepEqual(diffAudited(s.db.raw, replayed(s.db)), []);
+  } finally { s.done(); }
+});
+
+test('replay refuses a target that is not empty', () => {
+  const s = setup();
+  try {
+    const target = new DatabaseSync(':memory:');
+    target.exec('CREATE TABLE companies (id TEXT PRIMARY KEY)');
+    assert.throws(() => replayInto(s.db.raw, target),
+      (e: unknown) => e instanceof AcrmError && e.code === 'internal' && e.hint.length > 0);
+  } finally { s.done(); }
+});

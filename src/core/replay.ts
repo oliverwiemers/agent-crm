@@ -43,6 +43,10 @@ function schemaStepSql(op: OpRow, migrations: Migration[]): string {
  * Schema steps re-run their sql; every other op contributes its audit_change rows in id order. The target has no triggers.
  */
 export function replayInto(source: DatabaseSync, target: DatabaseSync, migrations: Migration[] = MIGRATIONS): void {
+  const existing = target.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' LIMIT 1").get();
+  if (existing !== undefined) {
+    throw new AcrmError('internal', 'the replay target already has tables', 'replay into a new, empty database');
+  }
   const changesOf = source.prepare('SELECT tbl, row_id, kind, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id');
   for (const op of source.prepare('SELECT id, command, args FROM audit_op ORDER BY seq').iterate() as Iterable<unknown> as Iterable<OpRow>) {
     if (op.command === 'system.migrate' && (JSON.parse(op.args ?? '{}') as { kind?: string }).kind === 'schema') {
@@ -57,9 +61,12 @@ export function replayInto(source: DatabaseSync, target: DatabaseSync, migration
   }
 }
 
+/** Rows keyed by id, each column as quote(col) so the storage type (5, 5.0, '5', X'35') is part of the comparison. */
 function rowsById(db: DatabaseSync, table: string): Map<string, string> {
-  const rows = db.prepare(`SELECT * FROM ${q(table)}`).all() as { id: string }[];
-  return new Map(rows.map((r) => [r.id, canonicalJson(r)]));
+  const columns = (db.prepare(`PRAGMA table_info(${q(table)})`).all() as { name: string }[]).map((c) => c.name);
+  const select = columns.map((c) => `quote(${q(c)}) AS ${q(c)}`).join(', ');
+  const rows = db.prepare(`SELECT ${q('id')} AS __id, ${select} FROM ${q(table)}`).all() as unknown as ({ __id: string } & Record<string, string>)[];
+  return new Map(rows.map(({ __id, ...quoted }) => [__id, canonicalJson(quoted)]));
 }
 
 /** Differences over every audited table of either database, as readable lines. [] when identical. */

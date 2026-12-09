@@ -128,3 +128,53 @@ test('schema_changed when the op ran under another schema version', () => {
     assert.ok(s.db.raw.prepare("SELECT 1 FROM companies WHERE id = 'com_1'").get());
   } finally { s.done(); }
 });
+
+test('conflict when a later row references a row the revert would delete; nothing is written', () => {
+  const s = setup();
+  try {
+    const a = addCompany(s, 'com_1', 'One');
+    withOp(s.rt, s.db, () => run(s.db, 'INSERT INTO people(id,name,company_id,created_at,updated_at) VALUES(?,?,?,?,?)', 'per_1', 'Ann', 'com_1', 't', 't'));
+    const hash = stateHash(s.db);
+    const changes = (s.db.raw.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n;
+    assert.throws(() => revert(s.rt, s.db, a), (e: unknown) =>
+      e instanceof AcrmError && e.code === 'conflict' && e.hint.length > 0 && JSON.stringify(e.details).includes('com_1'));
+    assert.equal(stateHash(s.db), hash);
+    assert.equal((s.db.raw.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n, changes);
+  } finally { s.done(); }
+});
+
+test('conflict when reverting a delete whose unique value was taken by another row; nothing is written', () => {
+  const s = setup();
+  try {
+    withOp(s.rt, s.db, () => run(s.db, 'INSERT INTO people(id,name,email,created_at,updated_at) VALUES(?,?,?,?,?)', 'per_1', 'Ann', 'a@x.test', 't', 't'));
+    const del = withOp(s.rt, s.db, () => run(s.db, "DELETE FROM people WHERE id = 'per_1'")).opId;
+    withOp(s.rt, s.db, () => run(s.db, 'INSERT INTO people(id,name,email,created_at,updated_at) VALUES(?,?,?,?,?)', 'per_2', 'Bob', 'a@x.test', 't', 't'));
+    const hash = stateHash(s.db);
+    const changes = (s.db.raw.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n;
+    assert.throws(() => revert(s.rt, s.db, del), (e: unknown) =>
+      e instanceof AcrmError && e.code === 'conflict' && e.hint.length > 0 && JSON.stringify(e.details).includes('per_1'));
+    assert.equal(stateHash(s.db), hash);
+    assert.equal((s.db.raw.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n, changes);
+  } finally { s.done(); }
+});
+
+test('revert restores the pre-op state when one op touched a row more than once', () => {
+  const s = setup();
+  try {
+    addCompany(s, 'com_0', 'Zero');
+    const before = stateHash(s.db);
+    const insThenUpd = withOp(s.rt, s.db, () => {
+      run(s.db, 'INSERT INTO companies(id,name,created_at,updated_at) VALUES(?,?,?,?)', 'com_1', 'One', 't', 't');
+      run(s.db, "UPDATE companies SET name = 'One!' WHERE id = 'com_1'");
+    }).opId;
+    revert(s.rt, s.db, insThenUpd);
+    assert.equal(stateHash(s.db), before);
+
+    const updThenDel = withOp(s.rt, s.db, () => {
+      run(s.db, "UPDATE companies SET name = 'Zero!' WHERE id = 'com_0'");
+      run(s.db, "DELETE FROM companies WHERE id = 'com_0'");
+    }).opId;
+    revert(s.rt, s.db, updThenDel);
+    assert.equal(stateHash(s.db), before);
+  } finally { s.done(); }
+});
