@@ -16,6 +16,8 @@ const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 const SQLITE_CONSTRAINT_UNIQUE = 2067;
 const DEFAULT_READ_RETENTION_DAYS = 90;
 const BUSY_HINT = 'retry in a moment';
+/** Machine-readable: a busy refusal is told apart from the other conflicts (a duplicate, a record still referenced) by details.busy. */
+const BUSY_DETAILS = { busy: true };
 const MAX_NAME_CHARS = 100;
 const MAX_LOGGED_ARG_NAMES = 50;
 const MAX_LOGGED_VALUE_CHARS = 8192;
@@ -33,7 +35,7 @@ function toAcrmError(rt: Runtime, e: unknown): AcrmError {
   const message = typeof err?.message === 'string' ? err.message : String(e);
   const code = typeof err?.errcode === 'number' ? err.errcode : null;
   if ((code !== null && ((code & 0xff) === SQLITE_BUSY || (code & 0xff) === SQLITE_LOCKED)) || /database is locked|SQLITE_BUSY/.test(message)) {
-    return new AcrmError('conflict', 'the database is busy', BUSY_HINT);
+    return new AcrmError('conflict', 'the database is busy', BUSY_HINT, BUSY_DETAILS);
   }
   if (code === SQLITE_CONSTRAINT_UNIQUE || code === SQLITE_CONSTRAINT_PRIMARYKEY || /UNIQUE constraint failed/.test(message)) {
     return new AcrmError('conflict', message, 'a record with these values already exists; look it up with the matching get or list command');
@@ -157,9 +159,9 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   /** Failed ops are written after the work is rolled back, in their own transaction. Without a usable database there is nothing to write to. */
   const fail = (e: unknown): Envelope => {
     let err = toAcrmError(rt, e);
-    const busy = err.code === 'conflict' && err.hint === BUSY_HINT;
+    const busy = err.code === 'conflict' && (err.details as { busy?: unknown } | undefined)?.busy === true;
     // After the effect ran, "retry" would be the wrong advice: the outcome is unknown.
-    if (busy && parentOp !== null) err = new AcrmError('conflict', 'the database was busy after the effect ran', BUSY_AFTER_EFFECT_HINT);
+    if (busy && parentOp !== null) err = new AcrmError('conflict', 'the database was busy after the effect ran', BUSY_AFTER_EFFECT_HINT, BUSY_DETAILS);
     let op: string | undefined;
     // A busy database is not worth a second busy timeout just to log the refusal, unless an effect already ran.
     if (db && !(busy && parentOp === null)) {

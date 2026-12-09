@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { verifyChain } from '../src/core/audit.ts';
+import { chainHash, verifyChain } from '../src/core/audit.ts';
 import { openDb } from '../src/core/db.ts';
 import { rawConnection, tempRuntime, withOp } from './helpers.ts';
 import type { Db } from '../src/core/db.ts';
@@ -107,6 +107,72 @@ test('I3: ok must be exactly 0 or 1, since the hash cannot tell 0 from -1 or 2',
     }
     tamper.exec('UPDATE audit_op SET ok = 0 WHERE seq = 3');
     assert.deepEqual(verifyChain(s.db.raw).problems, []);
+  } finally { tamper.close(); s.done(); }
+});
+
+test('I3: the chain commits to stored text, not to a reading of it', () => {
+  // Found by the property sweep: JSON re-serialised, NULL turned into '' and values of another type all verified clean.
+  const s = setup();
+  const tamper = rawConnection(s.rt);
+  try {
+    addCompany(s.rt, s.db, 'com_a');
+    for (const t of ['audit_op_upd', 'audit_change_upd']) tamper.exec(`DROP TRIGGER acrm_${t}`);
+    const attempts: [string, string][] = [
+      ["UPDATE audit_op SET args = ' ' || args WHERE seq = 3", 'args with added whitespace'],
+      ["UPDATE audit_op SET result_summary = 'null' WHERE seq = 3 AND result_summary IS NULL", 'NULL result_summary as the text null'],
+      ["UPDATE audit_op SET reason = '' WHERE seq = 3", 'NULL reason as the empty string'],
+      ["UPDATE audit_op SET ts = 5 WHERE seq = 3", 'ts as a number'],
+      ["UPDATE audit_op SET ok = 2 WHERE seq = 3", 'ok as 2'],
+      ["UPDATE audit_change SET id = id + 1000 WHERE row_id = 'com_a'", 'a change id'],
+    ];
+    const original = tamper.prepare('SELECT args, result_summary, reason, ts, ok FROM audit_op WHERE seq = 3').get() as Record<string, never>;
+    for (const [sql, what] of attempts) {
+      tamper.exec(sql);
+      assert.ok(verifyChain(s.db.raw).problems.length > 0, `${what} went unnoticed`);
+      tamper.prepare('UPDATE audit_op SET args = ?, result_summary = ?, reason = ?, ts = ?, ok = ? WHERE seq = 3').run(original.args, original.result_summary, original.reason, original.ts, original.ok);
+      tamper.exec("UPDATE audit_change SET id = id % 1000 WHERE row_id = 'com_a'");
+    }
+    assert.deepEqual(verifyChain(s.db.raw).problems, []);
+  } finally { tamper.close(); s.done(); }
+});
+
+test('verifyChain reports odd stored values as problems and does not throw', () => {
+  const s = setup();
+  const tamper = rawConnection(s.rt);
+  try {
+    addCompany(s.rt, s.db, 'com_a');
+    for (const t of ['audit_op_upd', 'audit_change_upd']) tamper.exec(`DROP TRIGGER acrm_${t}`);
+    tamper.exec("UPDATE audit_op SET args = X'ff00' WHERE seq = 3");
+    tamper.exec("UPDATE audit_change SET \"after\" = X'0102' WHERE row_id = 'com_a'");
+    tamper.exec("UPDATE audit_op SET reason = 1.5e300 * 1e300 WHERE seq = 2");
+    const report = verifyChain(s.db.raw);
+    assert.equal(report.ok, false);
+    assert.ok(report.problems.length >= 2);
+  } finally { tamper.close(); s.done(); }
+});
+
+test('prev_hash links are checked: a middle op without changes removed and the later ops renumbered and rehashed', () => {
+  const s = setup();
+  const tamper = rawConnection(s.rt);
+  try {
+    addCompany(s.rt, s.db, 'com_a');
+    withOp(s.rt, s.db, () => undefined, { command: 'test.noop' });
+    addCompany(s.rt, s.db, 'com_b');
+    addCompany(s.rt, s.db, 'com_c');
+    for (const t of ['audit_op_upd', 'audit_op_del']) tamper.exec(`DROP TRIGGER acrm_${t}`);
+    const noop = s.db.raw.prepare("SELECT seq FROM audit_op WHERE command = 'test.noop'").get() as { seq: number };
+    tamper.exec(`DELETE FROM audit_op WHERE seq = ${noop.seq}`);
+    // renumber and rehash every later op from its own stored prev_hash (the forger keeps each op's prev_hash as it was)
+    const later = tamper.prepare('SELECT * FROM audit_op WHERE seq > ? ORDER BY seq').all(noop.seq) as Record<string, unknown>[];
+    for (const op of later) {
+      const seq = (op.seq as number) - 1;
+      const changes = tamper.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(op.id as string) as Record<string, unknown>[];
+      const hash = chainHash(op.prev_hash as string | null, { ...op, seq } as never, changes as never);
+      tamper.prepare('UPDATE audit_op SET seq = ?, hash = ? WHERE seq = ?').run(seq, hash, op.seq as number);
+    }
+    const kinds = verifyChain(s.db.raw).problems.map((p) => p.kind);
+    assert.ok(kinds.includes('prev_mismatch'), kinds.join(','));
+    assert.ok(!kinds.includes('seq_gap') && !kinds.includes('hash_mismatch'), `only the prev_hash link should be wrong: ${kinds.join(',')}`);
   } finally { tamper.close(); s.done(); }
 });
 

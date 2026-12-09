@@ -592,6 +592,7 @@ test('staged: end hits busy after effect ran -> the hint says the effect may hav
   assert.match(err.hint, /effect may already have happened/);
   assert.match(err.hint, /check the record's state/);
   assert.doesNotMatch(err.hint, /retry in a moment/);
+  assert.deepEqual(err.details, { busy: true });
   assert.equal(hooks.effectRuns, 1);
   assert.equal(f.query('SELECT * FROM idempotency WHERE envelope IS NULL').length, 1);
 });
@@ -747,6 +748,7 @@ test('database locked by another connection past the busy timeout -> conflict wi
     const err = failure(await f.run('t write', { id: 'a' }));
     assert.equal(err.code, 'conflict');
     assert.equal(err.hint, 'retry in a moment');
+    assert.deepEqual(err.details, { busy: true }, 'a busy refusal is machine-readable');
   } finally {
     other.exec('ROLLBACK');
     other.close();

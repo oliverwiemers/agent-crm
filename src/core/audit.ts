@@ -7,30 +7,34 @@ export interface OpInput {
   ok: boolean; errorCode: string | null; resultSummary: unknown; parentOp: string | null; evidence: unknown; schemaVersion: number;
 }
 
-interface ChangeRow { tbl: string; row_id: string; kind: string; before: string | null; after: string | null }
-interface OpRow {
+export interface ChangeRow { id: number; tbl: string; row_id: string; kind: string; before: string | null; after: string | null }
+export interface OpRow {
   seq: number; id: string; ts: string; agent_id: string | null; agent_name: string | null; session: string | null;
   interface: string; command: string; args: string | null; reason: string | null; attest_human: string | null;
   ok: number; error_code: string | null; result_summary: string | null; parent_op: string | null; evidence: string | null;
   schema_version: number; change_count: number; prev_hash: string | null; hash: string;
 }
 
-const parseJson = (text: string | null): unknown => (text === null ? null : JSON.parse(text));
 const storeJson = (value: unknown): string | null => (value === null || value === undefined ? null : canonicalJson(value));
 
-function chainHash(prevHash: string | null, op: OpRow, changes: ChangeRow[]): string {
+/**
+ * The hash commits to the stored values exactly, not to a reading of them: every column as stored (JSON columns as their text,
+ * `ok` as its number) and the op's changes in id order, each with its id. Re-serialising JSON, turning NULL into '' or 0 into -1
+ * all change the hash.
+ */
+export function chainHash(prevHash: string | null, op: OpRow, changes: ChangeRow[]): string {
   const body = canonicalJson({
     seq: op.seq, id: op.id, ts: op.ts, agent_id: op.agent_id, agent_name: op.agent_name, session: op.session,
-    interface: op.interface, command: op.command, args: parseJson(op.args), reason: op.reason, attest_human: op.attest_human,
-    ok: op.ok === 1, error_code: op.error_code, result_summary: parseJson(op.result_summary), parent_op: op.parent_op,
-    evidence: parseJson(op.evidence), schema_version: op.schema_version,
-    changes: changes.map((c) => ({ tbl: c.tbl, row_id: c.row_id, kind: c.kind, before: parseJson(c.before), after: parseJson(c.after) })),
+    interface: op.interface, command: op.command, args: op.args, reason: op.reason, attest_human: op.attest_human,
+    ok: op.ok, error_code: op.error_code, result_summary: op.result_summary, parent_op: op.parent_op,
+    evidence: op.evidence, schema_version: op.schema_version, change_count: op.change_count,
+    changes: changes.map((c) => ({ id: c.id, tbl: c.tbl, row_id: c.row_id, kind: c.kind, before: c.before, after: c.after })),
   });
   return sha256Hex((prevHash ?? '') + '\n' + body);
 }
 
 const changesOf = (db: DatabaseSync, opId: string): ChangeRow[] =>
-  db.prepare('SELECT tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[];
+  db.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[];
 
 /** Writes the audit_op row for the changes captured under op.id. The caller holds BEGIN IMMEDIATE. */
 export function appendOp(db: DatabaseSync, op: OpInput): { seq: number; hash: string; changeCount: number } {
@@ -69,15 +73,13 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
     if (op.seq !== expectedSeq) problems.push({ seq: op.seq, kind: 'seq_gap', detail: `expected seq ${expectedSeq}, found ${op.seq}` });
     expectedSeq = op.seq + 1;
     if (op.prev_hash !== prevHash) problems.push({ seq: op.seq, kind: 'prev_mismatch', detail: `prev_hash ${op.prev_hash} does not match the previous op's hash ${prevHash}` });
-    // The hash covers ok only as `ok === 1`, so 0 and any other number would hash alike; ok is a flag and must be exactly 0 or 1.
-    if (op.ok !== 0 && op.ok !== 1) problems.push({ seq: op.seq, kind: 'hash_mismatch', detail: `ok is ${String(op.ok)}, not 0 or 1` });
     const changes = changesOf(db, op.id);
     if (changes.length !== op.change_count) problems.push({ seq: op.seq, kind: 'change_count_mismatch', detail: `op records ${op.change_count} changes, found ${changes.length}` });
     let recomputed: string | null = null;
     try {
       recomputed = chainHash(op.prev_hash, op, changes);
     } catch (e) {
-      problems.push({ seq: op.seq, kind: 'hash_mismatch', detail: `stored values are not valid JSON: ${(e as Error).message}` });
+      problems.push({ seq: op.seq, kind: 'hash_mismatch', detail: `the stored values cannot be hashed: ${(e as Error).message}` });
     }
     if (recomputed !== null && recomputed !== op.hash) problems.push({ seq: op.seq, kind: 'hash_mismatch', detail: `stored hash ${op.hash} differs from recomputed ${recomputed}` });
     prevHash = op.hash;
