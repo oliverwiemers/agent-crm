@@ -41,6 +41,12 @@ export function openDb(rt: Runtime, opts: { create?: boolean; migrations?: Migra
     close() { raw.close(); },
   };
   try {
+    // Checked before any pragma or migration so a newer database is left untouched.
+    const newest = Math.max(0, ...(opts.migrations ?? MIGRATIONS).map((m) => m.version));
+    const found = db.schemaVersion();
+    if (found > newest) {
+      throw new AcrmError('schema_changed', `database is at schema version ${found}, newer than this code (${newest})`, 'run `acrm update` to get a version that understands this database');
+    }
     raw.exec(`PRAGMA busy_timeout = ${busyTimeout(rt)}`);
     raw.exec('PRAGMA journal_mode = WAL');
     raw.exec('PRAGMA synchronous = FULL');

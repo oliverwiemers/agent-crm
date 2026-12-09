@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync } from 'node:fs';
+import { existsSync, readdirSync, readFileSync } from 'node:fs';
 import { AcrmError } from '../src/core/errors.ts';
 import { openDb } from '../src/core/db.ts';
 import { MIGRATIONS } from '../src/core/migrations.ts';
@@ -211,4 +211,20 @@ test('non-ASCII values survive the change images', () => {
     const row = s.db.raw.prepare('SELECT "after" AS a FROM audit_change WHERE op_id = ?').get(opId) as { a: string };
     assert.equal(JSON.parse(row.a).name, 'Zoë Müller 🎉');
   } finally { s.done(); }
+});
+
+test('a database newer than this code is refused with schema_changed and left untouched', () => {
+  const t = tempRuntime();
+  try {
+    const db = openDb(t.rt, { create: true });
+    db.raw.exec('PRAGMA user_version = 99');
+    db.close();
+    const snapshot = () => ({ bytes: readFileSync(t.rt.paths.dbPath).toString('hex'), files: readdirSync(t.rt.paths.home).sort() });
+    const before = snapshot();
+    assert.throws(() => openDb(t.rt), (e: unknown) => e instanceof AcrmError && e.code === 'schema_changed' && /acrm update/.test(e.hint));
+    assert.deepEqual(snapshot(), before);
+    const check = rawConnection(t.rt);
+    assert.equal((check.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 99);
+    check.close();
+  } finally { t.dispose(); }
 });

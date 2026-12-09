@@ -80,7 +80,7 @@ CREATE TABLE emails (
   sent_at TEXT,
   sent_via TEXT,
   self_reported INTEGER NOT NULL DEFAULT 0,
-  created_by_agent TEXT REFERENCES agents(id) ON DELETE RESTRICT,
+  created_by_agent TEXT,
   ${TS}
 );
 CREATE TABLE activities (
@@ -92,7 +92,7 @@ CREATE TABLE activities (
   company_id TEXT REFERENCES companies(id) ON DELETE RESTRICT,
   deal_id TEXT REFERENCES deals(id) ON DELETE RESTRICT,
   email_id TEXT REFERENCES emails(id) ON DELETE RESTRICT,
-  created_by_agent TEXT REFERENCES agents(id) ON DELETE RESTRICT,
+  created_by_agent TEXT,
   ${TS}
 );
 CREATE TABLE tasks (
@@ -104,7 +104,7 @@ CREATE TABLE tasks (
   person_id TEXT REFERENCES people(id) ON DELETE RESTRICT,
   company_id TEXT REFERENCES companies(id) ON DELETE RESTRICT,
   deal_id TEXT REFERENCES deals(id) ON DELETE RESTRICT,
-  assigned_agent TEXT REFERENCES agents(id) ON DELETE RESTRICT,
+  assigned_agent TEXT,
   completed_at TEXT,
   ${TS}
 );
