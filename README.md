@@ -23,7 +23,7 @@ For an AI agent with a shell that was given only the repository link. For the Py
 1. Clone into a fresh directory under `/tmp`.
 2. Initialize with `AGENT_CRM_DB` pointing to a database file in that directory. `./crm init` loads demo data only.
 3. Set `AGENT_CRM_ACTOR`.
-4. Run the self-check: write one demo contact, read it back, and verify the audit chain.
+4. Run the self-check: write one demo contact, read it back by the id that `contact add` returned, and verify the audit chain.
 
 ```sh
 git clone https://github.com/oliverwiemers/agent-crm.git /tmp/agent-crm-install-check/agent-crm
@@ -31,8 +31,10 @@ cd /tmp/agent-crm-install-check/agent-crm
 export AGENT_CRM_DB=/tmp/agent-crm-install-check/selfcheck.db
 ./crm init
 export AGENT_CRM_ACTOR="install-check"
-./crm contact add --kind person --name "Demo Check" --email "check@example.com"
-./crm contact show 5
+ADD_OUT=$(./crm contact add --kind person --name "Demo Check" --email "check@example.com")
+printf '%s\n' "$ADD_OUT"
+CONTACT_ID=$(printf '%s\n' "$ADD_OUT" | python3 -c "import json, sys; print(json.load(sys.stdin)['data']['contact']['id'])")
+./crm contact show "$CONTACT_ID"
 ./crm verify-audit
 ```
 
@@ -49,7 +51,7 @@ Expected output, one line per `./crm` command in order (`git clone` prints only 
 
 These values differ between runs: `created_at` (the time of the run), `head_hash` (depends on the database's random `db_id`), and `db_path` if you use another directory.
 
-The install works if every command exits 0, every envelope has `"ok": true`, the new contact has `"id": 5` and `"audit_id": 1`, and `verify-audit` reports `"bad_count": 0` and `"entries": 1`.
+The install works if every command exits 0, every envelope has `"ok": true`, `contact show` returns the same contact `id` that `contact add` returned, `contact add` reports `"audit_id": 1`, and `verify-audit` reports `"bad_count": 0` and `"entries": 1`.
 
 ## Run the CRM loop
 
