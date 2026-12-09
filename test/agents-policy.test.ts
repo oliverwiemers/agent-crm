@@ -1,0 +1,180 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { openDb } from '../src/core/db.ts';
+import { POLICY_KEYS, getPolicy } from '../src/commands/policy.ts';
+import type { Envelope } from '../src/core/types.ts';
+import { makeEnv, withOp } from './helpers.ts';
+import type { TestEnv } from './helpers.ts';
+
+type Row = Record<string, unknown>;
+const raw = (env: TestEnv, sql: string, ...params: unknown[]): Row[] => {
+  const db = env.openRaw();
+  try { return db.raw.prepare(sql).all(...(params as never[])).map((r) => ({ ...r })) as Row[]; } finally { db.close(); }
+};
+const failure = (e: Envelope) => {
+  assert.equal(e.ok, false, JSON.stringify(e));
+  return (e as Extract<Envelope, { ok: false }>).error;
+};
+
+test('agent register: admin only, role defaults to writer, names are unique and bounded', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const wendy = await env.ok('agent register', { name: 'wendy', kind: 'claude-code' });
+  assert.equal(wendy.role, 'writer');
+  assert.equal(wendy.kind, 'claude-code');
+  assert.equal(wendy.disabled, false);
+  assert.equal(wendy.email_send, null);
+  assert.equal(failure(await env.run('agent register', { name: 'wendy', kind: 'x' })).code, 'conflict');
+  assert.equal(failure(await env.run('agent register', { name: 'Bad Name', kind: 'x' })).code, 'validation');
+  assert.equal(failure(await env.run('agent register', { name: 'ok', kind: 'k'.repeat(101) })).code, 'validation');
+  assert.equal(failure(await env.run('agent register', { name: 'ok', kind: 'x', role: 'root' })).code, 'validation');
+  assert.equal(failure(await env.run('agent register', { name: 'zed', kind: 'x' }, { as: 'wendy' })).code, 'permission_denied');
+  assert.equal(raw(env, "SELECT * FROM agents WHERE name = 'zed'").length, 0);
+});
+
+test('agent list, show and whoami are readable by a reader', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'rita', kind: 'x', role: 'reader' });
+  const list = await env.ok('agent list', {}, { as: 'rita' });
+  assert.deepEqual(list.items.map((a: { name: string }) => a.name), ['system', 'tester', 'rita']);
+  const shown = await env.ok('agent show', { name: 'tester' }, { as: 'rita' });
+  assert.equal(shown.role, 'admin');
+  const me = await env.ok('agent whoami', {}, { as: 'rita' });
+  assert.equal(me.name, 'rita');
+  assert.equal(me.role, 'reader');
+  const missing = failure(await env.run('agent show', { name: 'ghost' }));
+  assert.equal(missing.code, 'not_found');
+  assert.match(missing.hint, /agent list/);
+});
+
+test('agent update needs admin and attestation; the attestation text is stored on the op', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'wendy', kind: 'x' });
+  assert.equal(failure(await env.run('agent update', { name: 'wendy', role: 'admin' }, { as: 'wendy', attestHuman: 'yes' })).code, 'permission_denied');
+  assert.equal(failure(await env.run('agent update', { name: 'wendy', role: 'reader' })).code, 'attestation_required');
+  assert.equal(raw(env, "SELECT role FROM agents WHERE name = 'wendy'")[0]!.role, 'writer');
+  const words = 'Sam said: "yes, make wendy a reader"\nthanks';
+  const updated = await env.ok('agent update', { name: 'wendy', role: 'reader', email_send: 'ask' }, { attestHuman: words });
+  assert.equal(updated.role, 'reader');
+  assert.equal(updated.email_send, 'ask');
+  const op = raw(env, "SELECT attest_human, ok FROM audit_op WHERE command = 'agent update' AND ok = 1")[0]!;
+  assert.equal(op.attest_human, words);
+  const back = await env.ok('agent update', { name: 'wendy', email_send: 'inherit' }, { attestHuman: 'ok' });
+  assert.equal(back.email_send, null);
+  assert.equal(failure(await env.run('agent update', { name: 'wendy', email_send: 'sometimes' }, { attestHuman: 'ok' })).code, 'validation');
+  assert.equal(failure(await env.run('agent update', { name: 'wendy' }, { attestHuman: 'ok' })).code, 'validation');
+  assert.equal(failure(await env.run('agent update', { name: 'ghost', role: 'reader' }, { attestHuman: 'ok' })).code, 'not_found');
+});
+
+test('an update that changes nothing writes no row change', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'wendy', kind: 'x' });
+  const before = raw(env, 'SELECT * FROM audit_change').length;
+  await env.ok('agent update', { name: 'wendy', role: 'writer', disabled: false }, { attestHuman: 'ok' });
+  assert.equal(raw(env, 'SELECT * FROM audit_change').length, before);
+});
+
+test('disabled agent is refused; system agent cannot be updated', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'wendy', kind: 'x' });
+  await env.ok('agent update', { name: 'wendy', disabled: true }, { attestHuman: 'ok' });
+  assert.equal(failure(await env.run('agent list', {}, { as: 'wendy' })).code, 'agent_disabled');
+  await env.ok('agent update', { name: 'wendy', disabled: false }, { attestHuman: 'ok' });
+  assert.equal((await env.run('agent list', {}, { as: 'wendy' })).ok, true);
+
+  const sys = failure(await env.run('agent update', { name: 'system', role: 'reader' }, { attestHuman: 'ok' }));
+  assert.equal(sys.code, 'permission_denied');
+  assert.match(sys.message, /system/);
+  assert.equal(raw(env, "SELECT role, disabled FROM agents WHERE id = 'agt_system'")[0]!.role, 'admin');
+  assert.equal(failure(await env.run('agent update', { name: 'system', disabled: true }, { attestHuman: 'ok' })).code, 'permission_denied');
+});
+
+test('agents cannot be deleted: there is no such command', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  assert.equal(env.registry.get('agent delete'), undefined);
+  const out = await env.cli(['agent', 'delete', 'tester', '--as', 'tester']);
+  assert.equal(out.code, 2);
+});
+
+test('policy get returns every key with its default; one key by name', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const all = await env.ok('policy get', {}, { as: 'tester' });
+  const byKey = Object.fromEntries(all.items.map((i: { key: string; value: unknown }) => [i.key, i.value]));
+  assert.deepEqual(Object.keys(byKey).sort(), Object.keys(POLICY_KEYS).sort());
+  for (const [key, def] of Object.entries(POLICY_KEYS)) assert.deepEqual(byKey[key], def.default, key);
+  assert.deepEqual(await env.ok('policy get', { key: 'email.send_mode' }), { key: 'email.send_mode', value: 'ask' });
+  const missing = failure(await env.run('policy get', { key: 'no.such' }));
+  assert.equal(missing.code, 'not_found');
+  assert.match(missing.hint, /policy get/);
+});
+
+test('policy set validates the value and requires a reason and attestation', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const g = { reason: 'because', attestHuman: 'the person said so' };
+  assert.equal(failure(await env.run('policy set', { key: 'email.send_mode', value: 'auto' }, { attestHuman: 'x' })).code, 'reason_required');
+  assert.equal(failure(await env.run('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'x' })).code, 'attestation_required');
+  const bad = failure(await env.run('policy set', { key: 'email.send_mode', value: 'bogus' }, g));
+  assert.equal(bad.code, 'validation');
+  assert.match(bad.hint, /off, ask, auto/);
+  assert.equal(failure(await env.run('policy set', { key: 'email.daily_cap', value: -1 }, g)).code, 'validation');
+  assert.equal(failure(await env.run('policy set', { key: 'email.daily_cap', value: 1.5 }, g)).code, 'validation');
+  assert.equal(failure(await env.run('policy set', { key: 'email.daily_cap', value: '10' }, g)).code, 'validation');
+  assert.equal(failure(await env.run('policy set', { key: 'deals.default_currency', value: 'usd' }, g)).code, 'validation');
+  const unknown = failure(await env.run('policy set', { key: 'no.such', value: 1 }, g));
+  assert.equal(unknown.code, 'validation');
+  assert.match(unknown.hint, /policy get/);
+  assert.equal(failure(await env.run('policy set', { key: 'email.send_mode' }, g)).code, 'validation');
+  assert.deepEqual(await env.ok('policy get', { key: 'email.send_mode' }), { key: 'email.send_mode', value: 'ask' });
+
+  assert.deepEqual(await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, g), { key: 'email.send_mode', value: 'auto' });
+  assert.deepEqual(await env.ok('policy get', { key: 'email.send_mode' }), { key: 'email.send_mode', value: 'auto' });
+  const op = raw(env, "SELECT reason, attest_human FROM audit_op WHERE command = 'policy set' AND ok = 1")[0]!;
+  assert.deepEqual(op, { reason: 'because', attest_human: 'the person said so' });
+  assert.equal(failure(await env.run('policy set', { key: 'email.send_mode', value: 'off' }, { ...g, as: 'wendy' })).code, 'unknown_agent');
+});
+
+test('policy set: setting the same value again changes no row', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const g = { reason: 'r', attestHuman: 'a' };
+  const before = raw(env, 'SELECT * FROM audit_change').length;
+  await env.ok('policy set', { key: 'email.daily_cap', value: 25 }, g);
+  assert.equal(raw(env, 'SELECT * FROM audit_change').length, before);
+});
+
+test('policy set deals.stages must include won and lost, with no duplicates', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const g = { reason: 'r', attestHuman: 'a' };
+  for (const value of [['lead', 'won'], ['lead', 'lost'], [], ['won', 'lost', 'won'], ['won', 'lost', 'Bad Stage'], ['won', 'lost', 5], 'won']) {
+    assert.equal(failure(await env.run('policy set', { key: 'deals.stages', value }, g)).code, 'validation', JSON.stringify(value));
+  }
+  const out = await env.ok('policy set', { key: 'deals.stages', value: ['new', 'won', 'lost'] }, g);
+  assert.deepEqual(out.value, ['new', 'won', 'lost']);
+  assert.deepEqual((await env.ok('policy get', { key: 'deals.stages' })).value, ['new', 'won', 'lost']);
+});
+
+test('getPolicy falls back to the default when the stored value is missing, malformed or invalid', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const db = openDb(env.rt);
+  try {
+    assert.equal(getPolicy<string>(db.raw, 'email.send_mode'), 'ask');
+    for (const bad of ['not json', '"bogus"', '7']) {
+      withOp(env.rt, db, () => db.raw.prepare("UPDATE policy SET value = ? WHERE id = 'email.send_mode'").run(bad));
+      assert.equal(getPolicy<string>(db.raw, 'email.send_mode'), 'ask', bad);
+    }
+    withOp(env.rt, db, () => db.raw.prepare("UPDATE policy SET value = '\"off\"' WHERE id = 'email.send_mode'").run());
+    assert.equal(getPolicy<string>(db.raw, 'email.send_mode'), 'off');
+    withOp(env.rt, db, () => db.raw.prepare("UPDATE policy SET id = 'zzz' WHERE id = 'email.daily_cap'").run());
+    assert.equal(getPolicy<number>(db.raw, 'email.daily_cap'), 25);
+    assert.throws(() => getPolicy(db.raw, 'no.such'), /no\.such/);
+  } finally { db.close(); }
+});

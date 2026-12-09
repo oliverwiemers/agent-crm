@@ -1,0 +1,93 @@
+import type { DatabaseSync } from 'node:sqlite';
+import { AcrmError } from '../core/errors.ts';
+import type { CommandDef } from '../core/registry.ts';
+import type { Schema } from '../core/validate.ts';
+
+export const AGENT_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]{0,62}$';
+const SYSTEM_AGENT_ID = 'agt_system';
+
+interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; created_at: string; updated_at: string }
+
+const view = (row: AgentRow) => ({
+  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1,
+  created_at: row.created_at, updated_at: row.updated_at,
+});
+
+function findAgent(db: DatabaseSync, name: string): AgentRow {
+  const row = db.prepare('SELECT * FROM agents WHERE name = ?').get(name) as AgentRow | undefined;
+  if (!row) throw new AcrmError('not_found', `no agent named "${name.slice(0, 100)}"`, 'run `acrm agent list` to see the registered agents');
+  return row;
+}
+
+const nameArg: Schema = { type: 'string', maxLength: 100 };
+const kindArg: Schema = { type: 'string', minLength: 1, maxLength: 100, description: 'what the agent is, for example claude-code or codex' };
+
+const register: CommandDef = {
+  name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin',
+  args: {
+    type: 'object', required: ['name', 'kind'], additionalProperties: false,
+    properties: { name: { type: 'string', pattern: AGENT_NAME_PATTERN }, kind: kindArg, role: { type: 'string', enum: ['reader', 'writer', 'admin'], default: 'writer' } },
+  },
+  examples: ['acrm agent register --name wendy --kind claude-code --as me', 'acrm agent register --name rita --kind codex --role reader --as me'],
+  handler(ctx, args) {
+    const taken = ctx.db.prepare('SELECT id FROM agents WHERE name = ?').get(args.name);
+    if (taken) throw new AcrmError('conflict', `an agent named "${args.name}" already exists`, 'pick another name, or run `acrm agent show` to see the existing one');
+    const id = ctx.newId('agt');
+    ctx.db.prepare('INSERT INTO agents(id, name, kind, role, email_send, disabled, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 0, ?, ?)')
+      .run(id, args.name, args.kind, args.role, ctx.now, ctx.now);
+    return view(findAgent(ctx.db, args.name));
+  },
+};
+
+const list: CommandDef = {
+  name: 'agent list', summary: 'List the registered agents', kind: 'read', role: 'reader',
+  args: { type: 'object', additionalProperties: false },
+  examples: ['acrm agent list --as me'],
+  handler: (ctx) => ({ items: (ctx.db.prepare('SELECT * FROM agents ORDER BY created_at, rowid').all() as unknown as AgentRow[]).map(view) }),
+};
+
+const show: CommandDef = {
+  name: 'agent show', summary: 'Show one agent', kind: 'read', role: 'reader', positional: ['name'],
+  args: { type: 'object', required: ['name'], additionalProperties: false, properties: { name: nameArg } },
+  examples: ['acrm agent show wendy --as me'],
+  handler: (ctx, args) => view(findAgent(ctx.db, args.name)),
+};
+
+const whoami: CommandDef = {
+  name: 'agent whoami', summary: 'Show the calling agent', kind: 'read', role: 'reader',
+  args: { type: 'object', additionalProperties: false },
+  examples: ['acrm agent whoami --as me'],
+  handler: (ctx) => view(findAgent(ctx.db, ctx.actor.name)),
+};
+
+const update: CommandDef = {
+  name: 'agent update', summary: 'Change an agent\'s role, email send mode, or disabled state', kind: 'write', role: 'admin', sensitive: true, positional: ['name'],
+  args: {
+    type: 'object', required: ['name'], additionalProperties: false,
+    properties: {
+      name: nameArg,
+      role: { type: 'string', enum: ['reader', 'writer', 'admin'] },
+      email_send: { type: 'string', enum: ['off', 'ask', 'auto', 'inherit'], description: 'inherit follows the email.send_mode policy' },
+      disabled: { type: 'boolean' },
+    },
+  },
+  examples: ['acrm agent update wendy --role reader --as me --attest-human "<the person\'s words>"', 'acrm agent update wendy --disabled --as me --attest-human "<the person\'s words>"'],
+  handler(ctx, args) {
+    const row = findAgent(ctx.db, args.name);
+    if (row.id === SYSTEM_AGENT_ID) throw new AcrmError('permission_denied', 'the system agent cannot be changed', 'change a registered agent instead; `acrm agent list` shows them');
+    if (args.role === undefined && args.email_send === undefined && args.disabled === undefined) {
+      throw new AcrmError('validation', 'nothing to change', 'pass at least one of --role, --email-send, --disabled');
+    }
+    const next = {
+      role: args.role ?? row.role,
+      email_send: args.email_send === undefined ? row.email_send : args.email_send === 'inherit' ? null : args.email_send,
+      disabled: args.disabled === undefined ? row.disabled : args.disabled ? 1 : 0,
+    };
+    if (next.role !== row.role || next.email_send !== row.email_send || next.disabled !== row.disabled) {
+      ctx.db.prepare('UPDATE agents SET role = ?, email_send = ?, disabled = ?, updated_at = ? WHERE id = ?').run(next.role, next.email_send, next.disabled, ctx.now, row.id);
+    }
+    return view(findAgent(ctx.db, args.name));
+  },
+};
+
+export const agentCommands: CommandDef[] = [register, list, show, whoami, update];

@@ -1,0 +1,128 @@
+import { lstatSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { dirname, join } from 'node:path';
+import { AcrmError } from '../core/errors.ts';
+import { MIGRATIONS } from '../core/migrations.ts';
+import { nearest } from '../core/suggest.ts';
+import type { CommandDef } from '../core/registry.ts';
+import type { Runtime } from '../core/types.ts';
+import type { Schema } from '../core/validate.ts';
+import { VERSION } from '../version.ts';
+import { AGENT_NAME_PATTERN } from './agents.ts';
+
+type LinkStatus = 'created' | 'exists' | 'skipped' | 'foreign';
+
+/** Whether `path` is a symlink that resolves to the same file as `target`. */
+function isLauncherLink(path: string, target: string): boolean {
+  try { return lstatSync(path).isSymbolicLink() && realpathSync(path) === realpathSync(target); } catch { return false; }
+}
+
+function exists(path: string): boolean {
+  try { lstatSync(path); return true; } catch { return false; }
+}
+
+/** Links <HOME>/.local/bin/acrm to the launcher. Never replaces anything that is already there. */
+function linkLauncher(rt: Runtime, skip: boolean): { path: string; status: LinkStatus } {
+  const path = join(rt.env.HOME || homedir(), '.local', 'bin', 'acrm');
+  if (skip) return { path, status: 'skipped' };
+  const target = join(rt.paths.appDir, 'bin', 'acrm');
+  const settled = (): LinkStatus => (isLauncherLink(path, target) ? 'exists' : 'foreign');
+  if (exists(path)) return { path, status: settled() };
+  try {
+    mkdirSync(dirname(path), { recursive: true });
+    symlinkSync(target, path);
+  } catch (e) {
+    if ((e as { code?: string }).code === 'EEXIST') return { path, status: settled() };
+    throw new AcrmError('internal', `could not create ${path}: ${(e as { code?: string }).code ?? 'unknown error'}`, 'fix the permissions on that directory, or run `acrm setup` again with --no-link');
+  }
+  return { path, status: 'created' };
+}
+
+const setup: CommandDef = {
+  name: 'setup', summary: 'Create the database, register this agent, and link acrm into ~/.local/bin', kind: 'write', role: 'none', bootstrap: true,
+  args: {
+    type: 'object', required: ['agent_name'], additionalProperties: false,
+    properties: {
+      agent_name: { type: 'string', pattern: AGENT_NAME_PATTERN, description: 'the name this agent will pass as --as' },
+      harness: { type: 'string', minLength: 1, maxLength: 100, default: 'generic', description: 'which agent harness this is, for example claude-code' },
+      no_link: { type: 'boolean', description: 'do not link acrm into ~/.local/bin' },
+    },
+  },
+  examples: ['acrm setup --agent-name wendy --harness claude-code'],
+  handler(ctx, args) {
+    // Runs as the system agent on every call, so an agent that already exists is returned exactly as it is.
+    let agent = ctx.db.prepare('SELECT name, role FROM agents WHERE name = ?').get(args.agent_name) as { name: string; role: string } | undefined;
+    const created = agent === undefined;
+    if (!agent) {
+      const others = (ctx.db.prepare("SELECT COUNT(*) AS n FROM agents WHERE id <> 'agt_system'").get() as { n: number }).n;
+      const role = others === 0 ? 'admin' : 'writer';
+      ctx.db.prepare('INSERT INTO agents(id, name, kind, role, email_send, disabled, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 0, ?, ?)')
+        .run(ctx.newId('agt'), args.agent_name, args.harness, role, ctx.now, ctx.now);
+      agent = { name: args.agent_name, role };
+    }
+    const link = linkLauncher(ctx.rt, args.no_link === true);
+    const launcher = join(ctx.rt.paths.appDir, 'bin', 'acrm');
+    const nextSteps = [
+      `Check it works: ${launcher} agent whoami --as ${agent.name}`,
+      `See every command: ${launcher} help (pass --as ${agent.name} after the command)`,
+    ];
+    if (link.status === 'foreign') nextSteps.push(`${link.path} already exists and was left alone; use ${launcher} directly`);
+    if (link.status === 'created' || link.status === 'exists') nextSteps.push(`To type just acrm, make sure ${dirname(link.path)} is on PATH`);
+    return { home: ctx.rt.paths.home, db: ctx.rt.paths.dbPath, agent: { name: agent.name, role: agent.role, created }, link, next_steps: nextSteps };
+  },
+};
+
+const version: CommandDef = {
+  name: 'version', summary: 'Show the acrm, Node and schema versions', kind: 'meta', role: 'none',
+  args: { type: 'object', additionalProperties: false },
+  examples: ['acrm version'],
+  meta: () => ({ version: VERSION, node: process.version, schema_version: Math.max(...MIGRATIONS.map((m) => m.version)) }),
+};
+
+function usageLine(def: CommandDef): string {
+  const props = def.args.properties ?? {};
+  const required = new Set(def.args.required ?? []);
+  const positional = def.positional ?? [];
+  const parts = ['acrm', def.name, ...positional.map((name) => (required.has(name) ? `<${name}>` : `[${name}]`))];
+  for (const [name, schema] of Object.entries(props)) {
+    if (positional.includes(name)) continue;
+    const flag = `--${name.replaceAll('_', '-')}`;
+    const text = flag + (schema.type === 'boolean' ? '' : ` <${schema.type === 'array' ? 'value, repeatable' : Array.isArray(schema.type) ? schema.type[0]! : schema.type ?? 'json'}>`);
+    parts.push(required.has(name) ? text : `[${text}]`);
+  }
+  if (def.role !== 'none' && !def.bootstrap && def.kind !== 'meta') parts.push('--as <agent>');
+  if (def.requiresReason) parts.push('--reason "<why>"');
+  if (def.sensitive) parts.push('--attest-human "<the person\'s words>"');
+  return parts.join(' ');
+}
+
+const helpArgs: Schema = {
+  type: 'object', additionalProperties: false,
+  properties: {
+    command: { type: 'string', maxLength: 100, description: 'a command name, or its first word when `verb` gives the second' },
+    verb: { type: 'string', maxLength: 100, description: 'the second word of a two-word command' },
+  },
+};
+
+const help: CommandDef = {
+  name: 'help', summary: 'List the commands, or describe one', kind: 'meta', role: 'none', positional: ['command', 'verb'], args: helpArgs,
+  examples: ['acrm help', 'acrm help agent list', 'acrm help setup'],
+  meta(m, args) {
+    if (args.command === undefined && args.verb === undefined) {
+      return { commands: m.registry.list().map((d) => ({ name: d.name, summary: d.summary, kind: d.kind, role: d.role })).sort((a, b) => a.name.localeCompare(b.name)) };
+    }
+    if (args.command === undefined) throw new AcrmError('validation', '"verb" needs "command"', 'give the whole name, for example `acrm help agent list`');
+    const name = args.verb === undefined ? args.command : `${args.command} ${args.verb}`;
+    const def = m.registry.get(name);
+    if (!def) {
+      const close = nearest(name, m.registry.list().map((d) => d.name));
+      throw new AcrmError('not_found', `no command named "${name.slice(0, 100)}"`, close ? `did you mean \`acrm help ${close}\`? \`acrm help\` lists every command` : 'run `acrm help` to list the commands');
+    }
+    return {
+      name: def.name, summary: def.summary, kind: def.kind, role: def.role, usage: usageLine(def), args: def.args, positional: def.positional ?? [],
+      sensitive: def.sensitive === true, requires_reason: def.requiresReason === true, examples: def.examples ?? [],
+    };
+  },
+};
+
+export const systemCommands: CommandDef[] = [setup, version, help];
