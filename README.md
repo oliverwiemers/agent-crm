@@ -16,6 +16,41 @@ cd agent-crm
 
 `./crm init` creates the database from `demo.json` only when the database file is absent or zero bytes. If an `agent-crm` database already exists, `./crm init` leaves it untouched and returns `created: false`.
 
+## Install for agents
+
+For an AI agent with a shell that was given only the repository link. For the Python version you need, see [Install](#install).
+
+1. Clone into a fresh directory under `/tmp`.
+2. Initialize with `AGENT_CRM_DB` pointing to a database file in that directory. `./crm init` loads demo data only.
+3. Set `AGENT_CRM_ACTOR`.
+4. Run the self-check: write one demo contact, read it back, and verify the audit chain.
+
+```sh
+git clone https://github.com/oliverwiemers/agent-crm.git /tmp/agent-crm-install-check/agent-crm
+cd /tmp/agent-crm-install-check/agent-crm
+export AGENT_CRM_DB=/tmp/agent-crm-install-check/selfcheck.db
+./crm init
+export AGENT_CRM_ACTOR="install-check"
+./crm contact add --kind person --name "Demo Check" --email "check@example.com"
+./crm contact show 5
+./crm verify-audit
+```
+
+If `/tmp/agent-crm-install-check` already exists from an earlier run, use a new directory name in every command, including `AGENT_CRM_DB`.
+
+Expected output, one line per `./crm` command in order (`git clone` prints only `Cloning into '/tmp/agent-crm-install-check/agent-crm'...` on stderr):
+
+```json
+{"ok": true, "command": "init", "mode": "demo", "data": {"db_path": "/tmp/agent-crm-install-check/selfcheck.db", "created": true, "contacts": 4, "notes": 3, "followups": 4, "audit_entries": 0}}
+{"ok": true, "command": "contact.add", "mode": "demo", "data": {"contact": {"id": 5, "kind": "person", "name": "Demo Check", "email": "check@example.com", "created_at": "2026-12-09T12:49:07Z"}, "audit_id": 1}}
+{"ok": true, "command": "contact.show", "mode": "demo", "data": {"contact": {"id": 5, "kind": "person", "name": "Demo Check", "email": "check@example.com", "created_at": "2026-12-09T12:49:07Z"}, "notes": [], "followups": []}}
+{"ok": true, "command": "verify-audit", "mode": "demo", "data": {"entries": 1, "head_hash": "b2b4aaccaf543117a0aa54f32619a0351b60b154460f0a652942965b99d8baf8", "redacted": 0, "bad_count": 0, "bad_ids": [], "first_bad_id": null}}
+```
+
+These values differ between runs: `created_at` (the time of the run), `head_hash` (depends on the database's random `db_id`), and `db_path` if you use another directory.
+
+The install works if every command exits 0, every envelope has `"ok": true`, the new contact has `"id": 5` and `"audit_id": 1`, and `verify-audit` reports `"bad_count": 0` and `"entries": 1`.
+
 ## Run the CRM loop
 
 Every write command (`contact add`, `note add`, `followup add`, `followup close`, and `reset`) requires an actor name from `--actor <name>` after the subcommand or from the `AGENT_CRM_ACTOR` environment variable. When `--actor` is passed, it overrides `AGENT_CRM_ACTOR`, and an explicitly empty or whitespace-only `--actor` returns `missing_actor` without falling back to `AGENT_CRM_ACTOR`. Read commands (`contact list`, `contact show`, `followup due`, `audit`, `verify-audit`, `status`, and `backup`) and `init` ignore `AGENT_CRM_ACTOR` and do not accept `--actor`.

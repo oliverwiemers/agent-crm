@@ -3,6 +3,7 @@ from __future__ import annotations
 import ast
 import importlib.machinery
 import importlib.util
+import json
 import os
 from pathlib import Path
 import re
@@ -1668,6 +1669,18 @@ class DocsContractTest(unittest.TestCase):
         problems = _check_readme_contract(readme_text, crm.COMMANDS, crm.ERROR_EXIT_CODES)
         if problems:
             self.fail("\n".join(problems))
+
+    def test_readme_install_for_agents_expected_output_parses(self) -> None:
+        readme_text = README_PATH.read_text(encoding="utf-8")
+        match = re.search(r"^## Install for agents[ \t]*$(.*?)(?=^## )", readme_text, re.MULTILINE | re.DOTALL)
+        self.assertIsNotNone(match, "README.md is missing the '## Install for agents' section.")
+        blocks = re.findall(r"^```json[ \t]*\n(.*?)^```[ \t]*$", match.group(1), re.MULTILINE | re.DOTALL)
+        self.assertEqual(len(blocks), 1, "Expected one ```json expected-output block in '## Install for agents'.")
+        lines = [line for line in blocks[0].splitlines() if line.strip()]
+        self.assertTrue(lines, "The ```json block in '## Install for agents' is empty.")
+        for line in lines:
+            envelope = json.loads(line)
+            self.assertIs(envelope.get("ok"), True, line)
 
     def test_readme_contract_rejects_stale_flags_and_unknown_error_codes(self) -> None:
         crm = _load_crm_module()
