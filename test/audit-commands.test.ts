@@ -341,3 +341,84 @@ test('every audit command documents itself with a summary and examples', async (
   const help = await env.ok('help', { command: 'audit log' });
   assert.ok(help.examples.length >= 2);
 });
+
+test('sensitive and agent-registering operations cannot be reverted', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const reg = await env.run('agent register', { name: 'wendy', kind: 'claude-code' });
+  const upd = await env.run('agent update', { name: 'wendy', role: 'reader' }, { attestHuman: 'the person said so' });
+  const pol = await env.run('policy set', { key: 'email.daily_cap', value: 99 }, { reason: 'raise', attestHuman: 'the person said so' });
+  for (const e of [reg, upd, pol]) assert.ok(e.ok, JSON.stringify(e));
+  const snap = async () => JSON.stringify([await env.ok('agent list'), await env.ok('policy get', { key: 'email.daily_cap' }), (await env.ok('audit head')).seq]);
+  const before = await snap();
+  for (const e of [reg, upd, pol]) {
+    const err = failure(await env.run('audit revert', { op: e.op! }, { reason: 'undo' }));
+    assert.equal(err.code, 'not_revertible');
+    assert.match(err.hint, /original command/);
+    assert.match(err.hint, /approval/);
+  }
+  const after = JSON.parse(await snap());
+  // only the three refused reverts were added to the log; agents and policy are unchanged
+  assert.deepEqual([JSON.parse(before)[0], JSON.parse(before)[1]], [after[0], after[1]]);
+  const co = await env.run('company add', { name: 'Acme' });
+  assert.ok(co.ok);
+  assert.ok((await env.run('audit revert', { op: co.op! }, { reason: 'undo' })).ok);
+  const help = await env.ok('help', { command: 'audit revert' });
+  assert.match(JSON.stringify(help), /sensitive|attest/);
+  assert.match(JSON.stringify(help), /agent register/);
+});
+
+test('history and log --entity include a later revert of that row', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const acme = await env.ok('company add', { name: 'Acme' });
+  env.clock.advance(1000);
+  const upd = await env.run('company update', { id: acme.id, name: 'Acme Inc' });
+  env.clock.advance(1000);
+  const rev = await env.run('audit revert', { op: upd.op! }, { reason: 'undo' });
+  assert.ok(rev.ok);
+  const h = await env.ok('audit history', { id: acme.id });
+  assert.deepEqual(h.items.map((i: Row) => i.command), ['company add', 'company update', 'audit revert']);
+  assert.equal(h.items[2].op, rev.op);
+  const l = await env.ok('audit log', { entity: acme.id });
+  assert.deepEqual(l.items.map((i: Row) => i.command), ['audit revert', 'company update', 'company add']);
+});
+
+test('include_reads paging is exact when an op and reads share one millisecond', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'wendy', kind: 'claude-code' });
+  const as = { as: 'wendy' };
+  await env.ok('company add', { name: 'A' }, as);
+  await env.ok('person list', {}, as);
+  await env.ok('company add', { name: 'B' }, as);
+  await env.ok('person list', {}, as);
+  await env.ok('company list', {}, as);
+  const window = { include_reads: true, agent: 'wendy' };
+  const whole = await env.ok('audit log', { ...window, limit: 500 });
+  assert.equal(whole.items.filter((i: Row) => i.read).length, 3);
+  assert.equal(whole.items.filter((i: Row) => i.op).length, 2);
+  assert.equal(new Set([...whole.items.map((i: Row) => i.ts), '2026-01-01T00:00:00.000Z']).size, 1);
+  const seen: Row[] = [];
+  let next: string | null = null;
+  do {
+    const page: Row = await env.ok('audit log', { ...window, limit: 1, ...(next ? { cursor: next } : {}) });
+    seen.push(...page.items);
+    next = page.next_cursor;
+  } while (next);
+  assert.deepEqual(seen, whole.items);
+});
+
+test('text format keeps one line per item whatever the stored command contains', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const bad = await env.run('evil\ncommand x\ty', {});
+  assert.equal(failure(bad).code, 'usage');
+  const out = await env.ok('audit log', { format: 'text', limit: 500 });
+  const lines: string[] = out.text.split('\n');
+  assert.equal(lines.length, out.items.length);
+  const line = lines.find((l) => l.includes('evil'))!;
+  assert.ok(line);
+  assert.match(line, /^\S+  tester  evil_command x_y  usage  0 changes  ""$/);
+  assert.ok(!/[\x00-\x1f\x7f]/.test(out.text.replace(/\n/g, '')));
+});

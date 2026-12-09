@@ -23,7 +23,7 @@ const nameArg: Schema = { type: 'string', maxLength: 100 };
 const kindArg: Schema = { type: 'string', minLength: 1, maxLength: 100, description: 'what the agent is, for example claude-code or codex' };
 
 const register: CommandDef = {
-  name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin',
+  name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin', revertible: false,
   args: {
     type: 'object', required: ['name', 'kind'], additionalProperties: false,
     properties: { name: { type: 'string', pattern: AGENT_NAME_PATTERN }, kind: kindArg, role: { type: 'string', enum: ['reader', 'writer', 'admin'], default: 'writer' } },

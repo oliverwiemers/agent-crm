@@ -57,8 +57,11 @@ function decodeCursor(text: string): Cursor {
 
 interface LogItem { ts: string; src: 'o' | 'r'; n: number; item: Row }
 
+/** A field of a text line. Control characters, odd whitespace and runs of spaces become underscores, so the line stays one line and the two-space separators stay unambiguous. */
+const token = (text: string | null): string => (text === null || text === '' ? '-' : text.replace(/[\p{Cc}\p{Cf}\p{Z}]/gu, (c) => (c === ' ' ? c : '_')).replace(/ {2,}/g, '_'));
+
 const logLine = (i: Row): string =>
-  `${i.ts}  ${i.agent ?? '-'}  ${i.command}  ${i.ok ? 'ok' : i.error_code}  ${i.change_count ?? 0} changes  ${JSON.stringify(i.reason ?? '')}`;
+  `${i.ts}  ${token(i.agent)}  ${token(i.command)}  ${i.ok ? 'ok' : token(i.error_code)}  ${i.change_count ?? 0} changes  ${JSON.stringify(i.reason ?? '')}`;
 
 const log: CommandDef = {
   name: 'audit log', kind: 'read', role: 'reader',
@@ -214,15 +217,23 @@ const head: CommandDef = {
 
 const revert: CommandDef = {
   name: 'audit revert', kind: 'write', role: 'admin', requiresReason: true, positional: ['op'],
-  summary: 'Undo one operation by applying its inverse as a new operation; refused if a later operation touched the same rows, or if the operation had outside effects such as an email send',
+  summary: 'Undo one operation by applying its inverse as a new operation. Refused for: operations that needed a human attestation (policy set, agent update), agent register, email sends and other outside effects, failed operations, and any whose rows a later operation changed',
   args: { type: 'object', required: ['op'], additionalProperties: false, properties: { op: opArg } },
   examples: ['acrm audit revert op_<id> --reason "deleted by mistake" --as me'],
   handler(ctx, args) {
+    const target = ctx.db.prepare('SELECT command, ok FROM audit_op WHERE id = ?').get(args.op) as { command: string; ok: number } | undefined;
+    const def = target === undefined ? undefined : ctx.registry.get(target.command);
+    if (target?.ok === 1 && def !== undefined && (def.sensitive || def.revertible === false)) {
+      throw new AcrmError('not_revertible', `${def.name} cannot be reverted`,
+        def.sensitive
+          ? `${def.name} needed a human attestation, and a revert would bypass it; make the opposite change with the original command, \`acrm ${def.name}\`, with the person's approval (--attest-human)`
+          : `agents are never deleted, so a registration stays; make the opposite change with the original command (\`acrm agent update\` disables an agent), with the person's approval`);
+    }
     const { reverted, rows } = revertOp(ctx.db, args.op, {
       schemaVersion: ctx.schemaVersion,
       revertible: (command) => {
         const def = ctx.registry.get(command);
-        return def !== undefined && def.kind === 'write' && def.bootstrap !== true;
+        return def !== undefined && def.kind === 'write' && def.bootstrap !== true && !def.sensitive && def.revertible !== false;
       },
     });
     return { reverted, rows, reverts: args.op };

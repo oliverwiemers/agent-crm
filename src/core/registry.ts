@@ -20,6 +20,9 @@ export interface CommandDef {
   bootstrap?: boolean;             // setup only: create the database, run as agt_system, no identity needed
   sensitive?: boolean;             // requires globals.attestHuman
   requiresReason?: boolean;
+  // false: `audit revert` refuses this command's operations (for example agent registration, because agents are never deleted).
+  // Sensitive, bootstrap and non-write commands are never revertible whatever this says.
+  revertible?: boolean;
   sends?: boolean;                 // true only on 'email send'
   batchable?: boolean;             // default true for read and write, always false for meta, staged, bootstrap
   // Logged as "[redacted]" and left out of the idempotency args hash: two calls that differ only in a secret arg count as the same call.

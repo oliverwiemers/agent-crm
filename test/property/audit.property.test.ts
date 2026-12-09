@@ -215,7 +215,9 @@ test('I10: reverting the last write op restores the exact previous state of all 
       } else {
         assert.equal(now, after, `a refused revert of ${last.command} changed audited tables: ${JSON.stringify(revert)}`);
         const row = db.prepare('SELECT ok, change_count FROM audit_op WHERE id = ?').get(opId) as { ok: number; change_count: number };
-        assert.ok(!(row.ok === 1 && row.change_count > 0), `the last op changed rows, nothing came after it, and revert still refused: ${JSON.stringify(revert)}`);
+        const def = env.registry.get(last.command);
+        const never = def !== undefined && (def.sensitive === true || def.revertible === false);
+        assert.ok(never || !(row.ok === 1 && row.change_count > 0), `the last op changed rows, nothing came after it, and revert still refused: ${JSON.stringify(revert)}`);
       }
       assertFaithful(db, 'after revert: ');
       await assertVerifyCommand(env);
