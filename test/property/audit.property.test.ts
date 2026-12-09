@@ -287,7 +287,8 @@ test('I11: repeating any successful write with the same idempotency key returns 
       // The pipeline claims a key only when a write command succeeds (auth, validation and the handler all passed): the key then
       // belongs to that agent, command and validated arguments. Later calls with the key must repeat exactly that call or be an idempotency_conflict.
       const claimed = new Map<string, { as: string; command: string; args: string; envelope: Envelope }>();
-      await runCalls(env, actions, { after: async (call) => {
+      let stateBefore = '';
+      await runCalls(env, actions, { before: () => { stateBefore = snapshot(db); }, after: async (call) => {
         const key = call.globals.idempotencyKey;
         const def = env.registry.get(call.command);
         if (key === undefined || def === undefined || def.kind !== 'write') return;
@@ -295,11 +296,14 @@ test('I11: repeating any successful write with the same idempotency key returns 
         const owner = claimed.get(key);
         if (owner !== undefined) {
           if (owner.as === mine.as && owner.command === mine.command && owner.args === mine.args) {
-            assert.deepEqual(call.envelope, owner.envelope, `reusing key ${key} for the same call gave another result`);
+            // the claiming agent may have been disabled or demoted since: that is refused before the key is looked up
+            const e = call.envelope;
+            if (e.ok || !BEFORE_THE_KEY.has(e.error.code)) assert.deepEqual(e, owner.envelope, `reusing key ${key} for the same call gave another result`);
           } else {
             const e = call.envelope;
             assert.ok(!e.ok, `key ${key} was claimed by ${owner.command} ${owner.args} as ${owner.as} and reused by ${call.command} ${mine.args} as ${mine.as}, and the call succeeded`);
             assert.ok(e.error.code === 'idempotency_conflict' || BEFORE_THE_KEY.has(e.error.code), `reusing key ${key} for another call gave ${e.error.code}`);
+            assert.equal(snapshot(db), stateBefore, 'the call that reused the key changed audited tables');
           }
           return;
         }

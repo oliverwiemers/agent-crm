@@ -18,7 +18,7 @@ function reversed(value: unknown): unknown {
 
 /** Values to try in a cell: empty, NULL where the schema allows, other types, and JSON that reads the same but is stored differently. */
 export function candidatesFor(column: Column, value: unknown): unknown[] {
-  const out: unknown[] = ['', 'x', 0, 1, -1, 2, 7, 1_000_000, new Uint8Array([1, 2])];
+  const out: unknown[] = ['', 'x', 0, 1, -1, 2, 7, 1_000_000, new Uint8Array([1, 2]), 9223372036854775807n, -9223372036854775808n, 9007199254740993n];
   if (!column.notnull) out.unshift(null);
   if (typeof value === 'number') out.push(value + 1, value - 1, value + 1000, value + 2000, value + 0.5, `${value}.0`, `${value}x`);
   if (value === null) out.push('null', '{}', 'x');

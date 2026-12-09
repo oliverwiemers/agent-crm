@@ -151,6 +151,21 @@ test('verifyChain reports odd stored values as problems and does not throw', () 
   } finally { tamper.close(); s.done(); }
 });
 
+test('verifyChain reports integers outside the safe range and keeps checking the later ops', () => {
+  const s = setup();
+  const tamper = rawConnection(s.rt);
+  try {
+    addCompany(s.rt, s.db, 'com_a');
+    addCompany(s.rt, s.db, 'com_b');
+    for (const t of ['audit_op_upd', 'audit_change_upd']) tamper.exec(`DROP TRIGGER acrm_${t}`);
+    tamper.exec('UPDATE audit_op SET ok = 9007199254740993 WHERE seq = 3');
+    tamper.exec("UPDATE audit_op SET reason = 'rewritten' WHERE seq = 4");
+    const problems = verifyChain(s.db.raw).problems;
+    assert.ok(problems.some((p) => p.seq === 3 && /outside the safe range/.test(p.detail)), JSON.stringify(problems));
+    assert.ok(problems.some((p) => p.seq === 4 && p.kind === 'hash_mismatch'), 'op 4 is still checked');
+  } finally { tamper.close(); s.done(); }
+});
+
 test('prev_hash links are checked: a middle op without changes removed and the later ops renumbered and rehashed', () => {
   const s = setup();
   const tamper = rawConnection(s.rt);

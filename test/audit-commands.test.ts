@@ -422,3 +422,25 @@ test('text format keeps one line per item whatever the stored command contains',
   assert.match(line, /^\S+  tester  evil_command x_y  usage  0 changes  ""$/);
   assert.ok(!/[\x00-\x1f\x7f]/.test(out.text.replace(/\n/g, '')));
 });
+
+test('audit verify answers with a report, not an error, when a stored integer is outside the safe range', async (t) => {
+  for (const [table, column, where] of [['audit_op', 'seq', 'seq = 3'], ['audit_change', 'id', 'id = 3'], ['audit_op', 'ok', 'seq = 3'], ['audit_op', 'change_count', 'seq = 3']] as const) {
+    for (const value of ['9223372036854775807', '-9223372036854775808', '9007199254740993']) {
+      const env = makeEnv();
+      t.after(env.dispose);
+      await busy(env);
+      const tamper = rawConnection(env.rt);
+      try {
+        for (const name of ['audit_op_upd', 'audit_op_del', 'audit_change_upd', 'audit_change_del']) tamper.exec(`DROP TRIGGER acrm_${name}`);
+        tamper.exec(`UPDATE ${table} SET ${column} = ${value} WHERE ${where}`);
+        const verify = await env.run('audit verify');
+        assert.ok(verify.ok, `${table}.${column} = ${value}: ${JSON.stringify(verify)}`);
+        const data = verify.data as { ok: boolean; chain_ok: boolean; problems: { detail: string }[]; replay: { ok: boolean } };
+        assert.equal(data.ok, false);
+        assert.equal(data.chain_ok, false);
+        const named = table === 'audit_op' ? /audit_op seq=/ : /change .*id = /;
+        assert.ok(data.problems.some((p) => named.test(p.detail) && p.detail.includes('outside the safe range')), JSON.stringify(data.problems));
+      } finally { tamper.close(); }
+    }
+  }
+});
