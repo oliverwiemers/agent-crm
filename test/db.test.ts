@@ -1,0 +1,214 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { existsSync, readdirSync } from 'node:fs';
+import { AcrmError } from '../src/core/errors.ts';
+import { openDb } from '../src/core/db.ts';
+import { MIGRATIONS } from '../src/core/migrations.ts';
+import type { Migration } from '../src/core/migrations.ts';
+import { auditedTables } from '../src/core/triggers.ts';
+import { rawConnection, tempRuntime, withOp } from './helpers.ts';
+
+function setup(env: Record<string, string> = {}) {
+  const t = tempRuntime();
+  Object.assign(t.rt.env, env);
+  const db = openDb(t.rt, { create: true });
+  return { ...t, db, done() { db.close(); t.dispose(); } };
+}
+
+const insertCompany = (db: { raw: { prepare(sql: string): { run(...a: unknown[]): unknown } } }, id: string, name: string) =>
+  db.raw.prepare('INSERT INTO companies(id,name,created_at,updated_at) VALUES(?,?,?,?)').run(id, name, 't', 't');
+
+test('openDb without create on a missing file throws not_initialized', () => {
+  const { rt, dispose } = tempRuntime();
+  try {
+    assert.throws(() => openDb(rt), (e: unknown) => e instanceof AcrmError && e.code === 'not_initialized' && /acrm setup/.test(e.hint));
+  } finally { dispose(); }
+});
+
+test('connection pragmas are applied', () => {
+  const s = setup({ ACRM_BUSY_TIMEOUT_MS: '1234' });
+  try {
+    const pragma = (name: string) => Object.values(s.db.raw.prepare(`PRAGMA ${name}`).get() as object)[0];
+    assert.equal(pragma('journal_mode'), 'wal');
+    assert.equal(pragma('busy_timeout'), 1234);
+    assert.equal(pragma('foreign_keys'), 1);
+    assert.equal(pragma('synchronous'), 2);
+    assert.equal(pragma('recursive_triggers'), 1);
+  } finally { s.done(); }
+});
+
+test('busy timeout defaults to 5000', () => {
+  const s = setup();
+  try { assert.equal((s.db.raw.prepare('PRAGMA busy_timeout').get() as { timeout: number }).timeout, 5000); } finally { s.done(); }
+});
+
+test('fresh database is at schema version 1 with the seeded system agent and six policy rows', () => {
+  const s = setup();
+  try {
+    assert.equal(s.db.schemaVersion(), 1);
+    const agent = s.db.raw.prepare('SELECT id, name, kind, role FROM agents').all().map((r) => ({ ...r }));
+    assert.deepEqual(agent, [{ id: 'agt_system', name: 'system', kind: 'system', role: 'admin' }]);
+    const policy = Object.fromEntries((s.db.raw.prepare('SELECT id, value FROM policy').all() as { id: string; value: string }[]).map((r) => [r.id, JSON.parse(r.value)]));
+    assert.deepEqual(policy, {
+      'email.send_mode': 'ask', 'email.daily_cap': 25, 'email.max_recipients': 5,
+      'deals.stages': ['lead', 'qualified', 'proposal', 'negotiation', 'won', 'lost'],
+      'deals.default_currency': 'USD', 'audit.read_retention_days': 90,
+    });
+    // each migration step is one chained system.migrate op, and the seed rows are captured as changes
+    const ops = s.db.raw.prepare('SELECT command, agent_id, interface, change_count, args FROM audit_op ORDER BY seq').all() as { command: string; agent_id: string; interface: string; change_count: number; args: string }[];
+    assert.deepEqual(ops.map((o) => [o.command, o.agent_id, o.interface, o.change_count]), [['system.migrate', 'agt_system', 'system', 0], ['system.migrate', 'agt_system', 'system', 7]]);
+    assert.deepEqual(JSON.parse(ops[1]!.args), { kind: 'data', name: 'initial', step: 1, version: 1 });
+  } finally { s.done(); }
+});
+
+test('every audited table has insert, update and delete triggers covering all its columns', () => {
+  const s = setup();
+  try {
+    const tables = auditedTables(s.db.raw);
+    assert.deepEqual(tables, ['activities', 'agents', 'companies', 'deals', 'email_accounts', 'emails', 'people', 'policy', 'suppressions', 'tasks']);
+    for (const table of tables) {
+      const columns = (s.db.raw.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((c) => c.name);
+      for (const suffix of ['ins', 'upd', 'del']) {
+        const row = s.db.raw.prepare('SELECT sql FROM sqlite_master WHERE type = ? AND name = ?').get('trigger', `acrm_audit_${table}_${suffix}`) as { sql: string } | undefined;
+        assert.ok(row, `missing trigger acrm_audit_${table}_${suffix}`);
+        for (const c of columns) assert.ok(row.sql.includes(`'${c}'`), `${table} ${suffix} trigger misses column ${c}`);
+      }
+    }
+  } finally { s.done(); }
+});
+
+test('I5: a write outside an operation fails', () => {
+  const s = setup();
+  try {
+    assert.throws(() => s.db.raw.exec("INSERT INTO companies(id,name,created_at,updated_at) VALUES('com_x','X','t','t')"), /outside an operation/);
+    assert.equal((s.db.raw.prepare('SELECT count(*) AS n FROM companies').get() as { n: number }).n, 0);
+  } finally { s.done(); }
+});
+
+test('I5: a raw second connection cannot write', () => {
+  const s = setup();
+  const other = rawConnection(s.rt);
+  try {
+    assert.throws(() => other.exec('DELETE FROM people'), /no such function/);
+  } finally { other.close(); s.done(); }
+});
+
+test('I4: audit rows cannot be updated or deleted, from either connection', () => {
+  const s = setup();
+  const other = rawConnection(s.rt);
+  try {
+    for (const conn of [s.db.raw, other]) {
+      assert.throws(() => conn.exec("UPDATE audit_op SET command = 'x'"), /append-only/);
+      assert.throws(() => conn.exec('DELETE FROM audit_op'), /append-only/);
+      assert.throws(() => conn.exec("UPDATE audit_change SET tbl = 'x'"), /append-only/);
+      assert.throws(() => conn.exec('DELETE FROM audit_change'), /append-only/);
+    }
+  } finally { other.close(); s.done(); }
+});
+
+test('a write inside an operation records full before and after images', () => {
+  const s = setup();
+  try {
+    const { opId } = withOp(s.rt, s.db, () => {
+      insertCompany(s.db, 'com_a', 'Acme');
+      s.db.raw.prepare("UPDATE companies SET name = 'Acme Inc' WHERE id = 'com_a'").run();
+    });
+    const changes = s.db.raw.prepare('SELECT tbl, row_id, kind, "before" AS b, "after" AS a FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as { tbl: string; row_id: string; kind: string; b: string | null; a: string }[];
+    assert.deepEqual(changes.map((c) => [c.tbl, c.row_id, c.kind]), [['companies', 'com_a', 'insert'], ['companies', 'com_a', 'update']]);
+    assert.equal(changes[0]!.b, null);
+    assert.equal(JSON.parse(changes[0]!.a).name, 'Acme');
+    assert.equal(JSON.parse(changes[1]!.b!).name, 'Acme');
+    assert.equal(JSON.parse(changes[1]!.a).name, 'Acme Inc');
+    assert.deepEqual(Object.keys(JSON.parse(changes[1]!.a)).sort(), ['created_at', 'custom', 'domain', 'id', 'name', 'tags', 'updated_at']);
+    withOp(s.rt, s.db, () => s.db.raw.prepare("DELETE FROM companies WHERE id = 'com_a'").run());
+    const del = s.db.raw.prepare("SELECT kind, \"before\" AS b, \"after\" AS a FROM audit_change WHERE kind = 'delete'").get() as { kind: string; b: string; a: string | null };
+    assert.equal(JSON.parse(del.b).name, 'Acme Inc');
+    assert.equal(del.a, null);
+  } finally { s.done(); }
+});
+
+test('search_index follows inserts, updates and deletes', () => {
+  const s = setup();
+  try {
+    assert.equal(s.db.fts, true);
+    const hits = (term: string) => s.db.raw.prepare('SELECT entity_type, entity_id FROM search_index WHERE search_index MATCH ?').all(term).map((r) => ({ ...r }));
+    withOp(s.rt, s.db, () => {
+      s.db.raw.prepare("INSERT INTO people(id,name,email,created_at,updated_at) VALUES('per_a','Ada Lovelace','ada@example.com','t','t')").run();
+    });
+    assert.deepEqual(hits('lovelace'), [{ entity_type: 'people', entity_id: 'per_a' }]);
+    withOp(s.rt, s.db, () => s.db.raw.prepare("UPDATE people SET name = 'Ada Byron' WHERE id = 'per_a'").run());
+    assert.deepEqual(hits('lovelace'), []);
+    assert.deepEqual(hits('byron'), [{ entity_type: 'people', entity_id: 'per_a' }]);
+    withOp(s.rt, s.db, () => s.db.raw.prepare("DELETE FROM people WHERE id = 'per_a'").run());
+    assert.deepEqual(hits('byron'), []);
+    assert.equal((s.db.raw.prepare('SELECT count(*) AS n FROM search_index').get() as { n: number }).n, 0);
+  } finally { s.done(); }
+});
+
+test('plain-table fallback when FTS5 is unavailable', () => {
+  const s = setup({ ACRM_NO_FTS: '1' });
+  try {
+    assert.equal(s.db.fts, false);
+    const row = s.db.raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'search_index'").get() as { sql: string };
+    assert.doesNotMatch(row.sql, /VIRTUAL/i);
+    withOp(s.rt, s.db, () => insertCompany(s.db, 'com_a', 'Acme Corp'));
+    assert.deepEqual(s.db.raw.prepare('SELECT entity_type, entity_id, text FROM search_index').all().map((r) => ({ ...r })), [{ entity_type: 'companies', entity_id: 'com_a', text: 'Acme Corp ' }]);
+    withOp(s.rt, s.db, () => s.db.raw.prepare("DELETE FROM companies WHERE id = 'com_a'").run());
+    assert.equal((s.db.raw.prepare('SELECT count(*) AS n FROM search_index').get() as { n: number }).n, 0);
+    // the mode is stored and read back on a later open
+    s.db.close();
+    delete s.rt.env.ACRM_NO_FTS;
+    const again = openDb(s.rt);
+    assert.equal(again.fts, false);
+    again.close();
+  } finally { s.dispose(); }
+});
+
+test('migrating an existing database writes a backup copy first', () => {
+  const t = tempRuntime();
+  openDb(t.rt, { create: true }).close();
+  assert.equal(existsSync(t.rt.paths.backupsDir), false, 'a fresh database needs no backup');
+  try {
+    const v2: Migration = {
+      version: 2, name: 'add_note',
+      steps: [
+        { kind: 'schema', sql: 'ALTER TABLE companies ADD COLUMN note TEXT' },
+        { kind: 'data', run: (db, now) => { db.prepare("UPDATE agents SET updated_at = ? WHERE id = 'agt_system'").run(now); } },
+      ],
+    };
+    const db = openDb(t.rt, { migrations: [...MIGRATIONS, v2] });
+    assert.equal(db.schemaVersion(), 2);
+    const backups = readdirSync(t.rt.paths.backupsDir);
+    assert.equal(backups.length, 1);
+    assert.match(backups[0]!, /^crm-v1-.*\.db$/);
+    // generated triggers picked up the new column
+    const trig = db.raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'acrm_audit_companies_ins'").get() as { sql: string };
+    assert.ok(trig.sql.includes("'note'"));
+    db.close();
+  } finally { t.dispose(); }
+});
+
+test('a failed migration rolls back completely and leaves the version unchanged', () => {
+  const t = tempRuntime();
+  try {
+    openDb(t.rt, { create: true }).close();
+    const bad: Migration = {
+      version: 2, name: 'bad',
+      steps: [{ kind: 'schema', sql: 'CREATE TABLE extra (id TEXT PRIMARY KEY)' }, { kind: 'data', run: () => { throw new Error('boom'); } }],
+    };
+    assert.throws(() => openDb(t.rt, { migrations: [...MIGRATIONS, bad] }), /boom/);
+    const db = openDb(t.rt);
+    assert.equal(db.schemaVersion(), 1);
+    assert.equal(db.raw.prepare("SELECT 1 FROM sqlite_master WHERE name = 'extra'").get(), undefined);
+    db.close();
+  } finally { t.dispose(); }
+});
+
+test('non-ASCII values survive the change images', () => {
+  const s = setup();
+  try {
+    const { opId } = withOp(s.rt, s.db, () => insertCompany(s.db, 'com_u', 'Zoë Müller 🎉'));
+    const row = s.db.raw.prepare('SELECT "after" AS a FROM audit_change WHERE op_id = ?').get(opId) as { a: string };
+    assert.equal(JSON.parse(row.a).name, 'Zoë Müller 🎉');
+  } finally { s.done(); }
+});
