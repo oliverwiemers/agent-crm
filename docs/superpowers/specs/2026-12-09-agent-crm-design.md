@@ -95,7 +95,7 @@ test/               unit, property, end-to-end
 
 **One pipeline.** Every command, read or write, goes through `execute(command, args, actor)`: identify the agent, check its role, validate args against the schema, open a `BEGIN IMMEDIATE` transaction, run the handler, write the audit entry, commit. No handler touches the database outside the pipeline.
 
-**Staged commands never hold the write lock across the network.** Commands that talk to the network (`email send`, `email retry`, `email account connect`, `email account test`, `update`) are declared `staged` in the registry. They run as a first operation that commits on its own (the claim or the start), then the network call with no transaction open, then a second operation that commits the result with `parent_op` pointing at the first. Both operations belong to the calling agent. If the process dies in between, there is no result operation, and the state left by the first one is what later commands see.
+**Staged commands never hold the write lock across the network.** Commands that talk to the network (`email send`, `account connect`, `account finish`, `update`) are declared `staged` in the registry. They run as a first operation that commits on its own (the claim or the start), then the network call with no transaction open, then a second operation that commits the result with `parent_op` pointing at the first. Both operations belong to the calling agent. If the process dies in between, there is no result operation, and the state left by the first one is what later commands see.
 
 **No daemon.** Each CLI call and each MCP server is its own process. SQLite in WAL mode with `busy_timeout=5000`, `foreign_keys=ON`, `synchronous=FULL` handles several agents at once.
 
@@ -152,7 +152,7 @@ How it works:
 - **Why.** `--reason` is optional on most commands and required on email sends, reverts, and policy changes.
 - **Secrets.** Args marked `secret` in the registry are stored as `[redacted]`.
 
-Reading the log, all as JSON with a `--format text` option for a person at a terminal:
+Reading the log, all as JSON. `audit log --format text` adds a one-line-per-operation rendering inside the JSON (`data.text`) that an agent can show a person as is:
 
 - `audit log` with filters for agent, time, command, entity, and whether to include reads
 - `audit show <op>` with the row diffs
@@ -173,8 +173,8 @@ Reading the log, all as JSON with a `--format text` option for a person at a ter
 
 **Connecting takes two calls**, each returning one JSON object, so it works the same from a shell, over MCP, and on a headless machine.
 
-1. `acrm email account connect gmail|outlook --client-id ...` returns at once with `status: "pending"`, the URL to open (and for Outlook the code to type), when it expires, and the exact next command. For Gmail it also opens the browser when it can and starts a short-lived detached helper that listens on the loopback port for up to ten minutes, exchanges the code when the redirect arrives, and records the account through the pipeline as the same agent.
-2. `acrm email account connect --finish` waits up to a minute and returns `connected` or `pending` (call again). For Outlook this call does the device-code polling. On a headless machine the Gmail redirect lands on a dead page; the person copies that address and the agent passes it with `--finish --redirect-url '<pasted>'`.
+1. `acrm account connect gmail|outlook --client-id ...` returns at once with `status: "pending"`, the URL to open (and for Outlook the code to type), when it expires, and the exact next command. For Gmail it also opens the browser when it can and starts a short-lived detached helper that listens on the loopback port for up to ten minutes, exchanges the code when the redirect arrives, and stores the result in `secrets/`. The helper never touches the database.
+2. `acrm account finish gmail|outlook` waits up to a minute and returns `connected` or `pending` (call again). It is the call that records the account, through the pipeline, as the calling agent. For Outlook it also does the device-code polling. On a headless machine the Gmail redirect lands on a dead page; the person copies that address and the agent passes it with `--redirect-url '<pasted>'`.
 
 Tokens and pending sign-in state live in `secrets/`, never in the database, the log, stdout, or exports.
 
@@ -190,9 +190,11 @@ Tokens and pending sign-in state live in `secrets/`, never in the database, the 
 
 **Checks at send time**, inside the claiming transaction: account connected; recipients within `email.max_recipients` (default 5); rolling 24-hour count within `email.daily_cap` (default 25); no recipient suppressed or marked do_not_email; role allows it.
 
-**At most once.** `draft -> sending` is committed, with its audit entry, before any network call. Then `sending -> sent` on success, `failed` on a definite failure (nothing was accepted; `email retry` is allowed), or `unknown` on an ambiguous one (timeout or dropped connection after the request left). `unknown` is never retried automatically: `email resolve <id> --outcome sent|failed` needs the person to check their Sent folder. A crash mid-send leaves the stored status at `sending`; any command that reads an email whose `sending` claim is older than two minutes reports it as `unknown` without writing anything, and it is just as un-retryable. Only `email resolve` changes the stored status. A refresh token that stops working marks the account `needs_reauth`.
+**At most once.** `draft -> sending` is committed, with its audit entry, before any network call. Then `sending -> sent` on success, `failed` on a definite failure (nothing was accepted; `email send` may be called again), or `unknown` on an ambiguous one (timeout or dropped connection after the request left). `unknown` is never retried automatically: `email resolve <id> --outcome sent|failed` needs the person to check their Sent folder. A crash mid-send leaves the stored status at `sending`; any command that reads an email whose `sending` claim is older than two minutes reports it as `unknown` without writing anything, and it is just as un-retryable. Only `email resolve` changes the stored status. A refresh token that stops working marks the account `needs_reauth`.
 
-**Also:** `email record` logs an email the agent sent with its own mail tool (`sent_via: external`, marked self-reported). `email suppress add|remove|list`. `email account list|disconnect|test`. A sent email creates an activity on the linked person, matched by recipient address.
+**Also:** `email record` logs an email the agent sent with its own mail tool (`sent_via: external`, marked self-reported). `suppression add|remove|list`. `account list|disconnect`. A sent email creates an activity on the linked person, matched by recipient address.
+
+**Command names.** Every command is one or two words, so email accounts and suppressions are their own groups (`account`, `suppression`). There is no separate retry command: `email send` on a `failed` email is the retry, so sending keeps a single spelling. There is no test-send command: `doctor --online` checks that each account's token still refreshes, without sending anything.
 
 ## 9. Trust model, stated honestly
 
@@ -234,7 +236,7 @@ Each is a named property test. Random command sequences are generated with fast-
 
 ## 11. Agent interface
 
-**CLI.** `acrm <group> <verb> [id] [--flag value]`. The group and verb come first, always; a flag before them is a usage error. `--json '<object>'` or `--json -` (stdin) passes all args at once, which avoids shell quoting for email bodies; it cannot name the command. Global flags, after the verb: `--as`, `--reason`, `--session`, `--idempotency-key`, `--attest-human`, `--fields`, `--limit`, `--cursor`, `--pretty`.
+**CLI.** `acrm <group> <verb> [id] [--flag value]`. The group and verb come first, always; a flag before them is a usage error. `--json '<object>'` or `--json -` (stdin) passes all args at once, which avoids shell quoting for email bodies; it cannot name the command. Global flags, after the verb: `--as`, `--reason`, `--session`, `--idempotency-key`, `--attest-human`, `--fields`, `--pretty`. List commands take `--limit` and `--cursor` as ordinary args. Arg names are snake_case in JSON and kebab-case as flags.
 
 Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":false,"error":{"code","message","hint","details"},"op":"op_..."}`. Exit codes: 0 ok, 1 internal, 2 usage or validation, 3 not found, 4 denied or approval needed, 5 conflict. Every error has a `hint` that names the next command to run.
 
