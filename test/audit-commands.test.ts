@@ -1,0 +1,343 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { buildRegistry } from '../src/commands/index.ts';
+import { Registry } from '../src/core/registry.ts';
+import type { CommandDef } from '../src/core/registry.ts';
+import type { Envelope } from '../src/core/types.ts';
+import { makeEnv, rawConnection } from './helpers.ts';
+import type { TestEnv } from './helpers.ts';
+
+type Row = Record<string, any>;
+const failure = (e: Envelope) => {
+  assert.equal(e.ok, false, JSON.stringify(e));
+  return (e as Extract<Envelope, { ok: false }>).error;
+};
+const HOUR = 3_600_000;
+
+/** tester (admin) and wendy (writer) both write; wendy also makes one failed call. Returns the ids the tests need. */
+async function busy(env: TestEnv) {
+  await env.ok('agent register', { name: 'wendy', kind: 'claude-code' });
+  const ada = await env.ok('person add', { name: 'Ada', email: 'ada@example.com' }, { reason: 'met at the conference' });
+  env.clock.advance(2 * HOUR);
+  const acme = await env.ok('company add', { name: 'Acme', domain: 'acme.example' }, { as: 'wendy', reason: 'new account' });
+  env.clock.advance(HOUR);
+  const bad = await env.run('person add', { name: '' }, { as: 'wendy' });
+  failure(bad);
+  env.clock.advance(HOUR);
+  const deal = await env.ok('deal add', { title: 'Pilot', amount: 1000, company_id: acme.id }, { reason: 'first quote' });
+  return { ada, acme, deal, badOp: bad.op! };
+}
+
+test('audit log filters: agent, since relative, command prefix, entity, failed_only', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const { acme, badOp } = await busy(env);
+
+  const all = await env.ok('audit log', { limit: 500 });
+  assert.equal(all.next_cursor, null);
+  const seqs = all.items.map((i: Row) => i.seq);
+  assert.deepEqual(seqs, [...seqs].sort((a, b) => b - a), 'newest first');
+  assert.ok(all.items.some((i: Row) => i.command === 'system.migrate'), 'migration steps are in the log');
+
+  const wendy = await env.ok('audit log', { agent: 'wendy' });
+  assert.ok(wendy.items.length >= 2);
+  assert.ok(wendy.items.every((i: Row) => i.agent === 'wendy'));
+
+  // now is +4h: 90m back reaches the failed call at +3h and the deal add, not the company add at +2h
+  const recent = await env.ok('audit log', { since: '90m' });
+  assert.deepEqual(recent.items.map((i: Row) => i.command), ['deal add', 'person add']);
+  const day = await env.ok('audit log', { since: '24h', agent: 'wendy', command: 'person' });
+  assert.deepEqual(day.items.map((i: Row) => i.command), ['person add']);
+  assert.equal(day.items[0].ok, false);
+  assert.equal(day.items[0].op, badOp);
+  assert.equal(day.items[0].error_code, 'validation');
+
+  const until = await env.ok('audit log', { agent: 'tester', command: 'person add', until: '2026-01-01T01:00:00Z' });
+  assert.equal(until.items.length, 1);
+  assert.equal(until.items[0].reason, 'met at the conference');
+
+  const prefix = await env.ok('audit log', { command: 'company' });
+  assert.deepEqual(prefix.items.map((i: Row) => i.command), ['company add']);
+  const none = await env.ok('audit log', { command: 'ompany' });
+  assert.deepEqual(none.items, []);
+
+  const entity = await env.ok('audit log', { entity: acme.id });
+  assert.deepEqual(entity.items.map((i: Row) => i.command), ['company add']);
+  assert.equal(entity.items[0].change_count, 1);
+
+  const failed = await env.ok('audit log', { failed_only: true });
+  assert.ok(failed.items.length >= 1);
+  assert.ok(failed.items.every((i: Row) => i.ok === false && i.error_code !== null));
+
+  const page1 = await env.ok('audit log', { limit: 3 });
+  assert.equal(page1.items.length, 3);
+  assert.notEqual(page1.next_cursor, null);
+  const page2 = await env.ok('audit log', { limit: 500, cursor: page1.next_cursor });
+  assert.deepEqual([...page1.items, ...page2.items].map((i: Row) => i.seq), all.items.map((i: Row) => i.seq));
+
+  assert.equal(failure(await env.run('audit log', { since: 'yesterday' })).code, 'validation');
+  assert.equal(failure(await env.run('audit log', { since: '2026-02-30T00:00:00Z' })).code, 'validation');
+  assert.equal(failure(await env.run('audit log', { cursor: 'nope' })).code, 'validation');
+});
+
+test('include_reads merges access_log by time and marks reads', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await busy(env);
+  env.clock.advance(1000);
+  await env.ok('person list', {}, { as: 'wendy' });
+  env.clock.advance(1000);
+  await env.ok('company add', { name: 'Zed' });
+
+  const without = await env.ok('audit log', { limit: 500 });
+  assert.ok(without.items.every((i: Row) => i.read === undefined));
+  const merged = await env.ok('audit log', { include_reads: true, limit: 500 });
+  const reads = merged.items.filter((i: Row) => i.read === true);
+  assert.ok(reads.length >= 1);
+  const listRead = reads.find((i: Row) => i.command === 'person list');
+  assert.ok(listRead);
+  assert.equal(listRead.agent, 'wendy');
+  assert.equal(listRead.op, undefined);
+  const stamps = merged.items.map((i: Row) => i.ts);
+  assert.deepEqual(stamps, [...stamps].sort().reverse(), 'merged newest first');
+  const at = merged.items.indexOf(listRead);
+  const around = merged.items.filter((i: Row) => i.command !== 'audit log');
+  const pos = around.indexOf(listRead);
+  assert.equal(around[pos - 1].command, 'company add');
+  assert.equal(around[pos + 1].command, 'deal add');
+  assert.ok(at >= 0);
+
+  const onlyWendy = await env.ok('audit log', { include_reads: true, agent: 'wendy', limit: 500 });
+  assert.ok(onlyWendy.items.every((i: Row) => i.agent === 'wendy'));
+  const failedOnly = await env.ok('audit log', { include_reads: true, failed_only: true });
+  assert.ok(failedOnly.items.every((i: Row) => i.read === undefined));
+  // my own audit log calls are reads logged at the current time, so page over a fixed past window
+  const window = { include_reads: true, until: '2026-01-01T04:00:01.999Z' };
+  const whole = await env.ok('audit log', { ...window, limit: 500 });
+  for (const size of [1, 2, 3]) {
+    const seen: Row[] = [];
+    let next: string | null = null;
+    do {
+      const page: Row = await env.ok('audit log', { ...window, limit: size, ...(next ? { cursor: next } : {}) });
+      seen.push(...page.items);
+      next = page.next_cursor;
+    } while (next);
+    assert.deepEqual(seen, whole.items, `page size ${size}`);
+  }
+});
+
+test('format text has one line per item in the pinned shape', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await busy(env);
+  await env.ok('person list');
+  const out = await env.ok('audit log', { format: 'text', include_reads: true, limit: 500 });
+  const lines: string[] = out.text.split('\n');
+  assert.equal(lines.length, out.items.length);
+  for (const line of lines) assert.match(line, /^\d{4}-\d\d-\d\dT[\d:.]+Z {2}\S+ {2}[a-z. ]+ {2}(ok|[a-z_]+) {2}\d+ changes {2}".*"$/, line);
+  assert.ok(lines.some((l) => l.endsWith('  validation  0 changes  ""') && l.includes('  wendy  person add  ')));
+  assert.ok(lines.some((l) => l.includes('  tester  person add  ok  1 changes  "met at the conference"')));
+  assert.equal((await env.ok('audit log')).text, undefined);
+});
+
+test('audit show diff lists only changed columns for an update', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Ada', email: 'ada@example.com', title: 'Dr' });
+  env.clock.advance(1000);
+  const upd = await env.run('person update', { id: p.id, title: 'Prof' }, { reason: 'promoted' });
+  assert.ok(upd.ok);
+  const shown = await env.ok('audit show', { op: upd.op });
+  assert.equal(shown.op, upd.op);
+  assert.equal(shown.command, 'person update');
+  assert.equal(shown.reason, 'promoted');
+  assert.equal(shown.agent, 'tester');
+  assert.deepEqual(shown.args, { id: p.id, title: 'Prof' });
+  assert.equal(shown.change_count, 1);
+  assert.equal(shown.changes.length, 1);
+  const [c] = shown.changes;
+  assert.deepEqual([c.tbl, c.row_id, c.kind], ['people', p.id, 'update']);
+  assert.deepEqual(Object.keys(c.diff).sort(), ['title', 'updated_at']);
+  assert.deepEqual(c.diff.title, { before: 'Dr', after: 'Prof' });
+
+  const added = await env.ok('audit show', { op: (await env.ok('audit history', { id: p.id })).items[0].op });
+  assert.equal(added.changes[0].kind, 'insert');
+  assert.equal(added.changes[0].diff.name.after, 'Ada');
+  assert.equal(added.changes[0].diff.name.before, null);
+  assert.ok(Object.keys(added.changes[0].diff).length > 5);
+
+  assert.equal(failure(await env.run('audit show', { op: 'op_missing' })).code, 'not_found');
+});
+
+test('audit history shows who changed a deal amount and why', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const { deal } = await busy(env);
+  env.clock.advance(HOUR);
+  await env.ok('deal update', { id: deal.id, amount: 1500 }, { as: 'wendy', reason: 'customer asked for more seats' });
+  env.clock.advance(HOUR);
+  await env.ok('deal update', { id: deal.id, amount: 1200 }, { reason: 'discount approved' });
+
+  const h = await env.ok('audit history', { id: deal.id });
+  assert.deepEqual(h.items.map((i: Row) => i.agent), ['tester', 'wendy', 'tester']);
+  assert.deepEqual(h.items.map((i: Row) => i.reason), ['first quote', 'customer asked for more seats', 'discount approved']);
+  assert.deepEqual(h.items.map((i: Row) => i.command), ['deal add', 'deal update', 'deal update']);
+  assert.deepEqual(h.items.map((i: Row) => i.diff.amount?.after), [1000, 1500, 1200]);
+  assert.deepEqual(h.items[2].diff.amount, { before: 1500, after: 1200 });
+  const stamps = h.items.map((i: Row) => i.ts);
+  assert.deepEqual(stamps, [...stamps].sort());
+  assert.equal(failure(await env.run('audit history', { id: 'deal_nothere' })).code, 'not_found');
+});
+
+test('audit head returns the newest seq, hash and ts', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const before = await env.ok('audit head');
+  await env.ok('company add', { name: 'Acme' });
+  const after = await env.ok('audit head');
+  assert.equal(after.seq, before.seq + 1);
+  assert.match(after.hash, /^[0-9a-f]{64}$/);
+  assert.notEqual(after.hash, before.hash);
+  const db = env.openRaw();
+  try {
+    assert.deepEqual({ ...(db.raw.prepare('SELECT seq, hash, ts FROM audit_op ORDER BY seq DESC LIMIT 1').get() as Row) }, after);
+  } finally { db.close(); }
+});
+
+test('audit verify reports ok with replay ok on a busy database, and ok:false after tampering', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const { acme, deal } = await busy(env);
+  await env.ok('deal update', { id: deal.id, amount: 5 });
+  await env.ok('company delete', { id: acme.id, force: true });
+  const good = await env.ok('audit verify');
+  assert.equal(good.ok, true);
+  assert.deepEqual(good.problems, []);
+  assert.deepEqual(good.replay, { ok: true, differences: [] });
+  assert.ok(good.ops > 5 && good.changes > 5);
+  assert.equal(good.head, (await env.ok('audit head')).hash);
+
+  const tamper = rawConnection(env.rt);
+  try {
+    // a live row edited behind the pipeline's back: the chain is intact, the replay differs
+    const triggers = tamper.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'deals'").all() as { name: string }[];
+    for (const { name } of triggers) tamper.exec(`DROP TRIGGER "${name}"`);
+    tamper.prepare('UPDATE deals SET amount = 999999 WHERE id = ?').run(deal.id);
+    const live = await env.ok('audit verify');
+    assert.equal(live.ok, false);
+    assert.equal(live.chain_ok, true);
+    assert.equal(live.replay.ok, false);
+    assert.ok(live.replay.differences.some((d: string) => d.startsWith(`deals ${deal.id}: differs`)), JSON.stringify(live.replay));
+
+    // the log itself edited
+    for (const name of ['audit_op_upd', 'audit_op_del', 'audit_change_upd', 'audit_change_del']) tamper.exec(`DROP TRIGGER acrm_${name}`);
+    tamper.exec("UPDATE audit_op SET reason = 'rewritten' WHERE seq = 3");
+    const bad = await env.ok('audit verify');
+    assert.equal(bad.ok, false);
+    assert.equal(bad.chain_ok, false);
+    assert.equal(bad.problems[0].kind, 'hash_mismatch');
+    assert.equal(bad.problems[0].seq, 3);
+
+    // unreadable change images must be reported, not crash the command
+    tamper.exec("UPDATE audit_change SET \"after\" = 'not json' WHERE id = (SELECT max(id) FROM audit_change)");
+    const broken = await env.ok('audit verify');
+    assert.equal(broken.ok, false);
+    assert.equal(broken.replay.ok, false);
+    assert.equal(broken.replay.differences.length, 1);
+  } finally { tamper.close(); }
+});
+
+test('audit revert undoes a force delete; needs admin and a reason; refuses a staged command with not_revertible', async (t) => {
+  const staged: CommandDef = {
+    name: 'fake send', summary: 'staged fake', kind: 'staged', role: 'writer', args: { type: 'object', additionalProperties: false },
+    stages: {
+      begin: (ctx) => { ctx.db.prepare('INSERT INTO companies(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run('com_staged', 'Staged', ctx.now, ctx.now); return {}; },
+      effect: async () => null,
+      end: () => ({ ok: true, data: {} }),
+    },
+  };
+  const env = makeEnv({ registry: new Registry([...buildRegistry().list(), staged]) });
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'wendy', kind: 'claude-code' });
+  const acme = await env.ok('company add', { name: 'Acme', domain: 'acme.example' });
+  const ada = await env.ok('person add', { name: 'Ada', company_id: acme.id });
+  const del = await env.run('company delete', { id: acme.id, force: true }, { reason: 'duplicate' });
+  assert.ok(del.ok);
+  assert.equal((await env.ok('person get', { id: ada.id })).company_id, null);
+  assert.equal(failure(await env.run('company get', { id: acme.id })).code, 'not_found');
+
+  assert.equal(failure(await env.run('audit revert', { op: del.op }, { as: 'wendy', reason: 'oops' })).code, 'permission_denied');
+  assert.equal(failure(await env.run('audit revert', { op: del.op })).code, 'reason_required');
+
+  const done = await env.run('audit revert', { op: del.op }, { reason: 'deleted by mistake' });
+  assert.ok(done.ok, JSON.stringify(done));
+  const data = done.ok ? (done.data as Row) : {};
+  assert.equal(data.reverts, del.op);
+  assert.ok(data.reverted >= 2);
+  assert.ok(data.rows.some((r: Row) => r.tbl === 'companies' && r.row_id === acme.id));
+  assert.equal((await env.ok('company get', { id: acme.id })).name, 'Acme');
+  assert.equal((await env.ok('person get', { id: ada.id })).company_id, acme.id);
+
+  // the revert is itself an op, and cannot be applied twice
+  const again = failure(await env.run('audit revert', { op: del.op }, { reason: 'again' }));
+  assert.equal(again.code, 'conflict');
+  assert.ok((again.details as { rows: unknown[] }).rows.length > 0);
+  assert.equal(failure(await env.run('audit revert', { op: 'op_missing' }, { reason: 'x' })).code, 'not_found');
+
+  const sent = await env.run('fake send');
+  assert.ok(sent.ok, JSON.stringify(sent));
+  const log = await env.ok('audit log', { command: 'fake send' });
+  const first = log.items.find((i: Row) => i.parent_op === null);
+  assert.ok(first);
+  const refused = failure(await env.run('audit revert', { op: first.op }, { reason: 'try' }));
+  assert.equal(refused.code, 'not_revertible');
+  assert.equal((await env.ok('company get', { id: 'com_staged' })).name, 'Staged');
+
+  const setupOp = (await env.ok('audit log', { command: 'system.migrate', limit: 1 })).items[0];
+  assert.equal(failure(await env.run('audit revert', { op: setupOp.op }, { reason: 'try' })).code, 'not_revertible');
+});
+
+test('reverting writes a new op and leaves earlier ops untouched', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const acme = await env.ok('company add', { name: 'Acme' });
+  const upd = await env.run('company update', { id: acme.id, name: 'Acme Inc' });
+  assert.ok(upd.ok);
+  const hashes = (): Row[] => {
+    const db = env.openRaw();
+    try { return db.raw.prepare('SELECT seq, id, hash FROM audit_op ORDER BY seq').all().map((r) => ({ ...r })) as Row[]; } finally { db.close(); }
+  };
+  const before = hashes();
+  const head = await env.ok('audit head');
+  const rev = await env.run('audit revert', { op: upd.op }, { reason: 'wrong name' });
+  assert.ok(rev.ok);
+  const after = hashes();
+  assert.equal(after.length, before.length + 1);
+  assert.deepEqual(after.slice(0, before.length), before);
+  const newHead = await env.ok('audit head');
+  assert.notEqual(newHead.hash, head.hash);
+  assert.equal(newHead.seq, head.seq + 1);
+  assert.equal(after.at(-1)!.id, rev.op);
+  assert.equal((await env.ok('company get', { id: acme.id })).name, 'Acme');
+  const shown = await env.ok('audit show', { op: rev.op });
+  assert.equal(shown.command, 'audit revert');
+  assert.equal(shown.reason, 'wrong name');
+  assert.deepEqual(shown.args, { op: upd.op });
+  assert.equal((await env.ok('audit verify')).ok, true);
+});
+
+test('every audit command documents itself with a summary and examples', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const names = ['audit log', 'audit show', 'audit history', 'audit verify', 'audit head', 'audit revert'];
+  for (const name of names) {
+    const def = env.registry.get(name)!;
+    assert.ok(def, name);
+    assert.ok(def.summary.length > 20, name);
+    assert.ok((def.examples ?? []).length >= 1, name);
+  }
+  assert.ok(env.registry.get('audit log')!.examples!.some((e) => /--agent/.test(e) && /--since 24h/.test(e)));
+  assert.ok(env.registry.get('audit history')!.examples!.length >= 1);
+  const help = await env.ok('help', { command: 'audit log' });
+  assert.ok(help.examples.length >= 2);
+});
