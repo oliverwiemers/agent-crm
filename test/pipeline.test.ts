@@ -645,6 +645,16 @@ test('free-text globals are bounded: oversize reason, attestation and session ar
   assert.equal((await f.run('t write', { id: 'a' }, { as: 'wendy', reason: 'r'.repeat(2000), session: 's'.repeat(200) })).ok, true);
 });
 
+test('an idempotency key over 200 characters is a validation error and is never stored', async (t) => {
+  const f = fixture(t);
+  const env = await f.run('t write', { id: 'a' }, { as: 'wendy', idempotencyKey: 'k'.repeat(201) });
+  assert.equal(failure(env).code, 'validation');
+  assert.match(failure(env).hint, /200/);
+  assert.equal(counters.writeRuns, 0);
+  assert.equal(f.query('SELECT * FROM idempotency').length, 0);
+  assert.equal((await f.run('t write', { id: 'a' }, { as: 'wendy', idempotencyKey: 'k'.repeat(200) })).ok, true);
+});
+
 test('an unidentified call with a 1 MB reason stores at most 200 characters of it', async (t) => {
   const f = fixture(t);
   const env = await f.run('t write', { id: 'a' }, { reason: 'r'.repeat(1_000_000), attestHuman: 'a'.repeat(1_000_000), session: 's'.repeat(1_000_000) });

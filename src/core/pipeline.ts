@@ -21,6 +21,7 @@ const MAX_LOGGED_ARG_NAMES = 50;
 const MAX_LOGGED_VALUE_CHARS = 8192;
 const MAX_REASON_CHARS = 2000;
 const MAX_SESSION_CHARS = 200;
+const MAX_IDEMPOTENCY_KEY_CHARS = 200;
 const REFUSAL_TEXT_CHARS = 200;
 const BUSY_AFTER_EFFECT_HINT = "the effect may already have happened; check the record's state with the matching get command before doing anything again";
 const cut = (text: string): string => (text.length > MAX_NAME_CHARS ? text.slice(0, MAX_NAME_CHARS) : text);
@@ -202,6 +203,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (globals.reason !== undefined && globals.reason.length > MAX_REASON_CHARS) throw new AcrmError('validation', `reason is longer than ${MAX_REASON_CHARS} characters`, `shorten --reason to at most ${MAX_REASON_CHARS} characters`);
     if (globals.attestHuman !== undefined && globals.attestHuman.length > MAX_REASON_CHARS) throw new AcrmError('validation', `attest-human is longer than ${MAX_REASON_CHARS} characters`, `shorten --attest-human to at most ${MAX_REASON_CHARS} characters`);
     if (globals.session !== undefined && globals.session.length > MAX_SESSION_CHARS) throw new AcrmError('validation', `session is longer than ${MAX_SESSION_CHARS} characters`, `shorten --session to at most ${MAX_SESSION_CHARS} characters`);
+    if (globals.idempotencyKey !== undefined && globals.idempotencyKey.length > MAX_IDEMPOTENCY_KEY_CHARS) throw new AcrmError('validation', `idempotency key is longer than ${MAX_IDEMPOTENCY_KEY_CHARS} characters`, `shorten --idempotency-key to at most ${MAX_IDEMPOTENCY_KEY_CHARS} characters`);
     if (!def.bootstrap && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
       throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, 'ask an admin to change the role with `acrm agent update`');
     }
