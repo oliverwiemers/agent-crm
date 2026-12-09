@@ -1,0 +1,295 @@
+import { test } from 'node:test';
+import assert from 'node:assert/strict';
+import { revertOp } from '../src/core/revert.ts';
+import { auditedTables } from '../src/core/triggers.ts';
+import { canonicalJson } from '../src/core/json.ts';
+import type { Envelope } from '../src/core/types.ts';
+import { makeEnv, withOp } from './helpers.ts';
+import type { TestEnv } from './helpers.ts';
+
+type Row = Record<string, unknown>;
+const raw = (env: TestEnv, sql: string, ...params: unknown[]): Row[] => {
+  const db = env.openRaw();
+  try { return db.raw.prepare(sql).all(...(params as never[])).map((r) => ({ ...r })) as Row[]; } finally { db.close(); }
+};
+const failure = (e: Envelope) => {
+  assert.equal(e.ok, false, JSON.stringify(e));
+  return (e as Extract<Envelope, { ok: false }>).error;
+};
+const snapshot = (env: TestEnv): string => {
+  const db = env.openRaw();
+  try {
+    return canonicalJson(auditedTables(db.raw).map((t) => [t, db.raw.prepare(`SELECT * FROM "${t}" ORDER BY id`).all().map((r) => ({ ...r }))]));
+  } finally { db.close(); }
+};
+
+test('I13: second person with the same email in another case is a conflict naming the first id', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const first = await env.ok('person add', { name: 'Ada', email: 'Ada@Example.COM' });
+  assert.equal(first.email, 'ada@example.com');
+  assert.match(first.id, /^per_[0-9a-z]{12}$/);
+  const dup = failure(await env.run('person add', { name: 'Other', email: 'ADA@example.com' }));
+  assert.equal(dup.code, 'conflict');
+  assert.equal((dup.details as Row).id, first.id);
+  assert.match(dup.hint, /upsert/);
+  const other = await env.ok('person add', { name: 'Bob', email: 'bob@example.com' });
+  const clash = failure(await env.run('person update', { id: other.id, email: 'Ada@example.com' }));
+  assert.equal(clash.code, 'conflict');
+  assert.equal(raw(env, 'SELECT * FROM people').length, 2);
+  await env.ok('person update', { id: first.id, email: 'ADA@example.com', title: 'Countess' });
+});
+
+test('domains are stored lowercase and unique; the conflict names company upsert', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const c = await env.ok('company add', { name: 'Acme', domain: 'Acme.EXAMPLE' });
+  assert.equal(c.domain, 'acme.example');
+  const dup = failure(await env.run('company add', { name: 'Acme 2', domain: 'ACME.example' }));
+  assert.equal(dup.code, 'conflict');
+  assert.equal((dup.details as Row).id, c.id);
+  assert.match(dup.hint, /company upsert/);
+});
+
+test('person upsert creates then updates, created true then false, one row', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const a = await env.ok('person upsert', { name: 'Ada', email: 'ada@example.com' });
+  assert.equal(a.created, true);
+  const b = await env.ok('person upsert', { name: 'Ada L', email: 'ADA@example.com', title: 'Countess' });
+  assert.equal(b.created, false);
+  assert.equal(b.id, a.id);
+  assert.equal(b.name, 'Ada L');
+  assert.equal(b.title, 'Countess');
+  assert.equal(raw(env, 'SELECT * FROM people').length, 1);
+  const c1 = await env.ok('company upsert', { name: 'Acme', domain: 'acme.example' });
+  const c2 = await env.ok('company upsert', { name: 'Acme Inc', domain: 'ACME.example' });
+  assert.deepEqual([c1.created, c2.created, c2.id === c1.id, c2.name], [true, false, true, 'Acme Inc']);
+});
+
+test('update changes only the given fields; null clears an optional field but not a required one', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Ada', email: 'ada@example.com', phone: '123', title: 'Dr' });
+  env.clock.advance(1000);
+  const u = await env.ok('person update', { id: p.id, phone: null, title: 'Prof' });
+  assert.equal(u.phone, null);
+  assert.equal(u.title, 'Prof');
+  assert.equal(u.email, 'ada@example.com');
+  assert.equal(u.name, 'Ada');
+  assert.notEqual(u.updated_at, p.updated_at);
+  assert.equal(failure(await env.run('person update', { id: p.id, name: null })).code, 'validation');
+  assert.equal(failure(await env.run('person update', { id: p.id, do_not_email: null })).code, 'validation');
+  const none = failure(await env.run('person update', { id: p.id }));
+  assert.equal(none.code, 'validation');
+  assert.equal(failure(await env.run('person update', { id: 'per_missing', name: 'x' })).code, 'not_found');
+  assert.equal(failure(await env.run('person get', { id: 'per_missing' })).code, 'not_found');
+  assert.equal((await env.ok('person update', { id: p.id, do_not_email: true })).do_not_email, true);
+});
+
+test('custom merge: {a:1,b:2} then update {b:null,c:3} gives {a:1,c:3}', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Ada', custom: { a: 1, b: 2 } });
+  assert.deepEqual(p.custom, { a: 1, b: 2 });
+  const u = await env.ok('person update', { id: p.id, custom: { b: null, c: 3 } });
+  assert.deepEqual(u.custom, { a: 1, c: 3 });
+  assert.deepEqual((await env.ok('person get', { id: p.id })).custom, { a: 1, c: 3 });
+  assert.equal(failure(await env.run('person update', { id: p.id, custom: { big: 2 ** 60 } })).code, 'validation');
+});
+
+test('add_tags and remove_tags', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Ada', tags: ['a', 'b'] });
+  assert.deepEqual(p.tags, ['a', 'b']);
+  assert.deepEqual((await env.ok('person update', { id: p.id, add_tags: ['c', 'a'] })).tags, ['a', 'b', 'c']);
+  assert.deepEqual((await env.ok('person update', { id: p.id, remove_tags: ['b', 'zzz'] })).tags, ['a', 'c']);
+  assert.deepEqual((await env.ok('person update', { id: p.id, add_tags: ['d'], remove_tags: ['a'] })).tags, ['c', 'd']);
+  assert.deepEqual((await env.ok('person update', { id: p.id, tags: ['x'] })).tags, ['x']);
+  assert.deepEqual((await env.ok('person add', { name: 'Bob' })).tags, []);
+});
+
+test('a reference to a missing row is validation, with a hint', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const bad = failure(await env.run('person add', { name: 'Ada', company_id: 'com_missing' }));
+  assert.equal(bad.code, 'validation');
+  assert.match(bad.hint, /company list/);
+  assert.equal(raw(env, 'SELECT * FROM people').length, 0);
+  const p = await env.ok('person add', { name: 'Ada' });
+  assert.equal(failure(await env.run('person update', { id: p.id, company_id: 'com_missing' })).code, 'validation');
+});
+
+test('list: limit default and bounds, q, tag and equality filters', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const c = await env.ok('company add', { name: 'Acme' });
+  await env.ok('person add', { name: 'Ada Lovelace', email: 'ada@example.com', tags: ['vip'], company_id: c.id });
+  await env.ok('person add', { name: 'Bob_100%', tags: ['x'] });
+  await env.ok('person add', { name: 'Carl' });
+  assert.equal((await env.ok('person list')).items.length, 3);
+  assert.deepEqual((await env.ok('person list', { q: 'LOVE' })).items.map((p: Row) => p.name), ['Ada Lovelace']);
+  assert.deepEqual((await env.ok('person list', { q: '_100%' })).items.map((p: Row) => p.name), ['Bob_100%']);
+  assert.equal((await env.ok('person list', { q: '%' })).items.length, 1);
+  assert.deepEqual((await env.ok('person list', { tag: 'vip' })).items.map((p: Row) => p.name), ['Ada Lovelace']);
+  assert.deepEqual((await env.ok('person list', { company_id: c.id })).items.map((p: Row) => p.name), ['Ada Lovelace']);
+  assert.deepEqual((await env.ok('person list', { email: 'ada@example.com' })).items.length, 1);
+  assert.equal((await env.ok('person list', { do_not_email: true })).items.length, 0);
+  assert.equal((await env.ok('person list', { limit: 2 })).items.length, 2);
+  assert.equal(failure(await env.run('person list', { limit: 501 })).code, 'validation');
+  assert.equal(failure(await env.run('person list', { limit: 0 })).code, 'validation');
+  assert.equal(failure(await env.run('person list', { cursor: 'garbage' })).code, 'validation');
+  assert.equal((await env.ok('person list', { limit: 500 })).next_cursor, null);
+});
+
+test('list cursor walks 120 rows in pages of 50 with no repeats while rows are inserted between pages', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  for (let i = 0; i < 120; i++) {
+    await env.ok('person add', { name: `P${i}` });
+    env.clock.advance(1);
+  }
+  const seen: string[] = [];
+  const p1 = await env.ok('person list', { limit: 50 });
+  seen.push(...p1.items.map((p: Row) => p.id));
+  assert.equal(p1.items.length, 50);
+  assert.ok(p1.next_cursor);
+  await env.ok('person add', { name: 'late 1' });
+  env.clock.advance(1);
+  await env.ok('person add', { name: 'late 2' });
+  const p2 = await env.ok('person list', { limit: 50, cursor: p1.next_cursor });
+  seen.push(...p2.items.map((p: Row) => p.id));
+  const p3 = await env.ok('person list', { limit: 50, cursor: p2.next_cursor });
+  seen.push(...p3.items.map((p: Row) => p.id));
+  assert.equal(p2.items.length, 50);
+  assert.equal(p3.items.length, 20);
+  assert.equal(p3.next_cursor, null);
+  assert.equal(new Set(seen).size, 120);
+  assert.equal(seen.length, 120);
+  const names = (await env.ok('person list', { limit: 500 })).items.map((p: Row) => p.name);
+  assert.deepEqual(names.slice(0, 3), ['late 2', 'late 1', 'P119']);
+});
+
+test('delete with references is a conflict listing them; --force unlinks, deletes orphaned activities, keeps emails; one revertable op', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const c = await env.ok('company add', { name: 'Acme' });
+  const p = await env.ok('person add', { name: 'Ada', company_id: c.id });
+  const d = await env.ok('deal add', { title: 'Pilot', company_id: c.id, person_id: p.id });
+  const onlyCompany = await env.ok('activity add', { body: 'company only', company_id: c.id });
+  const withPerson = await env.ok('activity add', { body: 'company and person', company_id: c.id, person_id: p.id });
+  const t1 = await env.ok('task add', { title: 'follow up', company_id: c.id });
+  const db = env.openRaw();
+  const emailId = 'eml_000000000001';
+  withOp(env.rt, db, () => db.raw.prepare("INSERT INTO emails(id, to_addrs, subject, body_text, company_id, created_at, updated_at) VALUES (?, '[]', 's', 'b', ?, 't', 't')").run(emailId, c.id));
+  db.close();
+  const before = snapshot(env);
+
+  const refused = failure(await env.run('company delete', { id: c.id }));
+  assert.equal(refused.code, 'conflict');
+  const refs = (refused.details as { references: Row[] }).references;
+  assert.deepEqual(refs.map((r) => `${r.table}:${r.column}`).sort(), ['activities:company_id', 'activities:company_id', 'deals:company_id', 'emails:company_id', 'people:company_id', 'tasks:company_id']);
+  assert.ok(refs.some((r) => r.table === 'deals' && r.id === d.id));
+  assert.match(refused.hint, /--force/);
+  assert.equal(snapshot(env), before);
+
+  const forced = await env.run('company delete', { id: c.id, force: true }, { reason: 'cleanup' });
+  assert.ok(forced.ok, JSON.stringify(forced));
+  const opId = forced.op!;
+  assert.deepEqual((forced as { data: Row }).data.deleted, [c.id, onlyCompany.id]);
+  assert.equal(raw(env, 'SELECT * FROM companies').length, 0);
+  assert.equal(raw(env, 'SELECT * FROM activities WHERE id = ?', onlyCompany.id).length, 0);
+  assert.equal(raw(env, 'SELECT company_id FROM activities WHERE id = ?', withPerson.id)[0]!.company_id, null);
+  assert.equal(raw(env, 'SELECT company_id FROM people WHERE id = ?', p.id)[0]!.company_id, null);
+  assert.equal(raw(env, 'SELECT company_id FROM deals WHERE id = ?', d.id)[0]!.company_id, null);
+  assert.equal(raw(env, 'SELECT company_id FROM tasks WHERE id = ?', t1.id)[0]!.company_id, null);
+  assert.equal(raw(env, 'SELECT company_id FROM emails WHERE id = ?', emailId)[0]!.company_id, null);
+
+  const db2 = env.openRaw();
+  withOp(env.rt, db2, () => revertOp(db2.raw, opId, { schemaVersion: db2.schemaVersion(), revertible: () => true }), { command: 'audit.revert' });
+  db2.close();
+  assert.equal(snapshot(env), before);
+});
+
+test('delete without references just deletes; deleting a person unlinks deals and keeps the deal', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const lone = await env.ok('person add', { name: 'Lone' });
+  assert.deepEqual((await env.ok('person delete', { id: lone.id })).deleted, [lone.id]);
+  assert.equal(failure(await env.run('person delete', { id: lone.id })).code, 'not_found');
+  const p = await env.ok('person add', { name: 'Ada' });
+  const d = await env.ok('deal add', { title: 'D', person_id: p.id });
+  assert.equal(failure(await env.run('person delete', { id: p.id })).code, 'conflict');
+  const res = await env.ok('person delete', { id: p.id, force: true });
+  assert.deepEqual(res.unlinked, [d.id]);
+  assert.equal((await env.ok('deal get', { id: d.id })).person_id, null);
+});
+
+test('non-ASCII: person named "Zoë Müller 🎉" round-trips and is found by q "müller"', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Zoë Müller 🎉', custom: { note: 'café' } });
+  assert.equal((await env.ok('person get', { id: p.id })).name, 'Zoë Müller 🎉');
+  assert.deepEqual((await env.ok('person list', { q: 'müller' })).items.map((r: Row) => r.id), [p.id]);
+  assert.deepEqual((await env.ok('person list', { q: 'MÜLLER' })).items.map((r: Row) => r.id), [p.id]);
+  assert.deepEqual((await env.ok('person list', { q: '🎉' })).items.map((r: Row) => r.id), [p.id]);
+  assert.equal((await env.ok('person list', { q: 'zoe' })).items.length, 0);
+});
+
+test('reader cannot add; reader can get and list; writers can write', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'rita', kind: 'x', role: 'reader' });
+  await env.ok('agent register', { name: 'wendy', kind: 'x', role: 'writer' });
+  const p = await env.ok('person add', { name: 'Ada' });
+  assert.equal(failure(await env.run('person add', { name: 'Bob' }, { as: 'rita' })).code, 'permission_denied');
+  assert.equal(failure(await env.run('person update', { id: p.id, name: 'X' }, { as: 'rita' })).code, 'permission_denied');
+  assert.equal(failure(await env.run('person delete', { id: p.id }, { as: 'rita' })).code, 'permission_denied');
+  assert.equal(failure(await env.run('person upsert', { name: 'Bob', email: 'b@example.com' }, { as: 'rita' })).code, 'permission_denied');
+  assert.equal(failure(await env.run('deal add', { title: 'D' }, { as: 'rita' })).code, 'permission_denied');
+  assert.equal((await env.ok('person get', { id: p.id }, { as: 'rita' })).name, 'Ada');
+  assert.equal((await env.ok('person list', {}, { as: 'rita' })).items.length, 1);
+  assert.equal((await env.ok('person add', { name: 'Bob' }, { as: 'wendy' })).name, 'Bob');
+});
+
+test('validation: unknown args, bad email, over-long and unsafe values are refused', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  assert.equal(failure(await env.run('person add', { name: 'A', email: 'nope' })).code, 'validation');
+  assert.equal(failure(await env.run('person add', { name: 'A', bogus: 1 })).code, 'validation');
+  assert.equal(failure(await env.run('person add', {})).code, 'validation');
+  assert.equal(failure(await env.run('person add', { name: '' })).code, 'validation');
+  assert.equal(failure(await env.run('person add', { name: 'A', created_at: 'x' })).code, 'validation');
+  assert.equal(failure(await env.run('company add', { name: 'A', domain: 'has space.com' })).code, 'validation');
+});
+
+test('every new command has a summary and an example, and help describes it', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const names = env.registry.list().map((d) => d.name).filter((n) => /^(person|company|deal|activity|task) /.test(n)).sort();
+  assert.deepEqual(names, [
+    'activity add', 'activity delete', 'activity get', 'activity list', 'activity update',
+    'company add', 'company delete', 'company get', 'company list', 'company update', 'company upsert',
+    'deal add', 'deal delete', 'deal get', 'deal list', 'deal move', 'deal update',
+    'person add', 'person delete', 'person get', 'person list', 'person update', 'person upsert',
+    'task add', 'task delete', 'task done', 'task get', 'task list', 'task update',
+  ]);
+  for (const name of names) {
+    const def = env.registry.get(name)!;
+    assert.ok(def.summary.length >= 10, name);
+    assert.ok((def.examples ?? []).length >= 1, name);
+    const help = await env.ok('help', { command: name.split(' ')[0], verb: name.split(' ')[1] });
+    assert.equal(help.name, name);
+    assert.ok(help.examples.length >= 1);
+    assert.ok(help.requires_reason === false);
+  }
+});
+
+test('cli: person add by flags, with repeatable tags', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const out = await env.cli(['person', 'add', '--name', 'Ada', '--email', 'ada@example.com', '--tags', 'a', '--tags', 'b', '--as', 'tester']);
+  assert.equal(out.code, 0, out.stdout);
+  assert.deepEqual(JSON.parse(out.stdout).data.tags, ['a', 'b']);
+});

@@ -1,0 +1,431 @@
+import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
+import { AcrmError } from '../core/errors.ts';
+import type { CommandDef, HandlerCtx } from '../core/registry.ts';
+import { auditedTables } from '../core/triggers.ts';
+import type { Schema } from '../core/validate.ts';
+
+type Row = Record<string, unknown>;
+
+export interface FieldSpec {
+  name: string;
+  type: 'string' | 'integer' | 'number' | 'boolean' | 'tags' | 'custom';
+  required?: boolean;
+  format?: 'email' | 'date' | 'date-time';
+  enum?: string[];
+  ref?: string; // table the value points at; `agents` is looked up by name
+  lower?: boolean; // stored lowercase
+  unique?: boolean; // a duplicate is a conflict; the matching `upsert` command is named in the hint
+  filter?: boolean; // an equality filter on `list`
+  settable?: boolean; // false: shown on rows, never accepted as an argument
+  maxLength?: number;
+  minimum?: number;
+  pattern?: string;
+  description?: string;
+}
+
+export interface ExtraFilter { schema: Schema; clause(ctx: HandlerCtx, value: any): { sql: string; params: SQLInputValue[] } | null }
+
+export interface EntitySpec {
+  name: string; // the command group: person, company, deal, activity, task
+  table: string;
+  idPrefix: string;
+  fields: FieldSpec[];
+  searchField: string;
+  addExample: string; // flags for the `add` example, for example `--name "Ada Lovelace"`
+  /** Runs before an insert (`existing` undefined) or update; returns the values to write. The place for defaults and cross-field rules. */
+  beforeWrite?(ctx: HandlerCtx, existing: Row | undefined, values: Row): Row;
+  /** Filters beyond the equality filters, as list args. */
+  extraFilters?: Record<string, ExtraFilter>;
+}
+
+/** Every table a command can name by id, with the id prefix and the command group that manages it. */
+const TABLES: { table: string; prefix: string; group: string }[] = [
+  { table: 'people', prefix: 'per', group: 'person' },
+  { table: 'companies', prefix: 'com', group: 'company' },
+  { table: 'deals', prefix: 'deal', group: 'deal' },
+  { table: 'activities', prefix: 'act', group: 'activity' },
+  { table: 'tasks', prefix: 'tsk', group: 'task' },
+  { table: 'emails', prefix: 'eml', group: 'email' },
+  { table: 'email_accounts', prefix: 'acct', group: 'email account' },
+  { table: 'agents', prefix: 'agt', group: 'agent' },
+];
+
+const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported']);
+const JSON_COLUMNS = new Set(['tags', 'custom', 'to_addrs', 'cc_addrs', 'bcc_addrs']);
+const DEFAULT_LIMIT = 50;
+const MAX_LIMIT = 500;
+const MAX_TAGS = 50;
+const MAX_CUSTOM_CHARS = 20000;
+
+export function tableForId(id: string): string | undefined {
+  const prefix = id.slice(0, Math.max(0, id.indexOf('_')));
+  return TABLES.find((t) => t.prefix === prefix)?.table;
+}
+
+const groupOf = (table: string): string => TABLES.find((t) => t.table === table)?.group ?? table;
+const prefixOf = (table: string): string => {
+  const entry = TABLES.find((t) => t.table === table);
+  if (!entry) throw new AcrmError('internal', `no id prefix for table ${table}`, 'add the table to the entity table list');
+  return entry.prefix;
+};
+const q = (name: string): string => `"${name.replace(/"/g, '""')}"`;
+
+export function getRow(db: DatabaseSync, table: string, id: string): Row | undefined {
+  const row = db.prepare(`SELECT * FROM ${q(table)} WHERE id = ?`).get(id);
+  return row === undefined ? undefined : { ...row };
+}
+
+export function requireRow(db: DatabaseSync, table: string, id: string): Row {
+  const row = getRow(db, table, id);
+  if (!row) throw new AcrmError('not_found', `no ${groupOf(table)} with id "${id.slice(0, 100)}"`, `run \`acrm ${groupOf(table)} list\` to find the id`);
+  return row;
+}
+
+function parseJson(text: unknown): unknown {
+  try { return JSON.parse(String(text)); } catch { return text; }
+}
+
+export function present(table: string, row: Row): Row {
+  void table;
+  const out: Row = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (JSON_COLUMNS.has(key) && typeof value === 'string') out[key] = parseJson(value);
+    else if (BOOLEAN_COLUMNS.has(key) && (value === 0 || value === 1)) out[key] = value === 1;
+    else out[key] = value;
+  }
+  return out;
+}
+
+function toColumn(value: unknown): SQLInputValue {
+  if (value === undefined || value === null) return null;
+  if (typeof value === 'boolean') return value ? 1 : 0;
+  if (typeof value === 'object') return JSON.stringify(value);
+  return value as SQLInputValue;
+}
+
+export function insertRow(ctx: HandlerCtx, table: string, values: Row): Row {
+  const id = ctx.newId(prefixOf(table));
+  const all: Row = { id, ...values, created_at: ctx.now, updated_at: ctx.now };
+  const columns = Object.keys(all);
+  ctx.db.prepare(`INSERT INTO ${q(table)}(${columns.map(q).join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
+    .run(...columns.map((c) => toColumn(all[c])));
+  return present(table, requireRow(ctx.db, table, id));
+}
+
+export function updateRow(ctx: HandlerCtx, table: string, id: string, patch: Row): Row {
+  const existing = requireRow(ctx.db, table, id);
+  const changed = Object.keys(patch).filter((c) => toColumn(patch[c]) !== existing[c]);
+  if (changed.length > 0) {
+    ctx.db.prepare(`UPDATE ${q(table)} SET ${[...changed, 'updated_at'].map((c) => `${q(c)} = ?`).join(', ')} WHERE id = ?`)
+      .run(...changed.map((c) => toColumn(patch[c])), ctx.now, id);
+  }
+  return present(table, requireRow(ctx.db, table, id));
+}
+
+/** Every row that points at `table.id`, found from the live foreign keys so new tables are covered. */
+function referencesTo(db: DatabaseSync, table: string, id: string): { table: string; id: string; column: string }[] {
+  const found: { table: string; id: string; column: string }[] = [];
+  for (const t of auditedTables(db)) {
+    for (const fk of db.prepare(`PRAGMA foreign_key_list(${q(t)})`).all() as unknown as { table: string; from: string }[]) {
+      if (fk.table !== table) continue;
+      for (const r of db.prepare(`SELECT id FROM ${q(t)} WHERE ${q(fk.from)} = ?`).all(id) as unknown as { id: string }[]) found.push({ table: t, id: r.id, column: fk.from });
+    }
+  }
+  return found;
+}
+
+/**
+ * Deletes one row. Rows that point at it block the delete unless `force`: then the pointing column is cleared, and an activity
+ * left with no person, company or deal is deleted instead. `deleted` lists the target and any orphaned activities; `unlinked` the rows whose link was cleared.
+ */
+export function deleteRow(ctx: HandlerCtx, table: string, id: string, force: boolean): { deleted: string[]; unlinked: string[] } {
+  requireRow(ctx.db, table, id);
+  const refs = referencesTo(ctx.db, table, id);
+  if (refs.length > 0 && !force) {
+    throw new AcrmError('conflict', `${refs.length} record(s) still point at ${id}`, `delete or re-point them first, or run \`acrm ${groupOf(table)} delete ${id} --force\` to clear the links (one \`acrm audit revert\` undoes it)`, { references: refs });
+  }
+  const deleted: string[] = [id];
+  const unlinked: string[] = [];
+  for (const ref of refs) {
+    ctx.db.prepare(`UPDATE ${q(ref.table)} SET ${q(ref.column)} = NULL, updated_at = ? WHERE id = ?`).run(ctx.now, ref.id);
+    if (ref.table === 'activities') {
+      const left = ctx.db.prepare('SELECT person_id, company_id, deal_id FROM activities WHERE id = ?').get(ref.id) as Record<string, unknown>;
+      if (left.person_id === null && left.company_id === null && left.deal_id === null) {
+        ctx.db.prepare('DELETE FROM activities WHERE id = ?').run(ref.id);
+        deleted.push(ref.id);
+        continue;
+      }
+    }
+    if (!unlinked.includes(ref.id)) unlinked.push(ref.id);
+  }
+  ctx.db.prepare(`DELETE FROM ${q(table)} WHERE id = ?`).run(id);
+  return { deleted, unlinked };
+}
+
+// ---- generated commands ----
+
+const registered = new WeakSet<DatabaseSync>();
+/** SQLite's own lower() and LIKE only fold ASCII; this folds every script. */
+function ensureLowerFunction(db: DatabaseSync): void {
+  if (registered.has(db)) return;
+  db.function('acrm_lower', { deterministic: true }, (v) => (typeof v === 'string' ? v.toLowerCase() : v));
+  registered.add(db);
+}
+
+const article = (word: string): string => (/^[aeiou]/.test(word) ? 'an' : 'a');
+
+function fieldSchema(f: FieldSpec, nullable: boolean): Schema {
+  let s: Schema;
+  switch (f.type) {
+    case 'string':
+      s = { type: 'string', minLength: f.required ? 1 : undefined, maxLength: f.maxLength ?? 1000, format: f.format, enum: f.enum, pattern: f.pattern };
+      break;
+    case 'integer': s = { type: 'integer', minimum: f.minimum }; break;
+    case 'number': s = { type: 'number', minimum: f.minimum }; break;
+    case 'boolean': s = { type: 'boolean' }; break;
+    case 'tags': s = { type: 'array', items: { type: 'string', minLength: 1, maxLength: 100 } }; break;
+    case 'custom': s = { type: 'object', description: 'free-form JSON object' }; break;
+  }
+  if (f.description) s.description = f.description;
+  if (nullable && f.type !== 'tags' && f.type !== 'custom') {
+    s.type = [s.type as string, 'null'];
+    if (s.enum) s.enum = [...s.enum, null];
+  }
+  for (const k of Object.keys(s) as (keyof Schema)[]) if (s[k] === undefined) delete s[k];
+  return s;
+}
+
+function unsafeNumber(v: unknown): boolean {
+  if (typeof v === 'number') return !Number.isFinite(v) || (Number.isInteger(v) && !Number.isSafeInteger(v));
+  if (Array.isArray(v)) return v.some(unsafeNumber);
+  if (typeof v === 'object' && v !== null) return Object.values(v).some(unsafeNumber);
+  return false;
+}
+
+function checkCustom(custom: Row): void {
+  if (unsafeNumber(custom)) throw new AcrmError('validation', 'custom holds a number outside the safe integer range', 'store very large numbers as strings');
+  if (JSON.stringify(custom).length > MAX_CUSTOM_CHARS) throw new AcrmError('validation', `custom is larger than ${MAX_CUSTOM_CHARS} characters`, 'keep only the facts worth querying in custom');
+}
+
+function normalize(f: FieldSpec, value: unknown): unknown {
+  if (typeof value !== 'string') return value;
+  if (f.lower) return value.toLowerCase();
+  if (f.format === 'date-time') {
+    const t = Date.parse(value);
+    if (Number.isNaN(t)) throw new AcrmError('validation', `${f.name} is not a real time`, `give ${f.name} as an ISO-8601 time such as 2026-03-01T09:00:00Z`);
+    return new Date(t).toISOString();
+  }
+  return value;
+}
+
+function checkRef(ctx: HandlerCtx, f: FieldSpec, value: unknown): void {
+  if (f.ref === undefined || value === null || value === undefined) return;
+  const column = f.ref === 'agents' ? 'name' : 'id';
+  if (!ctx.db.prepare(`SELECT 1 FROM ${q(f.ref)} WHERE ${column} = ?`).get(String(value))) {
+    throw new AcrmError('validation', `${f.name} "${String(value).slice(0, 100)}" does not exist`, `run \`acrm ${groupOf(f.ref)} list\` to find the right ${f.ref === 'agents' ? 'name' : 'id'}, or create it first`);
+  }
+}
+
+function checkUnique(ctx: HandlerCtx, spec: EntitySpec, f: FieldSpec, value: unknown, selfId: string | undefined): void {
+  if (!f.unique || value === null || value === undefined) return;
+  const hit = ctx.db.prepare(`SELECT id FROM ${q(spec.table)} WHERE ${q(f.name)} = ?`).get(value as SQLInputValue) as { id: string } | undefined;
+  if (hit && hit.id !== selfId) {
+    throw new AcrmError('conflict', `${article(spec.name)} ${spec.name} with ${f.name} "${String(value)}" already exists (${hit.id})`,
+      `use \`acrm ${spec.name} upsert --${f.name.replaceAll('_', '-')} ${String(value)}\` to update it, or \`acrm ${spec.name} get ${hit.id}\``, { id: hit.id, field: f.name });
+  }
+}
+
+function uniqueTags(tags: string[]): string[] {
+  const out = [...new Set(tags)];
+  if (out.length > MAX_TAGS) throw new AcrmError('validation', `at most ${MAX_TAGS} tags are allowed`, 'remove tags with --remove-tags first');
+  return out;
+}
+
+/** Turns add or update args into column values, checking references and uniqueness. `existing` is undefined for an insert. */
+function toValues(ctx: HandlerCtx, spec: EntitySpec, args: Row, existing: Row | undefined): Row {
+  const values: Row = {};
+  for (const f of spec.fields) {
+    if (f.settable === false) continue;
+    if (f.type === 'tags') {
+      if (!existing && args.tags === undefined && args.add_tags === undefined) continue;
+      const base = args.tags !== undefined ? (args.tags as string[]) : existing ? (parseJson(existing.tags) as string[]) : [];
+      const added = [...base, ...((args.add_tags as string[] | undefined) ?? [])];
+      const removed = new Set((args.remove_tags as string[] | undefined) ?? []);
+      values.tags = uniqueTags(added.filter((t) => !removed.has(t)));
+      continue;
+    }
+    if (f.type === 'custom') {
+      if (args.custom === undefined) continue;
+      const merged: Row = existing ? { ...(parseJson(existing.custom) as Row) } : {};
+      for (const [k, v] of Object.entries(args.custom as Row)) {
+        if (v === null) delete merged[k];
+        else Object.defineProperty(merged, k, { value: v, enumerable: true, writable: true, configurable: true });
+      }
+      checkCustom(merged);
+      values.custom = merged;
+      continue;
+    }
+    if (args[f.name] === undefined) continue;
+    const value = normalize(f, args[f.name]);
+    checkRef(ctx, f, value);
+    checkUnique(ctx, spec, f, value, existing?.id as string | undefined);
+    values[f.name] = value;
+  }
+  return values;
+}
+
+export function createEntity(ctx: HandlerCtx, spec: EntitySpec, args: Row): Row {
+  const values = spec.beforeWrite ? spec.beforeWrite(ctx, undefined, toValues(ctx, spec, args, undefined)) : toValues(ctx, spec, args, undefined);
+  return insertRow(ctx, spec.table, values);
+}
+
+export function updateEntity(ctx: HandlerCtx, spec: EntitySpec, id: string, args: Row): Row {
+  const existing = requireRow(ctx.db, spec.table, id);
+  const values = toValues(ctx, spec, args, existing);
+  return updateRow(ctx, spec.table, id, spec.beforeWrite ? spec.beforeWrite(ctx, existing, values) : values);
+}
+
+function addProperties(spec: EntitySpec, nullable: boolean): Record<string, Schema> {
+  const props: Record<string, Schema> = {};
+  for (const f of spec.fields) if (f.settable !== false) props[f.name] = fieldSchema(f, nullable);
+  return props;
+}
+
+function encodeCursor(row: Row): string {
+  return Buffer.from(JSON.stringify([row.created_at, row.id])).toString('base64url');
+}
+
+function decodeCursor(cursor: string): [string, string] {
+  try {
+    const v = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown;
+    if (Array.isArray(v) && v.length === 2 && typeof v[0] === 'string' && typeof v[1] === 'string') return [v[0], v[1]];
+  } catch { /* falls through to the error */ }
+  throw new AcrmError('validation', 'the cursor is not valid', 'pass the next_cursor value from the previous list result unchanged');
+}
+
+function listCommand(spec: EntitySpec): CommandDef {
+  const properties: Record<string, Schema> = {
+    q: { type: 'string', maxLength: 200, description: `case-insensitive substring match on ${spec.searchField}` },
+    limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `page size, default ${DEFAULT_LIMIT}` },
+    cursor: { type: 'string', maxLength: 500, description: 'next_cursor from the previous page' },
+  };
+  if (spec.fields.some((f) => f.type === 'tags')) properties.tag = { type: 'string', maxLength: 100, description: 'only records carrying this tag' };
+  const filters = spec.fields.filter((f) => f.filter);
+  for (const f of filters) properties[f.name] = { ...fieldSchema({ ...f, required: false }, false), description: `only records whose ${f.name} equals this` };
+  for (const [name, extra] of Object.entries(spec.extraFilters ?? {})) properties[name] = extra.schema;
+
+  return {
+    name: `${spec.name} list`, kind: 'read', role: 'reader',
+    summary: `List ${spec.table}, newest first, ${DEFAULT_LIMIT} per page; filter with q, tag and field filters`,
+    args: { type: 'object', additionalProperties: false, properties },
+    examples: [`acrm ${spec.name} list --as me`, `acrm ${spec.name} list --q ada --limit 20 --as me`, `acrm ${spec.name} list --cursor <next_cursor> --as me`],
+    handler(ctx, args) {
+      ensureLowerFunction(ctx.db);
+      const where: string[] = [];
+      const params: SQLInputValue[] = [];
+      if (args.q !== undefined && args.q !== '') {
+        where.push(`acrm_lower(${q(spec.searchField)}) LIKE ? ESCAPE '\\'`);
+        params.push(`%${String(args.q).toLowerCase().replace(/[\\%_]/g, '\\$&')}%`);
+      }
+      if (args.tag !== undefined) {
+        where.push('EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)');
+        params.push(args.tag);
+      }
+      for (const f of filters) {
+        if (args[f.name] === undefined) continue;
+        where.push(`${q(f.name)} = ?`);
+        params.push(toColumn(args[f.name]));
+      }
+      for (const [name, extra] of Object.entries(spec.extraFilters ?? {})) {
+        if (args[name] === undefined) continue;
+        const clause = extra.clause(ctx, args[name]);
+        if (clause) { where.push(clause.sql); params.push(...clause.params); }
+      }
+      if (args.cursor !== undefined) {
+        const [at, id] = decodeCursor(args.cursor);
+        where.push('(created_at < ? OR (created_at = ? AND id < ?))');
+        params.push(at, at, id);
+      }
+      const limit: number = args.limit ?? DEFAULT_LIMIT;
+      const rows = ctx.db.prepare(`SELECT * FROM ${q(spec.table)}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`)
+        .all(...params, limit + 1).map((r) => ({ ...r })) as Row[];
+      const page = rows.slice(0, limit);
+      return { items: page.map((r) => present(spec.table, r)), next_cursor: rows.length > limit ? encodeCursor(page[page.length - 1]!) : null };
+    },
+  };
+}
+
+/** add, get, list, update and delete for one entity. */
+export function crudCommands(spec: EntitySpec): CommandDef[] {
+  const a = article(spec.name);
+  const tagged = spec.fields.some((f) => f.type === 'tags');
+  const customised = spec.fields.some((f) => f.type === 'custom');
+  const required = spec.fields.filter((f) => f.required && f.settable !== false).map((f) => f.name);
+  const idArg: Schema = { type: 'string', minLength: 1, maxLength: 100 };
+
+  const add: CommandDef = {
+    name: `${spec.name} add`, kind: 'write', role: 'writer', summary: `Add ${a} ${spec.name}`,
+    args: { type: 'object', additionalProperties: false, required, properties: addProperties(spec, false) },
+    examples: [`acrm ${spec.name} add ${spec.addExample} --as me`],
+    handler: (ctx, args) => createEntity(ctx, spec, args),
+  };
+
+  const get: CommandDef = {
+    name: `${spec.name} get`, kind: 'read', role: 'reader', summary: `Show one ${spec.name} by id`, positional: ['id'],
+    args: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: idArg } },
+    examples: [`acrm ${spec.name} get ${spec.idPrefix}_<id> --as me`],
+    handler: (ctx, args) => present(spec.table, requireRow(ctx.db, spec.table, args.id)),
+  };
+
+  const updateProps = addProperties(spec, true);
+  if (tagged) {
+    const tags: Schema = { type: 'array', items: { type: 'string', minLength: 1, maxLength: 100 } };
+    updateProps.tags = { ...tags, description: 'replaces all tags' };
+    updateProps.add_tags = { ...tags, description: 'tags to add' };
+    updateProps.remove_tags = { ...tags, description: 'tags to remove' };
+  }
+  if (customised) updateProps.custom = { type: 'object', description: 'merged into the existing custom keys; a key set to null is removed' };
+  const update: CommandDef = {
+    name: `${spec.name} update`, kind: 'write', role: 'writer', positional: ['id'],
+    summary: `Change fields of one ${spec.name}; only the given fields change, and null clears an optional field`,
+    args: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: idArg, ...updateProps } },
+    examples: [`acrm ${spec.name} update ${spec.idPrefix}_<id> --${(spec.fields.find((f) => f.type === 'string' && f.settable !== false && !f.enum)?.name ?? 'name').replaceAll('_', '-')} "<new value>" --as me`],
+    handler(ctx, args) {
+      const { id, ...patch } = args;
+      if (Object.keys(patch).length === 0) throw new AcrmError('validation', 'nothing to change', `pass at least one field; \`acrm help ${spec.name} update\` lists them`);
+      const mandatory = new Set((ctx.db.prepare(`PRAGMA table_info(${q(spec.table)})`).all() as unknown as { name: string; notnull: number }[]).filter((c) => c.notnull === 1).map((c) => c.name));
+      for (const [name, value] of Object.entries(patch)) {
+        if (value === null && mandatory.has(name)) throw new AcrmError('validation', `${name} cannot be cleared`, `give ${name} a new value instead`);
+      }
+      return updateEntity(ctx, spec, id, patch);
+    },
+  };
+
+  const del: CommandDef = {
+    name: `${spec.name} delete`, kind: 'write', role: 'writer', positional: ['id'],
+    summary: `Delete one ${spec.name}; refused while other records point at it, unless --force clears those links (activities left with no link are deleted)`,
+    args: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: idArg, force: { type: 'boolean', description: 'clear the links that point at this record, then delete it' } } },
+    examples: [`acrm ${spec.name} delete ${spec.idPrefix}_<id> --as me`, `acrm ${spec.name} delete ${spec.idPrefix}_<id> --force --as me --reason "<why>"`],
+    handler: (ctx, args) => ({ id: args.id, ...deleteRow(ctx, spec.table, args.id, args.force === true) }),
+  };
+
+  return [add, get, listCommand(spec), update, del];
+}
+
+/** `<name> upsert`: match on one unique field; update the match with the given fields, or add a new record. Returns the row plus `created`. */
+export function upsertCommand(spec: EntitySpec, key: string): CommandDef {
+  const keyField = spec.fields.find((f) => f.name === key)!;
+  const props = addProperties(spec, false);
+  return {
+    name: `${spec.name} upsert`, kind: 'write', role: 'writer',
+    summary: `Add ${article(spec.name)} ${spec.name}, or update the one with the same ${key} (case-insensitive); returns created true or false`,
+    args: { type: 'object', additionalProperties: false, required: [key, ...spec.fields.filter((f) => f.required && f.name !== key && f.settable !== false).map((f) => f.name)], properties: props },
+    examples: [`acrm ${spec.name} upsert ${spec.addExample} --as me`],
+    handler(ctx, args) {
+      const value = normalize(keyField, args[key]);
+      const hit = ctx.db.prepare(`SELECT id FROM ${q(spec.table)} WHERE ${q(key)} = ?`).get(value as SQLInputValue) as { id: string } | undefined;
+      if (!hit) return { ...createEntity(ctx, spec, args), created: true };
+      return { ...updateEntity(ctx, spec, hit.id, args), created: false };
+    },
+  };
+}
