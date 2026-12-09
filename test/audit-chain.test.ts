@@ -93,6 +93,23 @@ test('I3: tampering is detected', () => {
   } finally { tamper.close(); s.done(); }
 });
 
+test('I3: ok must be exactly 0 or 1, since the hash cannot tell 0 from -1 or 2', () => {
+  // Found by the property test: a failed op (ok = 0) rewritten to ok = -1 verified clean.
+  const s = setup();
+  const tamper = rawConnection(s.rt);
+  try {
+    withOp(s.rt, s.db, () => undefined, { ok: false, errorCode: 'validation' });
+    tamper.exec('DROP TRIGGER acrm_audit_op_upd');
+    assert.deepEqual(verifyChain(s.db.raw).problems, []);
+    for (const to of [-1, 2, 7]) {
+      tamper.exec(`UPDATE audit_op SET ok = ${to} WHERE seq = 3`);
+      assert.deepEqual(verifyChain(s.db.raw).problems.map((p) => p.kind), ['hash_mismatch'], `ok 0 -> ${to}`);
+    }
+    tamper.exec('UPDATE audit_op SET ok = 0 WHERE seq = 3');
+    assert.deepEqual(verifyChain(s.db.raw).problems, []);
+  } finally { tamper.close(); s.done(); }
+});
+
 test('tampering with a change count or the last op is detected', () => {
   const s = setup();
   const tamper = rawConnection(s.rt);

@@ -69,6 +69,8 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
     if (op.seq !== expectedSeq) problems.push({ seq: op.seq, kind: 'seq_gap', detail: `expected seq ${expectedSeq}, found ${op.seq}` });
     expectedSeq = op.seq + 1;
     if (op.prev_hash !== prevHash) problems.push({ seq: op.seq, kind: 'prev_mismatch', detail: `prev_hash ${op.prev_hash} does not match the previous op's hash ${prevHash}` });
+    // The hash covers ok only as `ok === 1`, so 0 and any other number would hash alike; ok is a flag and must be exactly 0 or 1.
+    if (op.ok !== 0 && op.ok !== 1) problems.push({ seq: op.seq, kind: 'hash_mismatch', detail: `ok is ${String(op.ok)}, not 0 or 1` });
     const changes = changesOf(db, op.id);
     if (changes.length !== op.change_count) problems.push({ seq: op.seq, kind: 'change_count_mismatch', detail: `op records ${op.change_count} changes, found ${changes.length}` });
     let recomputed: string | null = null;
