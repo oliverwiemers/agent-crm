@@ -72,3 +72,12 @@ test('nested defaults are applied inside objects and arrays', () => {
   const r = validate(s, [{}, { k: 'y' }]);
   assert.deepEqual(r.ok && r.value, [{ k: 'x' }, { k: 'y' }]);
 });
+test('inherited property names are not declared properties', () => {
+  const s: Schema = { type: 'object', properties: { name: { type: 'string' } }, additionalProperties: false };
+  for (const key of ['toString', 'constructor', 'hasOwnProperty']) bad(s, { name: 'x', [key]: 'y' });
+  const parsed = JSON.parse('{"name":"x","__proto__":{"role":"admin"}}');
+  bad(s, parsed);
+  const open = validate({ type: 'object', properties: { name: { type: 'string' } } }, parsed);
+  assert.ok(open.ok);
+  assert.equal(Object.getPrototypeOf(open.value), Object.prototype, 'the output object keeps its prototype');
+});

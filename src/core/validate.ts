@@ -49,6 +49,11 @@ function join(path: string, key: string | number): string {
   return path === '' ? String(key) : `${path}.${key}`;
 }
 
+/** Plain assignment would turn a `__proto__` key into a prototype change; this always makes an own property. */
+function put(target: Record<string, unknown>, key: string, value: unknown): void {
+  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+}
+
 function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): unknown {
   if (schema.type !== undefined) {
     const types = Array.isArray(schema.type) ? schema.type : [schema.type];
@@ -79,10 +84,10 @@ function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): 
     const props = schema.properties ?? {};
     const out: Record<string, unknown> = {};
     for (const [key, v] of Object.entries(input)) {
-      const sub = props[key];
-      if (sub) out[key] = walk(sub, v, join(path, key), errors);
+      const sub = Object.hasOwn(props, key) ? props[key] : undefined;
+      if (sub) put(out, key, walk(sub, v, join(path, key), errors));
       else if (schema.additionalProperties === false) errors.push({ path: join(path, key), message: 'is not an allowed property' });
-      else out[key] = v;
+      else put(out, key, v);
     }
     for (const [key, sub] of Object.entries(props)) {
       if (!(key in input) && sub.default !== undefined) out[key] = structuredClone(sub.default);
