@@ -1,0 +1,22 @@
+import type { Clock } from './clock.ts';
+import type { ErrorCode } from './errors.ts';
+import type { IdSource } from './ids.ts';
+
+export type Role = 'reader' | 'writer' | 'admin';
+export type SendMode = 'off' | 'ask' | 'auto';
+export interface Globals { as?: string; reason?: string; session?: string; idempotencyKey?: string; attestHuman?: string; fields?: string[]; pretty?: boolean }
+export interface Invocation { command: string; args: Record<string, unknown>; globals: Globals; interface: 'cli' | 'mcp' | 'system'; evidence?: Record<string, unknown> }
+export type Envelope =
+  | { ok: true; data: unknown; op?: string }
+  | { ok: false; error: { code: ErrorCode; message: string; hint: string; details?: unknown }; op?: string };
+export interface Actor { id: string; name: string; kind: string; role: Role; emailSend: SendMode | null }
+export interface Paths { home: string; appDir: string; dbPath: string; secretsDir: string; backupsDir: string; exportsDir: string }
+export interface AccountRow { id: string; provider: 'gmail' | 'outlook'; address: string; client_id: string; tenant: string | null; is_default: boolean; status: 'connected' | 'needs_reauth' | 'disconnected' }
+export interface OutboundMessage { from: string; to: string[]; cc: string[]; bcc: string[]; subject: string; text: string; html: string | null; messageId: string; date: string }
+export type SendResult =
+  | { kind: 'sent'; providerMessageId: string | null; threadId: string | null }
+  | { kind: 'failed'; message: string; reauth: boolean }
+  | { kind: 'unknown'; message: string };
+export interface MailGateway { deliver(rt: Runtime, account: AccountRow, msg: OutboundMessage): Promise<SendResult> }
+export interface Deps { clock: Clock; ids: IdSource; fetch: typeof fetch; sleep(ms: number): Promise<void>; mail: MailGateway; openUrl(url: string): boolean; spawnDetached(nodeArgs: string[]): void }
+export interface Runtime { env: Record<string, string | undefined>; paths: Paths; deps: Deps }

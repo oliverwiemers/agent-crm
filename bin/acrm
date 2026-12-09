@@ -1,0 +1,22 @@
+#!/bin/sh
+# acrm launcher: resolve our real path through symlinks, then run src/cli.ts.
+fail() {
+  printf '%s\n' '{"ok":false,"error":{"code":"internal","message":"Node.js 22.18 or newer is required to run acrm.","hint":"Install Node.js 22.18 or newer and make sure `node` is on PATH."}}'
+  exit 1
+}
+
+if ! command -v node >/dev/null 2>&1; then fail; fi
+node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=18)?0:1)' || fail
+
+self=$0
+while [ -L "$self" ]; do
+  dir=$(cd "$(dirname "$self")" && pwd -P)
+  target=$(readlink "$self")
+  case "$target" in
+    /*) self=$target ;;
+    *) self=$dir/$target ;;
+  esac
+done
+BIN=$(cd "$(dirname "$self")" && pwd -P)
+APP=$(dirname "$BIN")
+exec node --disable-warning=ExperimentalWarning "$APP/src/cli.ts" "$@"
