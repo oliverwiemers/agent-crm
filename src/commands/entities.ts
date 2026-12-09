@@ -304,7 +304,7 @@ function decodeCursor(cursor: string): [string, string] {
   throw new AcrmError('validation', 'the cursor is not valid', 'pass the next_cursor value from the previous list result unchanged');
 }
 
-function listCommand(spec: EntitySpec): CommandDef {
+export function listCommand(spec: EntitySpec): CommandDef {
   const properties: Record<string, Schema> = {
     q: { type: 'string', maxLength: 200, description: `case-insensitive substring match on ${spec.searchField}` },
     limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `page size, default ${DEFAULT_LIMIT}` },

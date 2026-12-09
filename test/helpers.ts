@@ -14,7 +14,7 @@ import { seededIds } from '../src/core/ids.ts';
 import { execute } from '../src/core/pipeline.ts';
 import type { Registry } from '../src/core/registry.ts';
 import { createRuntime } from '../src/core/runtime.ts';
-import type { Deps, Envelope, Globals, Runtime } from '../src/core/types.ts';
+import type { AccountRow, Deps, Envelope, Globals, MailGateway, OutboundMessage, Runtime, SendResult } from '../src/core/types.ts';
 
 export interface FakeClock extends Clock { advance(ms: number): void; set(iso: string): void }
 
@@ -111,4 +111,40 @@ export function makeEnv(opts: { setup?: boolean; overrides?: Partial<Deps>; env?
     openRaw: () => openDb(rt),
     dispose: () => rmSync(dir, { recursive: true, force: true }),
   };
+}
+
+/**
+ * A scripted mail gateway. Each call takes the next script entry: a result, an Error to throw, or 'hang' (never answers).
+ * Once the script is used up every call is accepted. `onDeliver` runs synchronously at the moment of each call, before the script is read.
+ */
+export function fakeMail(script: Array<SendResult | Error | 'hang'> = [], hooks: { onDeliver?(account: AccountRow, msg: OutboundMessage): void } = {}): MailGateway & { calls: OutboundMessage[] } {
+  const calls: OutboundMessage[] = [];
+  const queue = [...script];
+  return {
+    calls,
+    async deliver(_rt, account, msg) {
+      calls.push(structuredClone(msg));
+      hooks.onDeliver?.(account, msg);
+      const next = queue.shift();
+      if (next === 'hang') return new Promise<SendResult>(() => {});
+      if (next instanceof Error) throw next;
+      return next ?? { kind: 'sent', providerMessageId: `pm_${calls.length}`, threadId: `th_${calls.length}` };
+    },
+  };
+}
+
+/** Inserts a connected email account through a write op and returns its id. The first account is the default. */
+export async function addAccount(env: TestEnv, provider: 'gmail' | 'outlook' = 'gmail', address = 'me@example.com'): Promise<string> {
+  await env.ok('agent whoami'); // setup has finished
+  const db = env.openRaw();
+  try {
+    return withOp(env.rt, db, () => {
+      const id = env.rt.deps.ids.next('acct');
+      const first = (db.raw.prepare('SELECT COUNT(*) AS n FROM email_accounts WHERE is_default = 1').get() as { n: number }).n === 0;
+      const now = env.clock.now();
+      db.raw.prepare('INSERT INTO email_accounts(id, provider, address, client_id, tenant, is_default, status, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, ?, ?, ?, ?)')
+        .run(id, provider, address, 'client-id', first ? 1 : 0, 'connected', now, now);
+      return id;
+    }).result;
+  } finally { db.close(); }
 }

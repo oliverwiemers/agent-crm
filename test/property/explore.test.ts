@@ -8,8 +8,8 @@ import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 const SEQUENCES = 60;
 const SEED = 42;
 
-/** Every mutating command; the generator must get through each of them. */
-const MUTATIONS = buildRegistry().list().filter((c) => c.kind === 'write' && c.name !== 'setup').map((c) => c.name);
+/** Every mutating command this generator drives; the generator must get through each of them. The email and suppression commands have their own generator (email.property.test.ts). */
+const MUTATIONS = buildRegistry().list().filter((c) => c.kind === 'write' && c.name !== 'setup' && !/^(email|suppression) /.test(c.name)).map((c) => c.name);
 
 test('the generator explores: most calls succeed, and multi-row work, reverts and every mutating command are reached', async () => {
   const stats = { calls: 0, ok: 0, multiRowOps: 0, reverts: 0, multiRowReverts: 0, forceMulti: 0 };
