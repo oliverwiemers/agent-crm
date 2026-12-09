@@ -15,7 +15,14 @@ REPO_ROOT = Path(__file__).resolve().parent.parent
 REVIEW_SCRIPT = REPO_ROOT / "scripts" / "review.sh"
 AGENTS_MD = REPO_ROOT / "AGENTS.md"
 
-EXPECTED_MODEL_RULE_LINE = (
+EXPECTED_NEW_MODEL_RULE_LINE = (
+    "Model rule (2026-12-09): Claude Code with --model opus on the Mac Mini implements; "
+    "Claude Opus reviews once per change via scripts/review.sh; never Fable; no grok CLI."
+)
+EXPECTED_SUPERSEDED_MARKER_LINE = (
+    "Superseded 2026-12-09. Previous rule from 2026-12-08, kept for history:"
+)
+EXPECTED_OLD_MODEL_RULE_LINE = (
     "Model rule: Neon xHigh via agy implements; Claude Opus reviews once per change "
     "via scripts/review.sh; if agy's Gemini quota runs out, use Claude Opus inside agy "
     "for coding and review; never Fable; no grok CLI."
@@ -617,10 +624,24 @@ class ReviewWrapperTest(unittest.TestCase):
     def test_agents_md_records_model_rule_and_review_wrapper(self) -> None:
         self.assertTrue(AGENTS_MD.is_file(), f"Missing AGENTS.md at {AGENTS_MD}")
         lines = AGENTS_MD.read_text(encoding="utf-8").splitlines()
-        self.assertIn(
-            EXPECTED_MODEL_RULE_LINE,
-            lines,
-            f"AGENTS.md must contain exact model rule line: {EXPECTED_MODEL_RULE_LINE!r}",
+        for expected, label in (
+            (EXPECTED_NEW_MODEL_RULE_LINE, "new 2026-12-09 model rule line"),
+            (EXPECTED_SUPERSEDED_MARKER_LINE, "Superseded 2026-12-09 marker line"),
+            (EXPECTED_OLD_MODEL_RULE_LINE, "old 2026-12-08 model rule line"),
+        ):
+            self.assertEqual(
+                lines.count(expected),
+                1,
+                f"AGENTS.md must contain the exact {label} exactly once: {expected!r}",
+            )
+        new_idx = lines.index(EXPECTED_NEW_MODEL_RULE_LINE)
+        marker_idx = lines.index(EXPECTED_SUPERSEDED_MARKER_LINE)
+        old_idx = lines.index(EXPECTED_OLD_MODEL_RULE_LINE)
+        self.assertLess(
+            new_idx, marker_idx, "New model rule must come before the Superseded marker."
+        )
+        self.assertLess(
+            marker_idx, old_idx, "Superseded marker must come before the old model rule."
         )
         model_rule_lines = [
             line
@@ -629,18 +650,26 @@ class ReviewWrapperTest(unittest.TestCase):
         ]
         self.assertEqual(
             model_rule_lines,
-            [EXPECTED_MODEL_RULE_LINE],
+            [
+                EXPECTED_NEW_MODEL_RULE_LINE,
+                EXPECTED_OLD_MODEL_RULE_LINE,
+            ],
             f"AGENTS.md must contain no other model-rule line: {model_rule_lines!r}",
         )
         fable_lines = [line for line in lines if "fable" in line.lower()]
         self.assertEqual(
             fable_lines,
-            [EXPECTED_MODEL_RULE_LINE],
-            f"AGENTS.md must not mention Fable outside the model rule line: {fable_lines!r}",
+            [EXPECTED_NEW_MODEL_RULE_LINE, EXPECTED_OLD_MODEL_RULE_LINE],
+            f"AGENTS.md must not mention Fable outside the model rule lines: {fable_lines!r}",
         )
+        rule_lines = {
+            EXPECTED_NEW_MODEL_RULE_LINE,
+            EXPECTED_SUPERSEDED_MARKER_LINE,
+            EXPECTED_OLD_MODEL_RULE_LINE,
+        }
         self.assertTrue(
             any(
-                line != EXPECTED_MODEL_RULE_LINE and "scripts/review.sh" in line
+                line not in rule_lines and "scripts/review.sh" in line
                 for line in lines
             ),
             "AGENTS.md must point to scripts/review.sh as the review wrapper.",
