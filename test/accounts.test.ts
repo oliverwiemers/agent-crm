@@ -5,7 +5,7 @@ import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from '
 import { join } from 'node:path';
 import type { Envelope, Globals } from '../src/core/types.ts';
 import { realGateway } from '../src/email/gateway.ts';
-import { readSecret } from '../src/email/secrets.ts';
+import { readSecret, writeSecret } from '../src/email/secrets.ts';
 import { fakeFetch, idToken, makeEnv, networkError, rawConnection } from './helpers.ts';
 import type { FetchCall, FetchReply, TestEnv } from './helpers.ts';
 
@@ -222,7 +222,6 @@ test('finish before the person approved returns pending with the next command', 
   assert.equal(r.f.calls.length, 0);
 
   // The helper marks the sign-in authorized; the next finish picks it up without a request of its own.
-  const { writeSecret } = await import('../src/email/secrets.ts');
   writeSecret(r.env.rt, 'pending-gmail', { ...pendingGmail(r), status: 'authorized', address: 'me@example.com', tokens: { access_token: 'ya29.h', refresh_token: '1//h', expires_at: '2026-01-01T01:00:00.000Z' } });
   const done = await r.env.ok('account finish', { provider: 'gmail' }, ATTEST);
   assert.equal(done.status, 'connected');
@@ -389,6 +388,11 @@ test('help account connect explains the two calls: what to show the person and t
   assert.match(help.summary, /account finish/);
   assert.match(help.summary, /next/);
   assert.match(help.summary, /user_code/);
+  assert.match(help.summary, /opened in their browser when browser_opened is true/);
+  assert.doesNotMatch(help.summary, /for Gmail it is opened/);
+  assert.match(help.args.properties.client_secret.description, /--credentials-file/);
+  assert.match(help.args.properties.client_secret.description, /--json -/);
+  assert.ok(!help.examples.some((e: string) => e.includes('--client-secret')), 'no example puts the secret on the command line');
   assert.equal(help.sensitive, true);
   for (const [name, schema] of Object.entries(help.args.properties)) assert.ok((schema as any).description, name);
   assert.ok(help.examples.length >= 2);
@@ -399,7 +403,11 @@ test('help account connect explains the two calls: what to show the person and t
 test('I14: after connect, send, export of all tables and a full audit log dump, no access token, refresh token, client secret, device code or PKCE verifier appears in the database file bytes, any stdout, or any audit row', async (t) => {
   const r = rig(t);
   const AUTH_CODE = '4/0AVG7fiQ-authorization-code';
-  const secrets = new Set<string>([GMAIL_SECRET, AUTH_CODE, deviceCode.device_code, 'ya29.first-access', '1//first-refresh', 'ya29.refreshed-access', 'EwB-outlook-access', 'M.C5-outlook-refresh', 'M.C5-rotated-refresh', 'EwB-refreshed-access']);
+  const ID_TOKEN = (gmailTokens() as { json: { id_token: string } }).json.id_token;
+  // Never anywhere: not in the database, not on stdout or stderr, not in an audit row.
+  const secrets = new Set<string>([GMAIL_SECRET, AUTH_CODE, ID_TOKEN, deviceCode.device_code, 'ya29.first-access', '1//first-refresh', 'ya29.refreshed-access', 'EwB-outlook-access', 'M.C5-outlook-refresh', 'M.C5-rotated-refresh', 'EwB-refreshed-access', 'ya29.helper-access', '1//helper-refresh']);
+  // Shown to the person on stdout by design (the authorize URL carries the state), but never stored.
+  const notStored = new Set<string>([deviceCode.user_code]);
   let msTokenReply: FetchReply = outlookTokens;
   r.reply((call) => {
     if (call.url === GOOGLE_TOKEN) {
@@ -413,19 +421,31 @@ test('I14: after connect, send, export of all tables and a full audit log dump, 
     return { status: 404 };
   });
   const stdout: string[] = [];
+  const stderr: string[] = [];
   const cli = async (argv: string[]): Promise<any> => {
     const res = await r.env.cli([...argv, '--as', 'tester']);
     stdout.push(res.stdout);
+    stderr.push(res.stderr);
     const parsed = JSON.parse(res.stdout);
     assert.ok(parsed.ok, `${argv.join(' ')}: ${res.stdout}`);
     return parsed.data;
   };
   const attest = ['--attest-human', 'yes, connect it'];
 
-  await cli(['account', 'connect', 'gmail', '--client-id', GMAIL_CLIENT, '--client-secret', GMAIL_SECRET, '--no-open', ...attest]);
+  const started = await cli(['account', 'connect', 'gmail', '--client-id', GMAIL_CLIENT, '--client-secret', GMAIL_SECRET, '--no-open', ...attest]);
   const p = pendingGmail(r);
   secrets.add(p.verifier);
+  notStored.add(p.state).add(started.authorize_url);
   const gmail = (await cli(['account', 'finish', 'gmail', '--redirect-url', redirectUrl(p, { code: AUTH_CODE }), ...attest])).account;
+
+  // The helper path: the tokens arrive through pending-gmail, and finish picks them up.
+  const startedAgain = await cli(['account', 'connect', 'gmail', '--client-id', GMAIL_CLIENT, '--client-secret', GMAIL_SECRET, '--no-open', ...attest]);
+  const p2 = pendingGmail(r);
+  secrets.add(p2.verifier);
+  notStored.add(p2.state).add(startedAgain.authorize_url);
+  writeSecret(r.env.rt, 'pending-gmail', { ...p2, status: 'authorized', address: 'helper@example.com', tokens: { access_token: 'ya29.helper-access', refresh_token: '1//helper-refresh', expires_at: '2026-01-01T01:00:00.000Z' } });
+  const viaHelper = (await cli(['account', 'finish', 'gmail', ...attest])).account;
+  assert.equal(viaHelper.address, 'helper@example.com');
   await cli(['account', 'connect', 'outlook', '--client-id', OUTLOOK_CLIENT, '--no-open', ...attest]);
   const outlook = (await cli(['account', 'finish', 'outlook', ...attest])).account;
   await cli(['account', 'list']);
@@ -467,14 +487,99 @@ test('I14: after connect, send, export of all tables and a full audit log dump, 
     assert.equal(JSON.parse(finishGmailOp.args).redirect_url, '[redacted]');
     assert.deepEqual(JSON.parse(finishGmailOp.result_summary!), { status: 'connected', provider: 'gmail', account_id: gmail.id, address: 'me@example.com' });
     for (const o of ops) assert.ok(!/https?:|state|verifier/.test(o.result_summary ?? ''), o.result_summary ?? '');
+    const summaries = (db.raw.prepare('SELECT result_summary FROM audit_op').all() as { result_summary: string | null }[]).map((o) => o.result_summary ?? '').join('\n');
+    for (const value of [...secrets, ...notStored]) assert.ok(!summaries.includes(value), `a result summary contains ${value}`);
   } finally { db.close(); }
 
   const files = [r.env.rt.paths.dbPath, `${r.env.rt.paths.dbPath}-wal`].filter((f) => existsSync(f)).map((f) => readFileSync(f).toString('latin1'));
   assert.ok(files.length >= 1);
   const out = stdout.join('\n');
-  for (const secret of secrets) {
-    assert.ok(!dump.includes(secret), `table dump contains ${secret}`);
-    for (const bytes of files) assert.ok(!bytes.includes(secret), `database file contains ${secret}`);
-    assert.ok(!out.includes(secret), `stdout contains ${secret}`);
+  const err = stderr.join('\n');
+  for (const secret of secrets) assert.ok(!out.includes(secret), `stdout contains ${secret}`);
+  for (const value of [...secrets, ...notStored]) {
+    assert.ok(!dump.includes(value), `table dump contains ${value}`);
+    for (const bytes of files) assert.ok(!bytes.includes(value), `database file contains ${value}`);
+    assert.ok(!err.includes(value), `stderr contains ${value}`);
   }
+});
+
+test('gmail: a sign-in that did not grant gmail.send records nothing and says to tick the send permission', async (t) => {
+  const r = rig(t);
+  await connectGmail(r, { no_open: true });
+  r.reply(() => gmailTokens('me@example.com', { scope: 'openid https://www.googleapis.com/auth/userinfo.email' }));
+  const e = failure(await r.env.run('account finish', { provider: 'gmail', redirect_url: redirectUrl(pendingGmail(r)) }, ATTEST));
+  assert.equal(e.code, 'provider_error');
+  assert.match(e.message, /did not allow sending/);
+  assert.match(e.hint, /account connect gmail/);
+  assert.match(e.hint, /Send email on your behalf/);
+  assert.equal((await r.env.ok('account list')).items.length, 0);
+  assert.equal(pendingGmail(r), null, 'the code was used, so the sign-in is over');
+  assert.deepEqual(readdirSync(r.env.rt.paths.secretsDir), [], 'no token file');
+
+  // An existing account is not changed either.
+  const first = (await connectGmailAccount(r, 'me@example.com')).account;
+  await r.env.ok('account disconnect', { id: first.id }, ATTEST);
+  await connectGmail(r, { no_open: true });
+  r.reply(() => gmailTokens('me@example.com', { scope: 'openid email', access_token: 'ya29.partial' }));
+  assert.equal(failure(await r.env.run('account finish', { provider: 'gmail', redirect_url: redirectUrl(pendingGmail(r)) }, ATTEST)).code, 'provider_error');
+  const after = (await r.env.ok('account list')).items[0];
+  assert.equal(after.status, 'disconnected');
+  assert.equal(readSecret(r.env.rt, `account-${first.id}`), null);
+});
+
+test('gmail: Google\'s "client_secret is missing" (invalid_request) gets the client-secret hint', async (t) => {
+  const r = rig(t);
+  await r.env.ok('account connect', { provider: 'gmail', client_id: GMAIL_CLIENT, no_open: true }, ATTEST);
+  r.reply(() => ({ status: 400, json: { error: 'invalid_request', error_description: 'client_secret is missing.' } }));
+  const e = failure(await r.env.run('account finish', { provider: 'gmail', redirect_url: redirectUrl(pendingGmail(r)) }, ATTEST));
+  assert.equal(e.code, 'provider_error');
+  assert.match(e.hint, /--credentials-file/);
+  assert.match(e.hint, /--client-secret/);
+});
+
+test('account connect and finish refuse --idempotency-key with usage, before anything is stored', async (t) => {
+  const r = rig(t);
+  for (const [command, args] of [['account connect', { provider: 'gmail', client_id: GMAIL_CLIENT, no_open: true }], ['account finish', { provider: 'gmail' }]] as const) {
+    const e = failure(await r.env.run(command, args, { ...ATTEST, idempotencyKey: 'k1' }));
+    assert.equal(e.code, 'usage', command);
+    assert.match(e.hint, /cannot be replayed/, command);
+  }
+  assert.equal(pendingGmail(r), null);
+  assert.equal(r.spawned.length, 0);
+  const db = r.env.openRaw();
+  try { assert.equal((db.raw.prepare('SELECT COUNT(*) AS n FROM idempotency').get() as { n: number }).n, 0); } finally { db.close(); }
+});
+
+test('a pending finish repeats what the person needs: the authorize URL, and for Outlook the code', async (t) => {
+  const r = rig(t);
+  const started = await connectGmail(r, { no_open: true });
+  const gmail = await r.env.ok('account finish', { provider: 'gmail', wait_seconds: 0 }, ATTEST);
+  assert.equal(gmail.status, 'pending');
+  assert.equal(gmail.authorize_url, started.authorize_url);
+
+  r.reply((call) => (call.url === MS_DEVICE('common') ? { json: deviceCode } : pendingError('authorization_pending')));
+  await r.env.ok('account connect', { provider: 'outlook', client_id: OUTLOOK_CLIENT, no_open: true }, ATTEST);
+  const outlook = await r.env.ok('account finish', { provider: 'outlook', wait_seconds: 0 }, ATTEST);
+  assert.equal(outlook.status, 'pending');
+  assert.equal(outlook.authorize_url, deviceCode.verification_uri);
+  assert.equal(outlook.user_code, deviceCode.user_code);
+  assert.equal(readSecret<any>(r.env.rt, 'pending-outlook').user_code, deviceCode.user_code);
+});
+
+test('outlook: the poll interval holds across finish calls', async (t) => {
+  const r = rig(t);
+  r.reply((call) => (call.url === MS_DEVICE('common') ? { json: deviceCode } : pendingError('authorization_pending')));
+  await r.env.ok('account connect', { provider: 'outlook', client_id: OUTLOOK_CLIENT, no_open: true }, ATTEST);
+  const polls = (): number => r.f.calls.filter((c) => c.url === MS_TOKEN('common')).length;
+  await r.env.ok('account finish', { provider: 'outlook', wait_seconds: 0 }, ATTEST);
+  assert.equal(polls(), 1);
+  // Called again at once: the 5 s interval has not passed, so no poll.
+  assert.equal((await r.env.ok('account finish', { provider: 'outlook', wait_seconds: 0 }, ATTEST)).status, 'pending');
+  assert.equal(polls(), 1);
+  assert.deepEqual(r.sleeps, []);
+  // Two seconds later with time to wait: it waits out the remaining 3 s, then polls.
+  r.env.clock.advance(2000);
+  assert.equal((await r.env.ok('account finish', { provider: 'outlook', wait_seconds: 4 }, ATTEST)).status, 'pending');
+  assert.deepEqual(r.sleeps, [3000]);
+  assert.equal(polls(), 2);
 });

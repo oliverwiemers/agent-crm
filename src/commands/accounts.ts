@@ -162,7 +162,7 @@ interface FinishArgs { provider: Provider; redirect_url?: string; wait_seconds: 
 
 type FinishEffect =
   | { kind: 'connected'; address: string; secret: TokenSecret; pendingKey: string }
-  | { kind: 'pending' }
+  | { kind: 'pending'; authorize_url: string; user_code?: string }
   | { kind: 'refused'; code: ErrorCode; status: string; message: string; hint: string; clearKey: string | null };
 
 const keyOf = (p: PendingGmail | PendingOutlook): string => (p.provider === 'gmail' ? p.state : p.device_code);
@@ -193,8 +193,15 @@ function connectedEffect(provider: Provider, address: string, tokens: { access_t
   return { kind: 'connected', address, secret, pendingKey: keyOf(p) };
 }
 
-function exchangeHint(error: string | undefined): string {
-  if (error === 'invalid_client' || error === 'unauthorized_client') {
+/**
+ * What to do after Google refused the code exchange. A Desktop client exchanged without its secret is answered `invalid_request`,
+ * "client_secret is missing.", so that (or any answer naming client_secret) gets the client-secret hint like `invalid_client` does.
+ */
+function exchangeHint(p: PendingGmail, error: string | undefined, message: string): string {
+  if (error === 'send_not_granted') {
+    return `${connectHint('gmail')}; on Google's consent screen they must tick "Send email on your behalf"`;
+  }
+  if (error === 'invalid_client' || error === 'unauthorized_client' || (error === 'invalid_request' && !p.client_secret) || /client_secret/.test(message)) {
     return 'Google did not accept the OAuth client: start again with `acrm account connect gmail --credentials-file <the downloaded client JSON>`, or with --client-id and --client-secret (a Desktop app client has a secret)';
   }
   return connectHint('gmail');
@@ -209,7 +216,7 @@ async function finishGmail(rt: Runtime, args: FinishArgs): Promise<FinishEffect>
     const key = keyOf(p);
     if (p.status === 'authorized' && p.tokens && p.address) return connectedEffect('gmail', p.address, p.tokens, p);
     if (p.status === 'denied') return refused('provider_error', 'denied', `the sign-in was not allowed (${p.error ?? 'access_denied'})`, connectHint('gmail'), key);
-    if (p.status === 'failed') return refused('provider_error', 'failed', p.error ?? 'the sign-in failed', exchangeHint(p.error_code), key);
+    if (p.status === 'failed') return refused('provider_error', 'failed', p.error ?? 'the sign-in failed', exchangeHint(p, p.error_code, p.error ?? ''), key);
     if (now() > Date.parse(p.expires_at)) return refused('provider_error', 'expired', 'the sign-in expired before it was finished', connectHint('gmail'), key);
 
     if (args.redirect_url !== undefined) {
@@ -222,10 +229,10 @@ async function finishGmail(rt: Runtime, args: FinishArgs): Promise<FinishEffect>
       const result = await exchangeGmailCode(rt, p, code);
       if (result.ok) return connectedEffect('gmail', result.address, result.tokens, p);
       if (!result.reached) return refused('provider_error', 'failed', result.message, 'nothing was changed; when the network is back, run `acrm account finish gmail --redirect-url \'<the same address>\'` again', null);
-      return refused('provider_error', 'failed', result.message, exchangeHint(result.error), key);
+      return refused('provider_error', 'failed', result.message, exchangeHint(p, result.error, result.message), key);
     }
 
-    if (now() >= deadline) return { kind: 'pending' };
+    if (now() >= deadline) return { kind: 'pending', authorize_url: consentUrl(endpoints(rt).googleAuth, p) };
     await rt.deps.sleep(Math.min(POLL_MS, deadline - now()));
   }
 }
@@ -239,6 +246,15 @@ async function finishOutlook(rt: Runtime, args: FinishArgs): Promise<FinishEffec
     if (p === null) return refused('not_found', 'missing', 'the outlook sign-in is no longer in progress', connectHint('outlook'), null);
     if (p.status === 'authorized' && p.tokens) break;
     if (now() > Date.parse(p.expires_at)) return refused('provider_error', 'expired', 'the sign-in code expired before the person finished', connectHint('outlook'), keyOf(p));
+    // At least `interval` seconds between polls, also across finish calls.
+    const wait = p.last_poll_at === undefined ? 0 : Math.max(0, Date.parse(p.last_poll_at) + p.interval * 1000 - now());
+    if (wait > 0) {
+      if (now() + wait > deadline) return { kind: 'pending', authorize_url: p.verification_uri, user_code: p.user_code };
+      await rt.deps.sleep(wait);
+      p = readSecret<PendingOutlook>(rt, pendingName('outlook'));
+      continue;
+    }
+    const polledAt = rt.deps.clock.now();
     const poll = await pollDeviceCode(rt, p);
     if (poll.kind === 'tokens') {
       p = { ...p, status: 'authorized', tokens: poll.tokens };
@@ -250,13 +266,8 @@ async function finishOutlook(rt: Runtime, args: FinishArgs): Promise<FinishEffec
       const hint = poll.reason === 'refused' ? `${connectHint('outlook')}; if it fails the same way, check the app registration against ${guide(rt, 'outlook')}` : connectHint('outlook');
       return refused('provider_error', poll.reason, poll.message, hint, keyOf(p));
     }
-    if (poll.interval !== p.interval) {
-      p = { ...p, interval: poll.interval };
-      writeSecret(rt, pendingName('outlook'), p);
-    }
-    if (now() + p.interval * 1000 > deadline) return { kind: 'pending' };
-    await rt.deps.sleep(p.interval * 1000);
-    p = readSecret<PendingOutlook>(rt, pendingName('outlook'));
+    p = { ...p, interval: poll.interval, last_poll_at: polledAt };
+    writeSecret(rt, pendingName('outlook'), p);
   }
   const tokens = p.tokens!;
   const who = await outlookAddress(rt, tokens.access_token);
@@ -290,10 +301,12 @@ function upsertAccount(ctx: HandlerCtx, provider: Provider, address: string, sec
 function finishEnd(ctx: HandlerCtx, begun: { provider: Provider }, effect: FinishEffect): StageOutcome {
   const { provider } = begun;
   if (effect.kind === 'pending') {
-    const data: Row = { status: 'pending', provider, next: finishCommand(provider, ctx.actor.name) };
+    const data: Row = { status: 'pending', provider, authorize_url: effect.authorize_url };
+    if (effect.user_code !== undefined) data.user_code = effect.user_code;
+    data.next = finishCommand(provider, ctx.actor.name);
     data.instructions = provider === 'gmail'
-      ? 'The person has not finished signing in yet. Run next again. If their browser ended on a page that cannot be reached, ask them for that page\'s full address and run next with --redirect-url \'<the address>\'.'
-      : 'The person has not finished signing in yet: they open authorize_url from `account connect`, enter the code, and accept. Run next again.';
+      ? 'The person has not finished signing in yet: they open authorize_url, sign in and allow sending. Run next again. If their browser ended on a page that cannot be reached, ask them for that page\'s full address and run next with --redirect-url \'<the address>\'.'
+      : `The person has not finished signing in yet: they open authorize_url, enter the code ${effect.user_code ?? '(user_code)'}, sign in and accept. Run next again.`;
     return { ok: true, data, summary: { status: 'pending', provider } };
   }
   if (effect.kind === 'refused') {
@@ -311,16 +324,16 @@ function finishEnd(ctx: HandlerCtx, begun: { provider: Provider }, effect: Finis
 const providerArg: Schema = { type: 'string', enum: ['gmail', 'outlook'], description: 'gmail or outlook' };
 
 const connect: CommandDef = {
-  name: 'account connect', kind: 'staged', role: 'admin', sensitive: true, positional: ['provider'], secretArgs: ['client_secret'],
+  name: 'account connect', kind: 'staged', role: 'admin', sensitive: true, refusesIdempotencyKey: true, positional: ['provider'], secretArgs: ['client_secret'],
   summary: 'Step 1 of 2 to connect the person\'s own Gmail or Outlook mailbox for sending. Returns status pending with authorize_url, user_code (Outlook only), expires_at, instructions and next. '
-    + 'Show the person authorize_url (for Gmail it is opened in their browser when browser_opened is true) and, for Outlook, the user_code to enter there; they sign in with the mailbox and allow access. '
+    + 'Show the person authorize_url (it is opened in their browser when browser_opened is true) and, for Outlook, the user_code to enter there; they sign in with the mailbox and allow access. '
     + 'Then run the command in next (`acrm account finish <provider>`) and repeat it while it returns pending. Needs the person\'s own OAuth client, set up with docs/email-gmail.md or docs/email-outlook.md. Calling it again starts a fresh sign-in',
   args: {
     type: 'object', additionalProperties: false, required: ['provider'],
     properties: {
       provider: providerArg,
       client_id: { type: 'string', minLength: 1, maxLength: 300, pattern: '^[A-Za-z0-9._-]+$', description: 'the OAuth client id: for Gmail the Desktop app client id (…apps.googleusercontent.com), for Outlook the Application (client) ID of the app registration' },
-      client_secret: { type: 'string', minLength: 1, maxLength: 500, description: 'Gmail only: the Desktop client\'s secret. Never logged or printed; --credentials-file avoids typing it' },
+      client_secret: { type: 'string', minLength: 1, maxLength: 500, description: 'Gmail only: the Desktop client\'s secret. Never logged or printed, but a command-line argument is visible to other processes and in transcripts: prefer --credentials-file, or pass the arguments on stdin with --json -' },
       credentials_file: { type: 'string', minLength: 1, maxLength: 4096, description: 'Gmail only: path to the client JSON downloaded from the Google Auth platform Clients page; replaces client_id and client_secret' },
       tenant: { type: 'string', minLength: 1, maxLength: 100, pattern: '^[A-Za-z0-9.-]+$', description: 'Outlook only: common (default; work and personal accounts), consumers, organizations, or a tenant id' },
       no_open: { type: 'boolean', description: 'do not open the browser; show authorize_url to the person instead' },
@@ -328,14 +341,14 @@ const connect: CommandDef = {
   },
   examples: [
     'acrm account connect gmail --credentials-file ~/Downloads/client_secret.json --as me --attest-human "<the person\'s words>"',
-    'acrm account connect gmail --client-id <id>.apps.googleusercontent.com --client-secret <secret> --as me --attest-human "<the person\'s words>"',
+    'acrm account connect gmail --json - --as me --attest-human "<the person\'s words>" < args.json   (args.json holds {"client_id": "<id>.apps.googleusercontent.com", "client_secret": "<secret>"})',
     'acrm account connect outlook --client-id <application-client-id> --as me --attest-human "<the person\'s words>"',
   ],
   stages: { begin: connectBegin, effect: (rt, plan: ConnectPlan) => connectEffect(rt, plan), end: connectEnd },
 };
 
 const finish: CommandDef = {
-  name: 'account finish', kind: 'staged', role: 'admin', sensitive: true, positional: ['provider'], secretArgs: ['redirect_url'],
+  name: 'account finish', kind: 'staged', role: 'admin', sensitive: true, refusesIdempotencyKey: true, positional: ['provider'], secretArgs: ['redirect_url'],
   summary: 'Step 2 of 2: wait up to wait_seconds for the sign-in started by `account connect` and record the account. Returns status connected with the account, or status pending with next (run it again). '
     + 'Gmail on a machine without a browser: the person\'s browser ends on a page that cannot be reached; pass that page\'s full address as redirect_url. A denied or expired sign-in is provider_error: run `account connect` again',
   args: {

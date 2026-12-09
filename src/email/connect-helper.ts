@@ -1,6 +1,8 @@
 // The Gmail sign-in helper: `node src/email/connect-helper.ts <home>`, started detached by `account connect gmail`.
 // It listens on 127.0.0.1 at the port in secrets/pending-gmail for at most ten minutes. When the browser comes back with the right `state`,
 // it exchanges the code, marks the pending sign-in authorized (or denied, or failed), answers with a short page, and exits.
+// If Google cannot be reached the code is still unused: the sign-in stays pending, the page asks the person to paste its address to their agent
+// (`account finish gmail --redirect-url`), and the helper keeps listening.
 // It exits early once the pending sign-in is gone or is no longer this one (a newer `connect`, or a `finish` that used a pasted URL).
 // It never opens the database and writes nothing to stdout or stderr.
 import { createServer } from 'node:http';
@@ -66,6 +68,12 @@ async function handle(path: string, res: ServerResponse): Promise<void> {
   const code = url.searchParams.get('code');
   if (!code) { busy = false; answer(res, 400, 'The address has no sign-in code.'); return; }
   const result = await exchangeGmailCode(rt, pending, code);
+  if (!result.ok && !result.reached) {
+    // The code was never used: keep the sign-in and keep listening, and let the person hand the address to their agent.
+    busy = false;
+    answer(res, 503, 'acrm could not reach Google to finish the sign-in. Copy the full address of this page from the address bar and give it to your agent.');
+    return;
+  }
   if (result.ok) {
     writeSecret(rt, PENDING, { ...pending, status: 'authorized', tokens: result.tokens, address: result.address });
     answer(res, 200, `acrm can now send email as ${result.address}. You can close this tab.`, stop);

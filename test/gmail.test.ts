@@ -68,3 +68,18 @@ test('classification table: 200, 202, 400, 401, 403, 429, 500, 503, ENOTFOUND, E
     }
   }
 });
+
+test('gmail send: a 403 for insufficient scopes is failed with reauth, in either documented error shape; other 403s are not', async (t) => {
+  const legacy = { error: { code: 403, message: 'Request had insufficient authentication scopes.', errors: [{ message: 'Insufficient Permission', domain: 'global', reason: 'insufficientPermissions' }], status: 'PERMISSION_DENIED' } };
+  const errorInfo = { error: { code: 403, message: 'Request had insufficient authentication scopes.', status: 'PERMISSION_DENIED', details: [{ '@type': 'type.googleapis.com/google.rpc.ErrorInfo', reason: 'ACCESS_TOKEN_SCOPE_INSUFFICIENT', domain: 'googleapis.com', metadata: { service: 'gmail.googleapis.com' } }] } };
+  const rate = { error: { code: 403, message: 'User Rate Limit Exceeded', errors: [{ domain: 'usageLimits', reason: 'userRateLimitExceeded', message: 'User Rate Limit Exceeded' }] } };
+  for (const [label, body, reauth] of [['insufficientPermissions', legacy, true], ['ACCESS_TOKEN_SCOPE_INSUFFICIENT', errorInfo, true], ['userRateLimitExceeded', rate, false]] as const) {
+    const f = fakeFetch(() => ({ status: 403, json: body }));
+    const { rt, dispose } = tempRuntime({ fetch: f });
+    t.after(dispose);
+    const result = await sendGmail(rt, 'tok', MSG);
+    assert.equal(result.kind, 'failed', label);
+    assert.equal((result as { reauth: boolean }).reauth, reauth, label);
+    if (reauth) assert.match((result as { message: string }).message, /permission to send|reconnect/i, label);
+  }
+});

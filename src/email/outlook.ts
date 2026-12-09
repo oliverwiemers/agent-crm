@@ -9,19 +9,25 @@
 //   https://learn.microsoft.com/en-us/graph/api/user-get?view=graph-rest-1.0  (GET /me: mail, userPrincipalName)
 //   https://learn.microsoft.com/en-us/graph/api/user-sendmail?view=graph-rest-1.0  (POST /me/sendMail {message, saveToSentItems}; 202 Accepted, no body)
 //   https://learn.microsoft.com/en-us/graph/throttling-limits  (429 with Retry-After)
-import type { OutboundMessage, Runtime, SendResult } from '../core/types.ts';
+import type { OutboundMessage, Runtime } from '../core/types.ts';
 import { classifyStatus, classifyThrown, describeFailure, endpoints, OUTLOOK_SCOPES, postForm, providerDetail, providerRequest, tokensFrom } from './oauth.ts';
-import type { Tokens } from './oauth.ts';
+import type { ProviderSendResult, Tokens } from './oauth.ts';
 
-/** What `pending-outlook` holds between `account connect` and `account finish`. `authorized` keeps tokens whose address is not known yet. */
+/**
+ * What `pending-outlook` holds between `account connect` and `account finish`. `authorized` keeps tokens whose address is not known yet.
+ * `verification_uri` and `user_code` are shown to the person (not secrets); `last_poll_at` keeps the poll interval across `finish` calls.
+ */
 export interface PendingOutlook {
   provider: 'outlook';
   status: 'pending' | 'authorized';
   client_id: string;
   tenant: string;
   device_code: string;
+  verification_uri: string;
+  user_code: string;
   interval: number;
   expires_at: string;
+  last_poll_at?: string;
   tokens?: Tokens;
 }
 
@@ -51,7 +57,7 @@ export async function requestDeviceCode(rt: Runtime, clientId: string, tenant: s
   return {
     ok: true, user_code: b.user_code, verification_uri: b.verification_uri,
     pending: {
-      provider: 'outlook', status: 'pending', client_id: clientId, tenant, device_code: b.device_code,
+      provider: 'outlook', status: 'pending', client_id: clientId, tenant, device_code: b.device_code, verification_uri: b.verification_uri, user_code: b.user_code,
       interval: seconds(b.interval, DEFAULT_INTERVAL_S), expires_at: new Date(now + seconds(b.expires_in, DEFAULT_EXPIRES_S) * 1000).toISOString(),
     },
   };
@@ -103,7 +109,7 @@ export async function outlookAddress(rt: Runtime, token: string): Promise<{ ok: 
 
 const recipients = (addresses: string[]) => addresses.map((address) => ({ emailAddress: { address } }));
 
-export async function sendOutlook(rt: Runtime, token: string, msg: OutboundMessage): Promise<SendResult> {
+export async function sendOutlook(rt: Runtime, token: string, msg: OutboundMessage): Promise<ProviderSendResult> {
   const body = {
     message: {
       subject: msg.subject,

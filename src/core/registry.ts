@@ -33,6 +33,9 @@ export interface CommandDef {
   batchable?: boolean;             // default true for read and write, always false for meta, staged, bootstrap
   // Logged as "[redacted]" and left out of the idempotency args hash: two calls that differ only in a secret arg count as the same call.
   secretArgs?: string[];
+  // true: a call with --idempotency-key is refused with `usage` before anything runs or is stored. For commands whose result must
+  // never be replayed or kept in the idempotency table, such as a sign-in whose answer holds a one-time URL, state and code.
+  refusesIdempotencyKey?: boolean;
   examples?: string[];
   meta?(m: MetaCtx, args: any): unknown | Promise<unknown>;
   handler?(ctx: HandlerCtx, args: any): unknown;

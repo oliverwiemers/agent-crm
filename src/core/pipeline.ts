@@ -219,6 +219,9 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (def.requiresReason && !globals.reason) throw new AcrmError('reason_required', `"${inv.command}" needs a reason`, 'add --reason "<why>"');
     if (def.sensitive && !globals.attestHuman) throw new AcrmError('attestation_required', `"${inv.command}" needs a human attestation`, 'ask the person, then add --attest-human "<their words>"');
 
+    if (def.refusesIdempotencyKey && globals.idempotencyKey !== undefined) {
+      throw new AcrmError('usage', `"${inv.command}" does not take --idempotency-key`, 'its answer (for example a sign-in) cannot be replayed: leave out --idempotency-key and run the command again for a fresh answer');
+    }
     const conn = db;
     const key = def.kind === 'write' || def.kind === 'staged' ? globals.idempotencyKey : undefined;
     const argsHash = sha256Hex(canonicalJson(hashedArgs(args)));

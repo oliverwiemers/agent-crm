@@ -6,7 +6,7 @@ import type { AccountRow } from '../src/core/types.ts';
 import { realGateway } from '../src/email/gateway.ts';
 import { accessToken, BUILTIN_CLIENTS, endpoints } from '../src/email/oauth.ts';
 import type { TokenSecret } from '../src/email/oauth.ts';
-import { readSecret, writeSecret } from '../src/email/secrets.ts';
+import { deleteSecret, readSecret, writeSecret } from '../src/email/secrets.ts';
 import { addAccount, fakeFetch, makeEnv, networkError, tempRuntime } from './helpers.ts';
 import type { FetchCall, FetchReply } from './helpers.ts';
 
@@ -156,4 +156,54 @@ test('the real gateway turns a token failure into failed with reauth, and the ou
   assert.equal((await env.ok('email get', { id: d.id })).status, 'failed');
   const accounts = await env.ok('account list');
   assert.equal(accounts.items[0].status, 'needs_reauth');
+});
+
+test('a refresh does not bring back a token file removed during the request, nor overwrite one replaced during it; the new token is still used', async (t) => {
+  // Disconnect in another process while the refresh is on the wire.
+  {
+    let r: ReturnType<typeof rig>;
+    r = rig(t, () => { deleteSecret(r.rt, 'account-acct_o'); return { json: { access_token: 'new-access', refresh_token: 'rotated', expires_in: 3600 } }; });
+    writeSecret(r.rt, 'account-acct_o', outlookSecret(0));
+    assert.deepEqual(await accessToken(r.rt, outlookAccount), { ok: true, token: 'new-access' });
+    assert.equal(readSecret(r.rt, 'account-acct_o'), null);
+  }
+  // Reconnect in another process while the refresh is on the wire.
+  {
+    let r: ReturnType<typeof rig>;
+    const replaced = { ...outlookSecret(3600), access_token: 'reconnect-access', refresh_token: 'reconnect-refresh' };
+    r = rig(t, () => { writeSecret(r.rt, 'account-acct_o', replaced); return { json: { access_token: 'new-access', refresh_token: 'rotated', expires_in: 3600 } }; });
+    writeSecret(r.rt, 'account-acct_o', outlookSecret(0));
+    assert.deepEqual(await accessToken(r.rt, outlookAccount), { ok: true, token: 'new-access' });
+    assert.deepEqual(readSecret(r.rt, 'account-acct_o'), replaced);
+  }
+});
+
+const GMAIL_SEND_URL = 'https://gmail.googleapis.com/gmail/v1/users/me/messages/send';
+const SEND_MSG = { from: 'me@example.com', to: ['ada@example.com'], cc: [], bcc: [], subject: 'Hi', text: 'Hello', html: null, messageId: '<eml_1.1@example.com>', date: START };
+
+test('a 401 from a send forces one refresh and one retry: send, refresh, send; never a third send', async (t) => {
+  const unauthorized: FetchReply = { status: 401, json: { error: { code: 401, message: 'Invalid Credentials' } } };
+  const cases: Array<[string, FetchReply[], FetchReply, string, boolean | null, number]> = [
+    // label, send replies in order, refresh reply, expected kind, expected reauth, expected number of sends
+    ['retry succeeds', [unauthorized, { json: { id: 'gm_2', threadId: 'gt_2' } }], { json: { access_token: 'forced-access', expires_in: 3600 } }, 'sent', null, 2],
+    ['retry is 401 again', [unauthorized, unauthorized], { json: { access_token: 'forced-access', expires_in: 3600 } }, 'failed', true, 2],
+    ['retry is 500', [unauthorized, { status: 500, text: 'x' }], { json: { access_token: 'forced-access', expires_in: 3600 } }, 'unknown', null, 2],
+    ['refresh invalid_grant', [unauthorized], { status: 400, json: { error: 'invalid_grant' } }, 'failed', true, 1],
+    ['refresh unreachable', [unauthorized], networkError('ENOTFOUND') as unknown as FetchReply, 'failed', false, 1],
+  ];
+  for (const [label, sends, refresh, kind, reauth, sendCount] of cases) {
+    const queue = [...sends];
+    const { rt, f } = rig(t, (call) => (call.url === GMAIL_SEND_URL ? queue.shift() ?? assert.fail(`${label}: a third send`) : refresh));
+    writeSecret(rt, 'account-acct_g', gmailSecret(3600));
+    const result = await realGateway.deliver(rt, gmailAccount, SEND_MSG);
+    assert.equal(result.kind, kind, `${label}: ${JSON.stringify(result)}`);
+    if (reauth !== null) assert.equal((result as { reauth: boolean }).reauth, reauth, label);
+    assert.ok(!('tokenRejected' in result), `${label}: no internal marker leaks out`);
+    const order = f.calls.map((c) => (c.url === GMAIL_SEND_URL ? 'send' : 'refresh'));
+    assert.deepEqual(order, ['send', 'refresh', 'send'].slice(0, sendCount + 1), label);
+    if (sendCount === 2) {
+      assert.equal(f.calls[0]!.headers.authorization, 'Bearer old-access', label);
+      assert.equal(f.calls[2]!.headers.authorization, 'Bearer forced-access', label);
+    }
+  }
 });

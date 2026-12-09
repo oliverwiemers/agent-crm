@@ -448,6 +448,25 @@ test('staged idempotency: if begin throws no marker is left', async (t) => {
   assert.equal(f.query('SELECT * FROM idempotency').length, 0);
 });
 
+test('refusesIdempotencyKey: a key is refused with usage before begin runs and before anything is stored; without a key the command runs', async (t) => {
+  const f = fixture(t);
+  let begins = 0;
+  const reg = new Registry([{
+    name: 't signin', summary: 's', args: noArgs, kind: 'staged', role: 'writer', refusesIdempotencyKey: true,
+    stages: { begin() { begins++; return {}; }, effect: async () => null, end: () => ({ ok: true, data: { authorize_url: 'https://x.test/?state=s3cr3t' } }) },
+  }]);
+  const env = await execute(f.rt, reg, { command: 't signin', args: {}, globals: g('sk9'), interface: 'cli' });
+  const err = failure(env);
+  assert.equal(err.code, 'usage');
+  assert.match(err.hint, /--idempotency-key/);
+  assert.equal(begins, 0);
+  assert.equal(f.query('SELECT * FROM idempotency').length, 0);
+  const ok = await execute(f.rt, reg, { command: 't signin', args: {}, globals: { as: 'wendy' }, interface: 'cli' });
+  assert.equal(ok.ok, true);
+  assert.equal(begins, 1);
+  assert.ok(!dumpAll(f).includes('s3cr3t'));
+});
+
 test('staged: effect throws -> failed op with parent_op, begin rows kept, marker stays', async (t) => {
   const f = fixture(t);
   hooks.effectThrows = true;

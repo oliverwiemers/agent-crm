@@ -37,10 +37,11 @@ export function endpoints(rt: Runtime): Endpoints {
   return { ...urls, msDeviceCode: withTenant(urls.msDeviceCode), msToken: withTenant(urls.msToken) };
 }
 
-/** Client ids a maintainer may ship later; `account connect` without --client-id uses these when set. Empty in v1. */
+/** Client ids a maintainer may ship later; `account connect` without --client-id uses these when set. Both are null in v1. */
 export const BUILTIN_CLIENTS: { gmail: { client_id: string; client_secret: string } | null; outlook: { client_id: string } | null } = { gmail: null, outlook: null };
 
-export const GMAIL_SCOPES = 'https://www.googleapis.com/auth/gmail.send openid email';
+export const GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
+export const GMAIL_SCOPES = `${GMAIL_SEND_SCOPE} openid email`;
 export const OUTLOOK_SCOPES = 'offline_access Mail.Send User.Read';
 
 /** What `account-<id>` holds. */
@@ -108,14 +109,17 @@ export function providerDetail(body: any): string {
   return typeof text === 'string' ? text.slice(0, MAX_DETAIL_CHARS) : '';
 }
 
+/** A send's result, plus whether the provider rejected the access token (401): the gateway then refreshes once and retries. */
+export type ProviderSendResult = SendResult & { tokenRejected?: true };
+
 /**
  * A send's outcome. 2xx is handled by the caller. 401 is a definite refusal of the token; other 4xx (429 and Gmail's 403 rate limits included)
  * are definite refusals; 5xx may have been accepted, so it is unknown.
  */
-export function classifyStatus(provider: string, answer: ProviderAnswer): SendResult {
+export function classifyStatus(provider: string, answer: ProviderAnswer): ProviderSendResult {
   const detail = providerDetail(answer.body);
   const said = `${provider} answered ${answer.status}${detail ? `: ${detail}` : ''}`;
-  if (answer.status === 401) return { kind: 'failed', message: `${said}; the sign-in is no longer accepted`, reauth: true };
+  if (answer.status === 401) return { kind: 'failed', message: `${said}; the sign-in is no longer accepted`, reauth: true, tokenRejected: true };
   if (answer.status >= 400 && answer.status < 500) return { kind: 'failed', message: said, reauth: false };
   return { kind: 'unknown', message: `${said}; it may or may not have been sent` };
 }
@@ -154,17 +158,19 @@ const REFRESH_MARGIN_MS = 60_000;
 const REAUTH_ERRORS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_client']);
 
 /**
- * A usable access token for the account: the stored one, or a refreshed one when it expires within 60 s. A rotated refresh token is stored.
+ * A usable access token for the account: the stored one, or a refreshed one when it expires within 60 s (or always, with `forceRefresh`,
+ * after the provider rejected the stored one). A rotated refresh token is stored, but only while the file still holds the refresh token
+ * this refresh used: a disconnect or reconnect in another process during the request wins, and the new token is used for this call only.
  * invalid_grant (expired or revoked), invalid_client and unauthorized_client (the OAuth client changed) need a reconnect: `reauth: true`.
  */
-export async function accessToken(rt: Runtime, account: AccountRow): Promise<{ ok: true; token: string } | { ok: false; reauth: boolean; message: string }> {
+export async function accessToken(rt: Runtime, account: AccountRow, opts: { forceRefresh?: boolean } = {}): Promise<{ ok: true; token: string } | { ok: false; reauth: boolean; message: string }> {
   const name = accountSecretName(account.id);
   const secret = readSecret<TokenSecret>(rt, name);
   if (!secret || typeof secret.access_token !== 'string' || typeof secret.refresh_token !== 'string') {
     return { ok: false, reauth: true, message: `no stored sign-in for ${account.address}; reconnect the account` };
   }
   const now = rt.deps.clock.now();
-  if (Date.parse(secret.expires_at) - Date.parse(now) > REFRESH_MARGIN_MS) return { ok: true, token: secret.access_token };
+  if (!opts.forceRefresh && Date.parse(secret.expires_at) - Date.parse(now) > REFRESH_MARGIN_MS) return { ok: true, token: secret.access_token };
 
   const provider = account.provider === 'gmail' ? 'Google' : 'Microsoft';
   const form: Record<string, string> = { grant_type: 'refresh_token', client_id: secret.client_id, refresh_token: secret.refresh_token };
@@ -184,7 +190,8 @@ export async function accessToken(rt: Runtime, account: AccountRow): Promise<{ o
   }
   const tokens = answer.status >= 200 && answer.status < 300 ? tokensFrom(answer.body, now, secret.refresh_token) : null;
   if (tokens) {
-    writeSecret(rt, name, { ...secret, ...tokens });
+    const latest = readSecret<TokenSecret>(rt, name);
+    if (latest !== null && latest.refresh_token === secret.refresh_token) writeSecret(rt, name, { ...latest, ...tokens });
     return { ok: true, token: tokens.access_token };
   }
   const error = typeof answer.body?.error === 'string' ? answer.body.error : '';
