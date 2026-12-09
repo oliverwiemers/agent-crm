@@ -11,9 +11,9 @@ Default demo seed counts are proven by the `init` step in [`init-reset-safety.md
 ## Features
 
 - [Contacts](./contacts.md): add people or organizations, search them by name, and inspect a contact's full history.
-- [Notes](./notes.md): attach timestamped notes or email interactions to a contact and catch missing contacts or bad channels.
+- [Notes](./notes.md): attach timestamped notes or email interactions to a contact, list notes across contacts newest first with paging, and catch missing contacts or bad channels.
 - [Follow-ups](./followups.md): schedule due follow-ups, query what is due now or by a cutoff, and close completed items.
-- [Cadence](./cadence.md): group contacts into relationship tiers with a cadence in days, change tiers and cadences with audit entries, and read each contact's tier.
+- [Cadence](./cadence.md): group contacts into relationship tiers with a cadence in days, change tiers and cadences with audit entries, and list who is due for outreach with `cadence due`.
 - [Audit trail](./audit-trail.md): inspect write attribution newest first, filter by actor, and verify the hash chain and anchor files.
 - [Status](./status.md): inspect any database path read-only for file kind, mode, schema version, `head_hash`, and guard checks.
 - [Init and reset safety](./init-reset-safety.md): initialize or reset demo databases safely while protecting non-CRM, legacy, and real files.

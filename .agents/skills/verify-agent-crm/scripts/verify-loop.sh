@@ -271,7 +271,7 @@ def parse_single_json(stdout: str, stderr: str) -> Dict[str, Any]:
 def derive_entry_point(argv: List[str]) -> str:
     if not argv:
         return "./crm"
-    if argv[0] in ("contact", "note", "followup", "tier") and len(argv) > 1 and not argv[1].startswith("-"):
+    if argv[0] in ("contact", "note", "followup", "tier", "cadence") and len(argv) > 1 and not argv[1].startswith("-"):
         return f"./crm {argv[0]} {argv[1]}"
     return f"./crm {argv[0]}"
 
@@ -453,7 +453,7 @@ try:
     current_step, current_feature, current_entry = "preinit.missing_subcommand", "error-unknown-command", "./crm"
     rc, res = run_crm(current_step, current_feature, [])
     check_error(rc, res, 2, "invalid_args", None, "no args")
-    for grp in ("contact", "note", "followup", "tier"):
+    for grp in ("contact", "note", "followup", "tier", "cadence"):
         rc, res = run_crm(current_step, current_feature, [grp])
         check_error(rc, res, 2, "invalid_args", None, f"bare group {grp}")
     record_step(current_step, current_feature, current_entry, True, "no-args and bare group commands exited 2 with invalid_args and command=null")
@@ -1151,6 +1151,8 @@ try:
         ("contact list --actor", ["contact", "list", "--actor", "a"], "contact.list"),
         ("contact show --actor", ["contact", "show", str(contact_id), "--actor", "a"], "contact.show"),
         ("followup due --actor", ["followup", "due", "--actor", "a"], "followup.due"),
+        ("cadence due --actor", ["cadence", "due", "--actor", "a"], "cadence.due"),
+        ("note list --actor", ["note", "list", "--actor", "a"], "note.list"),
         ("audit --actor", ["audit", "--actor", "a"], "audit"),
         ("verify-audit --actor", ["verify-audit", "--actor", "a"], "verify-audit"),
         ("status --actor", ["status", "--actor", "a"], "status"),
@@ -3198,6 +3200,272 @@ try:
     rc, va = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(cadence_db))
     check(rc == 0 and va.get("ok") is True and va["data"]["bad_count"] == 0 and va["data"]["entries"] == before_count, f"audit chain broken after tier writes: {va}")
     record_step(current_step, current_feature, current_entry, True, "contact tier with both or neither of --tier/--clear exited 2 with invalid_args; verify-audit clean after all tier writes")
+
+    # Phase 7d: Cadence due and note list on a fresh demo DB (phase 2 of the relationship cadence).
+    due_db = Path(work_dir) / "cadence-due" / "crm.db"
+    interaction_channels = ("call", "email", "meeting")
+
+    def parse_ts(value: str) -> datetime:
+        return datetime.strptime(value, "%Y-%m-%dT%H:%M:%SZ").replace(tzinfo=timezone.utc)
+
+    def fmt_ts(value: datetime) -> str:
+        return value.strftime("%Y-%m-%dT%H:%M:%SZ")
+
+    def read_rows(db_path: Path, sql: str) -> List[Tuple[Any, ...]]:
+        conn_ro = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            return conn_ro.execute(sql).fetchall()
+        finally:
+            conn_ro.close()
+
+    def oracle_due(db_path: Path, as_of: str, tier_name: Optional[str] = None) -> List[Dict[str, Any]]:
+        # Independent reference for the overdue rule, read straight from the SQLite file.
+        tiers = {r[0]: {"id": r[0], "name": r[1], "cadence_days": r[2]} for r in read_rows(db_path, "SELECT id, name, cadence_days FROM tiers")}
+        contacts = read_rows(db_path, "SELECT id, kind, name, created_at, tier_id FROM contacts")
+        notes = read_rows(db_path, "SELECT id, contact_id, channel, body, created_at FROM notes")
+        followups = read_rows(db_path, "SELECT id, contact_id, summary, due_at, status FROM followups")
+        as_of_dt = parse_ts(as_of)
+        items: List[Dict[str, Any]] = []
+        for cid, kind, name, created_at, tier_id in contacts:
+            tier = tiers.get(tier_id)
+            if tier is None or (tier_name is not None and tier["name"] != tier_name):
+                continue
+            interactions = [n for n in notes if n[1] == cid and n[2] in interaction_channels and parse_ts(n[4]) <= as_of_dt]
+            if interactions:
+                last = max(interactions, key=lambda n: (parse_ts(n[4]), n[0]))
+                last_dt = parse_ts(last[4])
+                last_note: Optional[Dict[str, Any]] = {"id": last[0], "channel": last[2], "body": last[3]}
+            else:
+                last_dt = parse_ts(created_at)
+                last_note = None
+            due_dt = last_dt + timedelta(days=tier["cadence_days"])
+            if due_dt > as_of_dt:
+                continue
+            open_followups = sorted(
+                ({"id": f[0], "summary": f[2], "due_at": f[3]} for f in followups if f[1] == cid and f[4] == "open"),
+                key=lambda f: (f["due_at"], f["id"]),
+            )
+            items.append({
+                "contact": {"id": cid, "kind": kind, "name": name},
+                "tier": dict(tier),
+                "last_interaction_at": fmt_ts(last_dt),
+                "last_note": last_note,
+                "due_at": fmt_ts(due_dt),
+                "overdue_days": int((as_of_dt - due_dt).total_seconds() // 86400),
+                "open_followups": open_followups,
+            })
+        items.sort(key=lambda i: (-i["overdue_days"], i["tier"]["cadence_days"], i["contact"]["id"]))
+        return items
+
+    def oracle_notes(db_path: Path) -> List[Dict[str, Any]]:
+        rows = read_rows(
+            db_path,
+            "SELECT n.id, n.contact_id, c.name, n.channel, n.body, n.created_at FROM notes n LEFT JOIN contacts c ON c.id = n.contact_id",
+        )
+        notes_out = [
+            {"id": r[0], "contact_id": r[1], "contact_name": r[2], "channel": r[3], "body": r[4], "created_at": r[5]}
+            for r in rows
+        ]
+        notes_out.sort(key=lambda n: (n["created_at"], n["id"]), reverse=True)
+        return notes_out
+
+    def by_contact_id(items: List[Dict[str, Any]]) -> List[Dict[str, Any]]:
+        return sorted(items, key=lambda i: i["contact"]["id"])
+
+    def cadence_ok(rc_d: int, res_d: Any) -> Dict[str, Any]:
+        check(rc_d == 0 and res_d.get("ok") is True and res_d.get("command") == "cadence.due" and res_d.get("mode") == "demo", f"cadence due failed: {res_d}")
+        check(set(res_d["data"]) == {"as_of", "due", "truncated"}, f"cadence due data keys: {res_d['data']}")
+        return res_d["data"]
+
+    demo_as_of = "2025-03-04"
+    far_as_of = "2100-01-01T00:00:00Z"
+
+    current_step, current_feature, current_entry = "cadence.due_demo", "cadence-due", "./crm cadence due"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(due_db))
+    check(rc == 0 and res.get("ok") is True and res["data"]["created"] is True, f"cadence due init failed: {res}")
+    expected_demo = oracle_due(due_db, demo_as_of + "T23:59:59Z")
+    check(expected_demo and any(i["last_note"] is not None for i in expected_demo), f"demo seed must leave a tiered contact due on {demo_as_of} after an interaction note: {expected_demo}")
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", demo_as_of], db_env=str(due_db)))
+    check(data == {"as_of": demo_as_of + "T23:59:59Z", "due": expected_demo, "truncated": False}, f"cadence due --as-of {demo_as_of} mismatch: got {data}, expected {expected_demo}")
+    untiered_ids = {c["id"] for c in seed["contacts"] if c.get("tier_id") is None}
+    check(not untiered_ids & {i["contact"]["id"] for i in data["due"]}, f"untiered contacts listed: {data}")
+    before = datetime.now(timezone.utc)
+    data_now = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due"], db_env=str(due_db)))
+    after = datetime.now(timezone.utc)
+    check_utc_recent(data_now["as_of"], before, after, "cadence due default as_of")
+    check(by_contact_id(data_now["due"]) == by_contact_id(oracle_due(due_db, data_now["as_of"])), f"cadence due at the current time mismatch: {data_now}")
+    record_step(current_step, current_feature, current_entry, True, f"cadence due --as-of {demo_as_of} listed only {[(i['contact']['name'], i['overdue_days']) for i in data['due']]}; default as_of is the current UTC time")
+
+    current_step, current_feature, current_entry = "cadence.due_boundary", "cadence-due", "./crm cadence due"
+    all_due = oracle_due(due_db, far_as_of)
+    probe = max(all_due, key=lambda i: (i["due_at"], i["contact"]["id"]))
+    probe_due = probe["due_at"]
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", probe_due], db_env=str(due_db)))
+    listed = {i["contact"]["id"]: i for i in data["due"]}
+    check(probe["contact"]["id"] in listed and listed[probe["contact"]["id"]]["overdue_days"] == 0, f"contact {probe['contact']['id']} not listed with overdue_days 0 at its exact due_at {probe_due}: {data}")
+    check(by_contact_id(data["due"]) == by_contact_id(oracle_due(due_db, probe_due)), f"cadence due at {probe_due} mismatch: {data}")
+    just_before = fmt_ts(parse_ts(probe_due) - timedelta(seconds=1))
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", just_before], db_env=str(due_db)))
+    check(probe["contact"]["id"] not in {i["contact"]["id"] for i in data["due"]}, f"contact {probe['contact']['id']} listed 1s before its due_at: {data}")
+    check(by_contact_id(data["due"]) == by_contact_id(oracle_due(due_db, just_before)), f"cadence due at {just_before} mismatch: {data}")
+    record_step(current_step, current_feature, current_entry, True, f"contact {probe['contact']['id']} listed at due_at == as_of ({probe_due}, overdue_days 0) and not 1s earlier; whole-day overdue_days matched across the month end")
+
+    current_step, current_feature, current_entry = "cadence.due_after_interaction_note", "cadence-due", "./crm cadence due"
+    reset_target = expected_demo[0]
+    reset_cid = reset_target["contact"]["id"]
+    rc, res = run_crm(current_step, current_feature, ["note", "add", "--contact", str(reset_cid), "--channel", "call", "--body", "Caught up on the pilot.", "--actor", "cadence-agent"], db_env=str(due_db))
+    check(rc == 0 and res.get("ok") is True and res["data"]["note"]["channel"] == "call", f"call note add failed: {res}")
+    call_note = res["data"]["note"]
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due"], db_env=str(due_db)))
+    check(reset_cid not in {i["contact"]["id"] for i in data["due"]}, f"contact {reset_cid} still due right after a call note: {data}")
+    check(by_contact_id(data["due"]) == by_contact_id(oracle_due(due_db, data["as_of"])), f"cadence due after call note mismatch: {data}")
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", demo_as_of], db_env=str(due_db)))
+    check(data["due"] == expected_demo, f"a note logged after as_of changed the {demo_as_of} result: {data}")
+    call_due = fmt_ts(parse_ts(call_note["created_at"]) + timedelta(days=reset_target["tier"]["cadence_days"]))
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", call_due], db_env=str(due_db)))
+    item = [i for i in data["due"] if i["contact"]["id"] == reset_cid]
+    check(
+        len(item) == 1 and item[0]["last_interaction_at"] == call_note["created_at"] and item[0]["due_at"] == call_due
+        and item[0]["overdue_days"] == 0 and item[0]["last_note"] == {"id": call_note["id"], "channel": "call", "body": call_note["body"]},
+        f"call note did not become the last interaction at {call_due}: {data}",
+    )
+    record_step(current_step, current_feature, current_entry, True, f"call note {call_note['id']} reset contact {reset_cid}'s clock (due again at {call_due}); the {demo_as_of} result ignored the later note")
+
+    current_step, current_feature, current_entry = "cadence.due_plain_note_does_not_reset", "cadence-due", "./crm cadence due"
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due"], db_env=str(due_db)))
+    check(data["due"], f"expected a due contact at the current time: {data}")
+    plain_target = next((i for i in data["due"] if i["last_note"] is not None), data["due"][0])
+    plain_cid = plain_target["contact"]["id"]
+    rc, res = run_crm(current_step, current_feature, ["note", "add", "--contact", str(plain_cid), "--channel", "note", "--body", "Private remark: prefers mornings.", "--actor", "cadence-agent"], db_env=str(due_db))
+    check(rc == 0 and res.get("ok") is True and res["data"]["note"]["channel"] == "note", f"plain note add failed: {res}")
+    plain_note = res["data"]["note"]
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due"], db_env=str(due_db)))
+    item = [i for i in data["due"] if i["contact"]["id"] == plain_cid]
+    check(
+        len(item) == 1 and item[0]["last_interaction_at"] == plain_target["last_interaction_at"]
+        and item[0]["last_note"] == plain_target["last_note"] and item[0]["due_at"] == plain_target["due_at"],
+        f"plain note {plain_note['id']} reset contact {plain_cid}'s clock: before={plain_target} after={data}",
+    )
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", far_as_of], db_env=str(due_db)))
+    check(all(i["last_note"] is None or i["last_note"]["id"] != plain_note["id"] for i in data["due"]), f"plain note reported as last_note: {data}")
+    record_step(current_step, current_feature, current_entry, True, f"plain note {plain_note['id']} left contact {plain_cid} due with last_note {plain_target['last_note']}")
+
+    current_step, current_feature, current_entry = "cadence.due_tier_filter", "cadence-due", "./crm cadence due"
+    filtered_counts = {}
+    for seed_tier in seed.get("tiers", []):
+        data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", far_as_of, "--tier", seed_tier["name"]], db_env=str(due_db)))
+        check(all(i["tier"]["name"] == seed_tier["name"] for i in data["due"]), f"--tier {seed_tier['name']} listed other tiers: {data}")
+        check(by_contact_id(data["due"]) == by_contact_id(oracle_due(due_db, far_as_of, seed_tier["name"])), f"--tier {seed_tier['name']} mismatch: {data}")
+        filtered_counts[seed_tier["name"]] = len(data["due"])
+    check(sum(filtered_counts.values()) == len(cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", far_as_of, "--limit", "500"], db_env=str(due_db)))["due"]), f"tier filters do not partition the due list: {filtered_counts}")
+    check(sum(1 for n in filtered_counts.values() if n) >= 2, f"need due contacts in at least two tiers to prove the filter: {filtered_counts}")
+    rc, res = run_crm(current_step, current_feature, ["cadence", "due", "--tier", "nope"], db_env=str(due_db))
+    check_error(rc, res, 1, "not_found", "cadence.due", "unknown tier")
+    rc, res = run_crm(current_step, current_feature, ["cadence", "due", "--tier", "Key"], db_env=str(due_db))
+    check_error(rc, res, 2, "invalid_args", "cadence.due", "invalid tier name")
+    record_step(current_step, current_feature, current_entry, True, f"--tier listed only that tier's contacts {filtered_counts}; unknown tier exited 1 not_found, invalid name exited 2 invalid_args")
+
+    current_step, current_feature, current_entry = "cadence.due_untiered_skipped", "cadence-due", "./crm cadence due"
+    rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(plain_cid), "--clear", "--actor", "cadence-agent"], db_env=str(due_db))
+    check(rc == 0 and res.get("ok") is True and res["data"]["changed"] is True, f"contact tier --clear failed: {res}")
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", far_as_of, "--limit", "500"], db_env=str(due_db)))
+    check(plain_cid not in {i["contact"]["id"] for i in data["due"]}, f"cleared contact {plain_cid} still listed: {data}")
+    dangling_cid = [i["contact"]["id"] for i in data["due"]][0]
+    conn_dangle = sqlite3.connect(str(due_db))
+    try:
+        conn_dangle.execute("PRAGMA foreign_keys = OFF")
+        conn_dangle.execute("UPDATE contacts SET tier_id = 999999 WHERE id = ?", (dangling_cid,))
+        conn_dangle.commit()
+    finally:
+        conn_dangle.close()
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", far_as_of, "--limit", "500"], db_env=str(due_db)))
+    check(dangling_cid not in {i["contact"]["id"] for i in data["due"]}, f"contact {dangling_cid} with a dangling tier_id listed: {data}")
+    check(by_contact_id(data["due"]) == by_contact_id(oracle_due(due_db, far_as_of)), f"cadence due after untiering mismatch: {data}")
+    rc, res = run_crm(current_step, current_feature, ["contact", "show", str(dangling_cid)], db_env=str(due_db))
+    check(rc == 0 and res["data"]["contact"]["tier"] is None, f"dangling tier_id must read as tier null: {res}")
+    record_step(current_step, current_feature, current_entry, True, f"cleared contact {plain_cid} and dangling-tier contact {dangling_cid} were skipped")
+
+    current_step, current_feature, current_entry = "notes.list_all", "notes-list", "./crm note list"
+    expected_notes = oracle_notes(due_db)
+    rc, res = run_crm(current_step, current_feature, ["note", "list", "--limit", "500"], db_env=str(due_db))
+    check(rc == 0 and res.get("ok") is True and res.get("command") == "note.list" and res.get("mode") == "demo", f"note list failed: {res}")
+    check(res["data"] == {"notes": expected_notes, "truncated": False}, f"note list mismatch: got {res['data']}, expected {expected_notes}")
+    check(len(expected_notes) >= 3 and len({n["contact_id"] for n in expected_notes}) >= 2, f"need notes on several contacts: {expected_notes}")
+    rc, res = run_crm(current_step, current_feature, ["note", "list"], db_env=str(due_db))
+    check(rc == 0 and res["data"]["notes"] == expected_notes[:20], f"default note list mismatch: {res}")
+    record_step(current_step, current_feature, current_entry, True, f"note list returned all notes newest first with contact_name: ids {[n['id'] for n in expected_notes]}")
+
+    current_step, current_feature, current_entry = "notes.list_page", "notes-list", "./crm note list"
+    paged: List[Dict[str, Any]] = []
+    page_cursor: Optional[int] = None
+    for _ in range(len(expected_notes) + 1):
+        if page_cursor is None:
+            rc, res = run_crm(current_step, current_feature, ["note", "list", "--limit", "1"], db_env=str(due_db))
+        else:
+            rc, res = run_crm(current_step, current_feature, ["note", "list", "--limit", "1", "--before-id", str(page_cursor)], db_env=str(due_db))
+        check(rc == 0 and res.get("ok") is True and len(res["data"]["notes"]) <= 1, f"note list page failed: {res}")
+        paged.extend(res["data"]["notes"])
+        if not res["data"]["truncated"]:
+            break
+        page_cursor = res["data"]["notes"][0]["id"]
+    check(paged == expected_notes, f"paging with --before-id did not walk every note once, newest first: {[n['id'] for n in paged]} vs {[n['id'] for n in expected_notes]}")
+    record_step(current_step, current_feature, current_entry, True, f"--limit 1 with --before-id paged ids {[n['id'] for n in paged]}; truncated was false only on the last page")
+
+    current_step, current_feature, current_entry = "notes.list_since", "notes-list", "./crm note list"
+    since_note = expected_notes[len(expected_notes) // 2]
+    rc, res = run_crm(current_step, current_feature, ["note", "list", "--since", since_note["created_at"], "--limit", "500"], db_env=str(due_db))
+    expected_since = [n for n in expected_notes if n["created_at"] >= since_note["created_at"]]
+    check(rc == 0 and res["data"] == {"notes": expected_since, "truncated": False}, f"--since {since_note['created_at']} mismatch (inclusive): {res}")
+    check(since_note in res["data"]["notes"] and len(expected_since) < len(expected_notes), f"--since must include the note at exactly since and drop older ones: {res}")
+    since_date = since_note["created_at"][:10]
+    rc, res = run_crm(current_step, current_feature, ["note", "list", "--since", since_date, "--limit", "500"], db_env=str(due_db))
+    check(rc == 0 and res["data"]["notes"] == [n for n in expected_notes if n["created_at"] >= since_date + "T00:00:00Z"], f"date-only --since must mean T00:00:00Z: {res}")
+    rc, res = run_crm(current_step, current_feature, ["note", "list", "--since", "2025-02-30"], db_env=str(due_db))
+    check_error(rc, res, 2, "invalid_args", "note.list", "invalid --since")
+    record_step(current_step, current_feature, current_entry, True, f"--since {since_note['created_at']} returned ids {[n['id'] for n in expected_since]} (inclusive); date-only --since used T00:00:00Z")
+
+    current_step, current_feature, current_entry = "cadence.due_order", "cadence-due", "./crm cadence due"
+    order_db = Path(work_dir) / "cadence-order" / "crm.db"
+    rc, res = run_crm(current_step, current_feature, ["init"], db_env=str(order_db))
+    check(rc == 0 and res.get("ok") is True, f"cadence order init failed: {res}")
+    lasts = sorted(oracle_due(order_db, far_as_of), key=lambda i: (i["last_interaction_at"], i["contact"]["id"]))
+    early, late = lasts[0], lasts[-1]
+    gap_days = (parse_ts(late["last_interaction_at"]) - parse_ts(early["last_interaction_at"])).days
+    check(gap_days >= 1, f"need two tiered seed contacts whose last interactions are a day or more apart: {lasts}")
+    # Give the earlier contact a longer cadence so both come due less than a day apart: equal overdue_days, different cadence.
+    for tier_name, days, cid in (("ord-long", gap_days + 2, early["contact"]["id"]), ("ord-short", 2, late["contact"]["id"])):
+        rc, res = run_crm(current_step, current_feature, ["tier", "add", "--name", tier_name, "--cadence-days", str(days), "--actor", "cadence-agent"], db_env=str(order_db))
+        check(rc == 0 and res.get("ok") is True, f"tier add {tier_name} failed: {res}")
+        rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(cid), "--tier", tier_name, "--actor", "cadence-agent"], db_env=str(order_db))
+        check(rc == 0 and res.get("ok") is True, f"contact tier {cid} {tier_name} failed: {res}")
+    tie_as_of = fmt_ts(parse_ts(late["last_interaction_at"]) + timedelta(days=2 + 10))
+    expected_order = oracle_due(order_db, tie_as_of)
+    pos = {i["contact"]["id"]: n for n, i in enumerate(expected_order)}
+    tie_items = [i for i in expected_order if i["contact"]["id"] in (early["contact"]["id"], late["contact"]["id"])]
+    check(len(tie_items) == 2 and tie_items[0]["overdue_days"] == tie_items[1]["overdue_days"] and pos[late["contact"]["id"]] < pos[early["contact"]["id"]], f"cadence tie not set up: {expected_order}")
+    check(len({i["overdue_days"] for i in expected_order}) >= 2, f"need different overdue_days to prove the order: {expected_order}")
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", tie_as_of], db_env=str(order_db)))
+    check(data == {"as_of": tie_as_of, "due": expected_order, "truncated": False}, f"cadence due order mismatch at {tie_as_of}: got {[(i['contact']['id'], i['overdue_days'], i['tier']['cadence_days']) for i in data['due']]}, expected {[(i['contact']['id'], i['overdue_days'], i['tier']['cadence_days']) for i in expected_order]}")
+    # Two contacts added seconds apart in the same tier tie on overdue_days and cadence: contact id breaks the tie.
+    probe_ids = []
+    for probe_name in ("Order Probe A", "Order Probe B"):
+        rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", probe_name, "--actor", "cadence-agent"], db_env=str(order_db))
+        check(rc == 0 and res.get("ok") is True, f"probe contact add failed: {res}")
+        probe_ids.append(res["data"]["contact"]["id"])
+        last_probe_created = res["data"]["contact"]["created_at"]
+        rc, res = run_crm(current_step, current_feature, ["contact", "tier", str(probe_ids[-1]), "--tier", "ord-short", "--actor", "cadence-agent"], db_env=str(order_db))
+        check(rc == 0 and res.get("ok") is True, f"probe contact tier failed: {res}")
+    id_as_of = fmt_ts(parse_ts(last_probe_created) + timedelta(days=2 + 10, hours=12))
+    expected_ids = oracle_due(order_db, id_as_of)
+    probe_items = [i for i in expected_ids if i["contact"]["id"] in probe_ids]
+    check(len(probe_items) == 2 and probe_items[0]["overdue_days"] == probe_items[1]["overdue_days"], f"id tie not set up: {expected_ids}")
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", id_as_of, "--limit", "500"], db_env=str(order_db)))
+    check(data["due"] == expected_ids and data["truncated"] is False, f"cadence due id tie-break mismatch: got {[i['contact']['id'] for i in data['due']]}, expected {[i['contact']['id'] for i in expected_ids]}")
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", id_as_of, "--limit", "1"], db_env=str(order_db)))
+    check(data["due"] == expected_ids[:1] and data["truncated"] is True, f"--limit 1 must return the most overdue contact with truncated=true: {data}")
+    data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", id_as_of, "--limit", str(len(expected_ids))], db_env=str(order_db)))
+    check(data["due"] == expected_ids and data["truncated"] is False, f"--limit equal to the row count must not be truncated: {data}")
+    record_step(current_step, current_feature, current_entry, True, f"order by overdue_days desc, cadence_days asc, contact id asc: {[(i['contact']['id'], i['overdue_days'], i['tier']['cadence_days']) for i in expected_order]} and probe id tie {probe_ids}; --limit set truncated")
 
     # Phase 8: Working tree isolation post-check.
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"

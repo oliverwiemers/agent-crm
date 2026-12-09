@@ -1297,6 +1297,108 @@ def mut_contact_tier_both_accepted(src: str) -> str:
     )
 
 
+# --- Cadence due and note list mutants (phase 2) ---
+
+def mut_plain_note_resets_clock(src: str) -> str:
+    return replace_once(src, 'INTERACTION_CHANNELS = ("call", "email", "meeting")', 'INTERACTION_CHANNELS = ("note", "call", "email", "meeting")')
+
+
+def mut_cadence_ignores_tier(src: str) -> str:
+    return replace_once(
+        src,
+        '"FROM contacts c LEFT JOIN tiers t ON t.id = c.tier_id WHERE t.id IS NOT NULL"',
+        '"FROM contacts c LEFT JOIN tiers t ON t.id = COALESCE(c.tier_id, 1) WHERE t.id IS NOT NULL"',
+    )
+
+
+def mut_cadence_dangling_tier_listed(src: str) -> str:
+    return replace_once(
+        src,
+        '"FROM contacts c LEFT JOIN tiers t ON t.id = c.tier_id WHERE t.id IS NOT NULL"',
+        '"FROM contacts c LEFT JOIN tiers t ON t.id = c.tier_id WHERE c.tier_id IS NOT NULL"',
+    )
+
+
+def mut_cadence_uses_contact_created_only(src: str) -> str:
+    return replace_once(src, '            best = last_notes.get(row["id"])\n', '            best = None\n')
+
+
+def mut_cadence_boundary_exclusive(src: str) -> str:
+    return replace_once(src, '            if due_dt > as_of_dt:\n                continue\n', '            if due_dt >= as_of_dt:\n                continue\n')
+
+
+def mut_cadence_counts_future_notes(src: str) -> str:
+    return replace_once(src, '            if note_dt > as_of_dt:\n                continue\n', '')
+
+
+def mut_cadence_wrong_order(src: str) -> str:
+    return replace_once(
+        src,
+        'due_items.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))',
+        'due_items.sort(key=lambda entry: (entry[0], entry[1], entry[2]))',
+    )
+
+
+def mut_cadence_order_cadence_desc(src: str) -> str:
+    return replace_once(
+        src,
+        'due_items.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))',
+        'due_items.sort(key=lambda entry: (-entry[0], -entry[1], entry[2]))',
+    )
+
+
+def mut_cadence_order_id_desc(src: str) -> str:
+    return replace_once(
+        src,
+        'due_items.sort(key=lambda entry: (-entry[0], entry[1], entry[2]))',
+        'due_items.sort(key=lambda entry: (-entry[0], entry[1], -entry[2]))',
+    )
+
+
+def mut_cadence_truncated_false(src: str) -> str:
+    return replace_once(src, '        truncated = len(due_items) > args["limit"]\n', '        truncated = False\n')
+
+
+def mut_cadence_tier_filter_ignored(src: str) -> str:
+    return replace_once(
+        src,
+        '        if tier_filter_id is not None:\n            sql += " AND t.id = ?"\n            params.append(tier_filter_id)\n',
+        '',
+    )
+
+
+def mut_cadence_unknown_tier_empty(src: str) -> str:
+    return replace_once(
+        src,
+        '            if tier is None:\n'
+        '                raise CrmError("not_found", f"Tier \'{args[\'tier\']}\' was not found; run \'crm tier list\' for tier names.")\n'
+        '            tier_filter_id = tier["id"]\n',
+        '            if tier is None:\n'
+        '                return info.mode, {"as_of": as_of, "due": [], "truncated": False}\n'
+        '            tier_filter_id = tier["id"]\n',
+    )
+
+
+def mut_note_list_oldest_first(src: str) -> str:
+    return replace_once(src, '" ORDER BY n.created_at DESC, n.id DESC LIMIT ?"', '" ORDER BY n.created_at ASC, n.id ASC LIMIT ?"')
+
+
+def mut_note_list_before_id_inclusive(src: str) -> str:
+    return replace_once(src, 'clauses.append("n.id < ?")', 'clauses.append("n.id <= ?")')
+
+
+def mut_note_list_since_exclusive(src: str) -> str:
+    return replace_once(src, 'clauses.append("n.created_at >= ?")', 'clauses.append("n.created_at > ?")')
+
+
+def mut_note_list_truncated_false(src: str) -> str:
+    return replace_once(
+        src,
+        'return info.mode, {"notes": notes, "truncated": len(rows) > args["limit"]}',
+        'return info.mode, {"notes": notes, "truncated": False}',
+    )
+
+
 MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     # 17 round-1 previously-missed mutants
     ("round1-missed", "writes_accepted_without_actor", "preinit.missing_actor_over_db_error", mut_writes_no_actor),
@@ -1424,6 +1526,23 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("cadence-new", "contact_tier_clear_noop", "cadence.contact_tier_clear", mut_contact_tier_clear_noop),
     ("cadence-new", "contact_tier_unknown_db_error", "cadence.contact_tier_unknown", mut_contact_tier_unknown_db_error),
     ("cadence-new", "contact_tier_both_accepted", "cadence.contact_tier_both", mut_contact_tier_both_accepted),
+    # Cadence due and note list mutants (phase 2)
+    ("cadence-due", "cadence_ignores_tier", "cadence.due_demo", mut_cadence_ignores_tier),
+    ("cadence-due", "cadence_uses_contact_created_only", "cadence.due_demo", mut_cadence_uses_contact_created_only),
+    ("cadence-due", "cadence_boundary_exclusive", "cadence.due_boundary", mut_cadence_boundary_exclusive),
+    ("cadence-due", "cadence_counts_future_notes", "cadence.due_after_interaction_note", mut_cadence_counts_future_notes),
+    ("cadence-due", "plain_note_resets_clock", "cadence.due_plain_note_does_not_reset", mut_plain_note_resets_clock),
+    ("cadence-due", "cadence_tier_filter_ignored", "cadence.due_tier_filter", mut_cadence_tier_filter_ignored),
+    ("cadence-due", "cadence_unknown_tier_empty", "cadence.due_tier_filter", mut_cadence_unknown_tier_empty),
+    ("cadence-due", "cadence_dangling_tier_listed", "cadence.due_untiered_skipped", mut_cadence_dangling_tier_listed),
+    ("cadence-due", "note_list_oldest_first", "notes.list_all", mut_note_list_oldest_first),
+    ("cadence-due", "note_list_before_id_inclusive", "notes.list_page", mut_note_list_before_id_inclusive),
+    ("cadence-due", "note_list_truncated_false", "notes.list_page", mut_note_list_truncated_false),
+    ("cadence-due", "note_list_since_exclusive", "notes.list_since", mut_note_list_since_exclusive),
+    ("cadence-due", "cadence_wrong_order", "cadence.due_order", mut_cadence_wrong_order),
+    ("cadence-due", "cadence_order_cadence_desc", "cadence.due_order", mut_cadence_order_cadence_desc),
+    ("cadence-due", "cadence_order_id_desc", "cadence.due_order", mut_cadence_order_id_desc),
+    ("cadence-due", "cadence_truncated_false", "cadence.due_order", mut_cadence_truncated_false),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")

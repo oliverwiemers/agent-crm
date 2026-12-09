@@ -1,6 +1,6 @@
 # Cadence
 
-I group contacts into relationship tiers, each with a contact cadence in days, so a daily agent loop can see who belongs to which tier. Every tier and assignment change is audited.
+I group contacts into relationship tiers, each with a contact cadence in days, and ask which tiered contacts are due for outreach. Every tier and assignment change is audited. Only `call`, `email`, and `meeting` notes reset a contact's clock; a plain `note`-channel note does not.
 
 ## Tasks
 | Task | An agent wants to | Command | Expected envelope | Proof step |
@@ -18,6 +18,14 @@ I group contacts into relationship tiers, each with a contact cadence in days, s
 | `cadence.contact_tier_clear` | take a contact out of its tier | `./crm contact tier <id> --clear --actor <agent>` | exit 0; `data{contact_id,tier:null,changed:true,audit_id}`; audit `contact.tier` changes `{"tier": {"from": <name>, "to": null}}` | `cadence.contact_tier_clear` |
 | `cadence.contact_tier_unknown` | assign an unknown tier or an unknown contact | `./crm contact tier <id> --tier <unknown> --actor <agent>` | exit 1; `ok: false`, `command: "contact.tier"`, `error.code: "not_found"`; no audit entry | `cadence.contact_tier_unknown` |
 | `cadence.contact_tier_both` | pass both or neither of `--tier` and `--clear` | `./crm contact tier <id> --tier <name> --clear --actor <agent>` | exit 2; `ok: false`, `command: "contact.tier"`, `error.code: "invalid_args"`; no audit entry | `cadence.contact_tier_both` |
+| `cadence.due_demo` | see who is due on a fixed date in the demo data | `./crm cadence due --as-of <YYYY-MM-DD>` | exit 0; `ok: true`, `command: "cadence.due"`, `mode`, `data{as_of,due,truncated}`; each due item `{contact{id,kind,name},tier{id,name,cadence_days},last_interaction_at,last_note{id,channel,body}\|null,due_at,overdue_days,open_followups[{id,summary,due_at}]}`; date-only `--as-of` means `23:59:59Z`; default `as_of` is the current UTC time | `cadence.due_demo` |
+| `cadence.due_boundary` | rely on a contact being due exactly at its `due_at` | `./crm cadence due --as-of <due_at>` | exit 0; the contact is listed with `overdue_days: 0` at `as_of == due_at` and not listed one second earlier; `overdue_days` counts whole days | `cadence.due_boundary` |
+| `cadence.due_after_interaction_note` | reset a contact's clock after a real conversation | `./crm note add --contact <id> --channel call --body <text> --actor <agent>`, then `./crm cadence due` | exit 0; the contact leaves the list, comes due again at the note's `created_at` plus `cadence_days` with that note as `last_note`; an `--as-of` before the note ignores it | `cadence.due_after_interaction_note` |
+| `cadence.due_plain_note_does_not_reset` | log a private remark without touching the cadence clock | `./crm note add --contact <id> --channel note --body <text> --actor <agent>`, then `./crm cadence due` | exit 0; the contact stays due with the same `last_interaction_at`, `last_note`, and `due_at` | `cadence.due_plain_note_does_not_reset` |
+| `cadence.due_tier_filter` | list due contacts of one tier | `./crm cadence due --tier <name>` | exit 0; `ok: true`, `command: "cadence.due"`; `due[]` holds only contacts in that tier | `cadence.due_tier_filter` |
+| `cadence.due_tier_unknown` | filter by a tier name that does not exist (a typo) | `./crm cadence due --tier <unknown>` | exit 1; `ok: false`, `command: "cadence.due"`, `error.code: "not_found"`; an invalid tier name such as `Key` returns `invalid_args` instead | `cadence.due_tier_filter` |
+| `cadence.due_untiered_skipped` | keep contacts without a tier out of the due list | `./crm contact tier <id> --clear --actor <agent>`, then `./crm cadence due` | exit 0; contacts with no tier, or a `tier_id` left dangling by a direct SQLite edit, are not listed | `cadence.due_untiered_skipped` |
+| `cadence.due_order` | read the most overdue contacts first and cap the list | `./crm cadence due --as-of <ts> --limit <1..500>` | exit 0; `due[]` ordered by `overdue_days` descending, then tier `cadence_days` ascending, then contact `id` ascending; `truncated: true` when more contacts are due than `--limit` (default `20`) | `cadence.due_order` |
 | `cadence.contact_outputs_tier` | read a contact's tier name from contact outputs | `./crm contact show <id>` | exit 0; `data.contact.tier` is the tier name or `null`; `contact add` and `contact list` carry the same field | `contact.add`, `reset.full_readback`, `cadence.contact_tier_set`, `cadence.contact_tier_clear` |
 
 ## Gotchas
@@ -25,4 +33,8 @@ I group contacts into relationship tiers, each with a contact cadence in days, s
 - `tier set` and `contact tier` with no effective change return `changed: false` and write no audit entry, unlike `followup close`, which returns `already_closed` on a repeat.
 - Tier names are 1 to 40 characters from `a-z`, `0-9`, and `-`, and are not trimmed; tiers cannot be renamed or deleted.
 - A `tier_id` left dangling by a direct SQLite edit with foreign keys off reads as `tier: null` (covered by unit tests, not the loop).
-- `cadence due` and `note list` are planned and not shipped yet; see [`docs/design-relationship-cadence.md`](../../../../docs/design-relationship-cadence.md).
+- `note add` stamps the current UTC time, so a conversation logged days later resets the clock from the logging time; there is no backdating flag.
+- Putting a contact with old notes (or none) into a tier can make it due at once: the clock measures contact, not time in the tier.
+- `cadence due` lists people; it contacts no one. Intro matching across notes is the agent's job (see `note list` in [Notes](./notes.md)).
+- A malformed stored timestamp (possible only through a direct SQLite edit) returns `db_error` naming the table and row id (covered by unit tests, not the loop).
+- Design and decisions: [`docs/design-relationship-cadence.md`](../../../../docs/design-relationship-cadence.md).
