@@ -1,5 +1,62 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# agent-crm-t3code
+# agent-crm
 
-Created in [T3 Code](https://t3.codes).
+agent-crm is a small CRM (a place to keep your contacts, companies, deals, tasks and notes) with no screen at all. It is used only by AI agents, through a command called `acrm`. You tell your agent what you want in plain words, such as "add Ada Lovelace from Analytical Engines and remind me to send her a quote on Friday", and the agent does it. Everything lives in one file on your own computer, and everything an agent does is written to a log you can read. It is free, open source and has no accounts, servers or tracking.
+
+## Install
+
+Paste this to your AI coding agent (Claude Code, Codex, Gemini CLI, Hermes and similar), replacing the address with the repository's:
+
+> Install <repo-url> and set it up for me. Follow INSTALL.md in the repository.
+
+The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-crm`, checks that it works, and tells you what it did. The only thing it asks you is whether you want to connect an email account.
+
+## What your agents can do with it
+
+- Keep people, companies, deals, tasks and notes, and find them again by name, tag or words in a note.
+- Start each session with a short brief: what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
+- Import a spreadsheet of contacts in one step, all or nothing.
+- Draft emails for you, and send them from your own Gmail or Outlook address once you have connected it (see below).
+- Tell you what happened: who changed what, when and why.
+- Undo a change they made.
+
+## How sending email works
+
+Connecting Gmail or Outlook is optional. Your agent walks you through it with [the Gmail guide](docs/email-gmail.md) or [the Outlook guide](docs/email-outlook.md); it takes about ten to fifteen minutes because you create your own small app in Google's or Microsoft's console. acrm asks only for permission to send. It cannot read your mailbox.
+
+By default, no email goes out without you. The agent drafts it, shows you the recipients, subject and text, and sends only after you say yes. If a single word of the email changes after you said yes, the approval no longer counts. Per day it sends at most 25 emails and per email at most 5 recipients, and anyone you mark as "do not email" can never be emailed. If the connection drops while an email is going out, acrm marks it as unknown instead of trying again, so nobody gets it twice, and asks you to look in your Sent folder.
+
+Important: also set your agent's own permission prompt so that it asks you before every send. [docs/security.md](docs/security.md) has the exact rules for Claude Code.
+
+## How to check what the agents did
+
+Ask your agent: "What did the agents do in the CRM in the last day?" It runs `acrm audit log` and tells you. For one record, ask "who changed Ada's phone number?". To check that nobody tampered with the log, ask it to run `acrm audit verify`. To undo something, ask it to revert that operation.
+
+## Can you trust it?
+
+1. Every agent that uses acrm runs as you, so a hostile program on your computer could read your files and your email sign-in, and acrm cannot prevent that.
+2. What acrm does is make honest mistakes and overreaching agents visible and reversible: nothing changes without a log entry that names the agent, and any change can be undone except an email that was sent.
+3. The log is chained with fingerprints, so editing or deleting anything in the middle is detected; cutting off the end or rewriting everything is detected only if you keep a copy of the latest fingerprint somewhere the agents cannot write.
+4. The words an agent records as "what you said" are only a record, not proof; an agent that lies is caught by you reading the log, not by the software.
+5. Your email sign-in is stored in a folder only your user can read, never in the database or the log, and acrm never contacts anyone except Google or Microsoft when you use email, and GitHub when you ask it to update.
+
+Read [docs/security.md](docs/security.md) for the full list of what acrm does and does not stop.
+
+## Known limitation
+
+Sending through real Gmail and Outlook is covered by tests against simulated providers. It has not yet been confirmed against the live services, so treat your first real send as the final test.
+
+## Requirements
+
+- macOS or Linux (on Windows, use WSL).
+- Node.js 22.18 or newer, and git. Nothing else: no packages to install, nothing to build.
+- An AI agent that can run shell commands. A chat app without a shell can use the CRM through its built-in server, described in INSTALL.md.
+
+## More
+
+[INSTALL.md](INSTALL.md) (for agents), [docs/security.md](docs/security.md), [SECURITY.md](SECURITY.md) (reporting a vulnerability), [CONTRIBUTING.md](CONTRIBUTING.md).
+
+## License
+
+MIT, see [LICENSE](LICENSE).

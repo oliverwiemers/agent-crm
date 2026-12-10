@@ -108,7 +108,7 @@ test('setup writes the skill for claude-code when ~/.claude exists, and only ret
   assert.ok(!/\{\{/.test(absent.skill.text));
   assert.deepEqual(filesUnder(home), [], 'nothing is written without the harness directory');
   assert.ok(absent.next_steps.some((s: string) => /skill\.text/.test(s) && /persistent instructions/.test(s)));
-  assert.match(absent.mcp.snippet, /^claude mcp add --scope user --env ACRM_AGENT=alpha acrm -- \S+ mcp$/);
+  assert.match(absent.mcp.snippet, /^claude mcp add --scope user --env ACRM_AGENT=alpha --transport stdio acrm --\S+ mcp$/);
 
   mkdirSync(join(home, '.claude'));
   const present = await env.ok('setup', setupArgs('claude-code'));

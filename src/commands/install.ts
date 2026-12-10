@@ -46,12 +46,12 @@ const hermesDir = (home: string, env: Env = {}): string => absoluteOr(env.HERMES
 export const HARNESSES: Record<string, Harness> = {
   // https://code.claude.com/docs/en/skills ("Personal: ~/.claude/skills/<skill-name>/SKILL.md"; the skill is read by every project).
   // https://code.claude.com/docs/en/env-vars (CLAUDE_CONFIG_DIR "Override the configuration directory (default: ~/.claude)"; it does not say skills move with it).
-  // https://code.claude.com/docs/en/mcp (`claude mcp add --scope user --env KEY=value <name> -- <command> [args]`)
+  // https://code.claude.com/docs/en/mcp (`claude mcp add --scope user --env KEY=value <name> -- <command> [args]`). `--env` takes several KEY=value pairs, so the name cannot follow it directly (claude 2.1.339: "Invalid environment variable format: acrm"): `--transport stdio` goes between them.
   'claude-code': {
     name: 'claude-code', shared: false,
     configDir: claudeCodeDir,
     skillPath: (home, env) => join(claudeCodeDir(home, env), 'skills', SKILL_NAME, 'SKILL.md'),
-    mcpSnippet: (bin, agent) => `claude mcp add --scope user --env ACRM_AGENT=${shellWord(agent)} acrm -- ${shellWord(bin)} mcp`,
+    mcpSnippet: (bin, agent) => `claude mcp add --scope user --env ACRM_AGENT=${shellWord(agent)} --transport stdio acrm --${shellWord(bin)} mcp`,
   },
   // https://learn.chatgpt.com/docs/build-skills (was https://developers.openai.com/codex/skills; user skills: "$HOME/.agents/skills", SKILL.md must have name and description).
   // The skill location is not under CODEX_HOME, so only the detection directory follows CODEX_HOME (read in the official repo and the facts file; the skills page does not mention it).
