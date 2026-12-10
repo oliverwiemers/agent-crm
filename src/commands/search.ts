@@ -4,11 +4,11 @@ import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { effectiveStatus } from '../email/status.ts';
 import { dealSpec } from './deals.ts';
 import { getPolicy } from './policy.ts';
-import { present, requireRow, tableForId } from './entities.ts';
+import { ensureLowerFunction, present, requireRow, tableForId } from './entities.ts';
+import { DAY_MS } from '../core/clock.ts';
 
 type Row = Record<string, unknown>;
 
-const DAY_MS = 86_400_000;
 const STALE_DEAL_DAYS = 14;
 const DEFAULT_LIMIT = 20;
 const MAX_LIMIT = 100;
@@ -33,13 +33,6 @@ const idArg = { type: 'string', minLength: 1, maxLength: 100 } as const;
 const hasWordChar = (word: string): boolean => /[\p{L}\p{N}]/u.test(word);
 const clip = (text: string, max: number): string => { const chars = Array.from(text); return chars.length > max ? `${chars.slice(0, max).join('')}...` : text; };
 
-const registered = new WeakSet<DatabaseSync>();
-/** SQLite's own lower() and LIKE only fold ASCII; this folds every script. */
-function ensureSearchLower(db: DatabaseSync): void {
-  if (registered.has(db)) return;
-  db.function('acrm_search_lower', { deterministic: true }, (v) => (typeof v === 'string' ? v.toLowerCase() : v));
-  registered.add(db);
-}
 
 function snippet(text: string, words: string[]): string {
   const lower = text.toLowerCase();
@@ -67,7 +60,7 @@ const search: CommandDef = {
     const words = String(args.query).trim().split(/\s+/).filter((w) => w !== '');
     if (words.length === 0) throw new AcrmError('validation', 'the query is empty', 'give one or more words, for example `acrm search "ada lovelace"`');
     if (words.length > MAX_WORDS) throw new AcrmError('validation', `the query has ${words.length} words; a search takes at most ${MAX_WORDS}`, `every word must match, so use the ${MAX_WORDS} most telling words`);
-    ensureSearchLower(ctx.db);
+    ensureLowerFunction(ctx.db);
     const where: string[] = [];
     const params: SQLInputValue[] = [];
     // Words with a letter or digit go to FTS5 as quoted prefix phrases; the rest (symbols, emoji) FTS cannot index, so they are LIKE filters.
@@ -77,7 +70,7 @@ const search: CommandDef = {
       params.push(indexed.map((w) => `"${w.replace(/"/g, '""')}"*`).join(' '));
     }
     for (const w of words.filter((x) => !indexed.includes(x))) {
-      where.push("acrm_search_lower(text) LIKE ? ESCAPE '\\'");
+      where.push("acrm_lower(text) LIKE ? ESCAPE '\\'");
       params.push(`%${w.toLowerCase().replace(/[\\%_]/g, '\\$&')}%`);
     }
     const wanted = TYPES.filter((t) => args.types === undefined || (args.types as string[]).includes(t.type));
@@ -111,7 +104,7 @@ function cappedRows(ctx: HandlerCtx, from: string, order: string, cap: number, .
   return capped(rowsOf(ctx, `SELECT * FROM ${from} ORDER BY ${order} LIMIT ?`, ...params, cap), total);
 }
 const mapItems = (list: Capped, f: (r: Row) => Row): Capped => ({ ...list, items: list.items.map(f) });
-const linked = (ctx: HandlerCtx, table: string, id: unknown): Row | null => (typeof id === 'string' ? present(table, requireRow(ctx.db, table, id)) : null);
+const linked = (ctx: HandlerCtx, table: string, id: unknown): Row | null => (typeof id === 'string' ? present(requireRow(ctx.db, table, id)) : null);
 
 const contextCommand: CommandDef = {
   name: 'context', kind: 'read', role: 'reader', positional: ['id'],
@@ -142,9 +135,9 @@ const contextCommand: CommandDef = {
     for (const e of emails.items) delete e.body_html;
     const tasks = byLink ? cappedRows(ctx, `tasks WHERE ${column} = ? AND status = 'open'`, 'due_at IS NULL, due_at, created_at, id', MAX_LISTED, id) : none;
     return {
-      record: present(table, record), company,
-      people: mapItems(people, (p) => present('people', p)), deals: mapItems(deals, (d) => present('deals', d)),
-      activities: mapItems(activities, (a) => present('activities', a)), emails: mapItems(emails, (e) => present('emails', e)), tasks: mapItems(tasks, (t) => present('tasks', t)),
+      record: present(record), company,
+      people: mapItems(people, present), deals: mapItems(deals, present),
+      activities: mapItems(activities, present), emails: mapItems(emails, present), tasks: mapItems(tasks, present),
     };
   },
 };

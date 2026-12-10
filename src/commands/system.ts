@@ -11,7 +11,8 @@ import type { Runtime } from '../core/types.ts';
 import type { Schema } from '../core/validate.ts';
 import { VERSION } from '../version.ts';
 import { AGENT_NAME_PATTERN } from './agents.ts';
-import { genericMcpSnippet, HARNESSES, installSkill, launcherPath, mcpServer, shellWord } from './install.ts';
+import { shellWord } from '../core/shell.ts';
+import { genericMcpSnippet, HARNESSES, installSkill, launcherPath, lstatOk, mcpServer } from './install.ts';
 import type { SkillResult } from './install.ts';
 
 type LinkStatus = 'created' | 'exists' | 'skipped' | 'foreign';
@@ -19,10 +20,6 @@ type LinkStatus = 'created' | 'exists' | 'skipped' | 'foreign';
 /** Whether `path` is a symlink that resolves to the same file as `target`. */
 function isLauncherLink(path: string, target: string): boolean {
   try { return lstatSync(path).isSymbolicLink() && realpathSync(path) === realpathSync(target); } catch { return false; }
-}
-
-function exists(path: string): boolean {
-  try { lstatSync(path); return true; } catch { return false; }
 }
 
 /**
@@ -42,7 +39,7 @@ function linkLauncher(rt: Runtime, skip: boolean): LinkReport {
   if (skip) return { path, status: 'skipped' };
   const target = join(rt.paths.appDir, 'bin', 'acrm');
   const settled = (): LinkStatus => (isLauncherLink(path, target) ? 'exists' : 'foreign');
-  if (exists(path)) return { path, status: settled() };
+  if (lstatOk(path)) return { path, status: settled() };
   const dir = dirname(path);
   try {
     mkdirSync(dir, { recursive: true });

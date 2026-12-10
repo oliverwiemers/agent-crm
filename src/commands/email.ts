@@ -11,6 +11,7 @@ import { deleteRow, getRow, insertRow, listCommand, present, requireRow, updateR
 import type { EntitySpec } from './entities.ts';
 import { getPolicy } from './policy.ts';
 import { line } from '../core/hint.ts';
+import { DAY_MS } from '../core/clock.ts';
 
 type Row = Record<string, unknown>;
 
@@ -20,7 +21,6 @@ const MAX_ADDRESSES_PER_FIELD = 1000;
 const MAX_ADDRESS_ARG_CHARS = 320;
 const MAX_ERROR_CHARS = 500;
 const DEFAULT_SEND_TIMEOUT_MS = 60_000;
-const DAY_MS = 86_400_000;
 const EDITABLE = ['draft', 'failed'];
 const STATUSES = ['draft', 'sending', 'sent', 'failed', 'unknown'];
 
@@ -43,7 +43,7 @@ function reshape(presented: Row, now: string): Row {
   out.status = effectiveStatus(presented, now);
   return out;
 }
-const presentEmail = (row: Row, now: string): Row => reshape(present('emails', row), now);
+const presentEmail = (row: Row, now: string): Row => reshape(present(row), now);
 
 // ---- input checks ----
 

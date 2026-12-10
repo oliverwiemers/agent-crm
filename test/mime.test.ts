@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import fc from 'fast-check';
-import { addressProblem, buildMime, hasLoneSurrogate, isValidAddress } from '../src/email/mime.ts';
+import { addressProblem, buildMime, hasLoneSurrogate } from '../src/email/mime.ts';
 import type { OutboundMessage } from '../src/core/types.ts';
 import { RUNS } from './property/arbitraries.ts';
 
@@ -113,11 +113,11 @@ test('the date is formatted in UTC whatever offset the input carries', () => {
   assert.match(buildMime({ ...MSG, date: '2026-12-09T23:30:00.000+02:00' }), /\r\nDate: Wed, 09 Dec 2026 21:30:00 \+0000\r\n/);
 });
 
-test('isValidAddress rejects CR, LF, commas, display names, and empty', () => {
-  for (const ok of ['a@b.test', 'first.last+tag@sub.example.co', "o'brien@x.test", 'a_b@x-y.test']) assert.equal(isValidAddress(ok), true, ok);
+test('addressProblem rejects CR, LF, commas, display names, and empty', () => {
+  for (const ok of ['a@b.test', 'first.last+tag@sub.example.co', "o'brien@x.test", 'a_b@x-y.test']) assert.equal(addressProblem(ok), null, ok);
   const bad = ['', 'a', '@b.test', 'a@', 'a@b', 'a@@b.test', 'a@b@c.test', 'a@b.test\r\n', 'a@b.test\nBcc: x@y.test', 'a@b.test\r', 'a@b.test,c@d.test', 'Ada <a@b.test>', '<a@b.test>',
     '"Ada" a@b.test', 'a b@c.test', 'a@b .test', 'ü@b.test', 'a@bü.test', 'a@b.test;c@d.test', '(c)a@b.test', 'a@b..test', '.a@b.test', 'a.@b.test', `${'a'.repeat(250)}@b.test`, 'a@b.test\u0000'];
-  for (const s of bad) assert.equal(isValidAddress(s), false, JSON.stringify(s));
+  for (const s of bad) assert.notEqual(addressProblem(s), null, JSON.stringify(s));
   assert.match(addressProblem('zoë@b.test')!.hint, /punycode/);
   assert.match(addressProblem('a@bücher.test')!.hint, /punycode/);
 });

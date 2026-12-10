@@ -12,7 +12,8 @@ export const SEARCHABLE: Record<string, string[]> = {
   emails: ['subject', 'body_text'],
 };
 
-const q = (name: string): string => `"${name.replace(/"/g, '""')}"`;
+/** An SQL identifier, double-quoted. The one definition: the triggers, replay, revert and the entity commands all use it. */
+export const q = (name: string): string => `"${name.replace(/"/g, '""')}"`;
 const lit = (text: string): string => `'${text.replace(/'/g, "''")}'`;
 
 function columnsOf(db: DatabaseSync, table: string): string[] {

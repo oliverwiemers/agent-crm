@@ -38,11 +38,6 @@ export function addressProblem(address: unknown): { message: string; hint: strin
   return null;
 }
 
-/** One address, ASCII only, at most 254 characters, no display name and no CR, LF, comma, space or angle bracket. */
-export function isValidAddress(s: string): boolean {
-  return addressProblem(s) === null;
-}
-
 function formatDate(iso: string): string {
   const t = new Date(iso);
   if (Number.isNaN(t.getTime())) throw new TypeError(`date "${iso.slice(0, 40)}" is not a real time`);
@@ -52,13 +47,12 @@ function formatDate(iso: string): string {
 
 /** An address list, one address per physical line, so no line grows with the number of recipients. */
 function addressHeader(name: string, addresses: string[]): string {
-  for (const a of addresses) if (!isValidAddress(a)) throw new TypeError(`"${String(a).slice(0, 60)}" is not a valid address`);
+  for (const a of addresses) if (addressProblem(a) !== null) throw new TypeError(`"${String(a).slice(0, 60)}" is not a valid address`);
   return `${name}: ${addresses.join(',\r\n ')}`;
 }
 
 /** The Subject header. Plain printable ASCII is folded at its spaces when every line then fits in 78 characters; anything else (a token that does not fit, text that could pass for an encoded word) becomes RFC 2047 B words that never split a character. */
 function subjectHeader(subject: string): string {
-  if (subject === '') return 'Subject: ';
   const lines: string[] = [];
   if (PLAIN_SUBJECT.test(subject) && !subject.includes('=?')) {
     let line = 'Subject:';

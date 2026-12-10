@@ -11,7 +11,7 @@ import type { Schema } from '../core/validate.ts';
 import { consentUrl, exchangeGmailCode } from '../email/gmail.ts';
 import type { PendingGmail } from '../email/gmail.ts';
 import { addressProblem } from '../email/mime.ts';
-import { accountSecretName, BUILTIN_CLIENTS, endpoints, randomToken } from '../email/oauth.ts';
+import { accountSecretName, endpoints, randomToken } from '../email/oauth.ts';
 import type { TokenSecret } from '../email/oauth.ts';
 import { outlookAddress, pollDeviceCode, requestDeviceCode } from '../email/outlook.ts';
 import type { PendingOutlook } from '../email/outlook.ts';
@@ -40,7 +40,7 @@ const connectHint = (provider: Provider): string => `start again with \`${line('
  */
 const REDIRECT_BY_STDIN = 'ask them to copy that page\'s full address. Write {"redirect_url": "<the address>"} into a file finish.json in a private folder (make it with `mktemp -d`, then `chmod 600` the file), '
   + `run \`${line('account finish', 'gmail --json -')} < finish.json\` with your --as, then delete the file and the folder. Stdin keeps the single-use code out of the process list and the transcript.`;
-const accountView = (row: Row): Row => present('email_accounts', row);
+const accountView = (row: Row): Row => present(row);
 
 // ---- connect ----
 
@@ -79,15 +79,10 @@ function connectBegin(ctx: HandlerCtx, args: { provider: Provider; client_id?: s
   }
   if (clientId === undefined) {
     if (secret !== undefined) throw refusal('client_secret needs client_id', 'pass --client-id as well, or use --credentials-file');
-    const builtin = BUILTIN_CLIENTS[provider];
-    if (builtin === null) {
-      const how = provider === 'gmail'
-        ? 'then pass --credentials-file <the downloaded client JSON>, or --client-id and --client-secret'
-        : 'then pass --client-id <Application (client) ID>';
-      throw refusal(`no OAuth client was given for ${provider}`, `the person needs their own OAuth app: walk them through ${guide(ctx.rt, provider)}, ${how}`);
-    }
-    clientId = builtin.client_id;
-    secret = 'client_secret' in builtin ? builtin.client_secret : undefined;
+    const how = provider === 'gmail'
+      ? 'then pass --credentials-file <the downloaded client JSON>, or --client-id and --client-secret'
+      : 'then pass --client-id <Application (client) ID>';
+    throw refusal(`no OAuth client was given for ${provider}`, `the person needs their own OAuth app: walk them through ${guide(ctx.rt, provider)}, ${how}`);
   }
   return { provider, client_id: clientId, client_secret: secret, tenant: provider === 'outlook' ? args.tenant ?? 'common' : null, no_open: args.no_open === true };
 }

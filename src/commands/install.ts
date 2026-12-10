@@ -44,8 +44,6 @@ export const SKILL_NAME = 'agent-crm';
 /** What a skill in a shared location says where an agent name goes. */
 export const SHARED_AGENT_NAME = '<your-agent-name>';
 
-export { shellWord };
-
 const absoluteOr = (value: string | undefined, fallback: string): string => (value !== undefined && isAbsolute(value) ? value : fallback);
 
 const claudeCodeDir = (home: string, env: Env = {}): string => absoluteOr(env.CLAUDE_CONFIG_DIR, join(home, '.claude'));
@@ -333,7 +331,7 @@ function pathCheck(rt: Runtime): Check {
     lstatOk(link) ? onPath : `run \`${shellWord(launcher)} setup --agent-name <your-name> --harness <your-harness>\` to link acrm into ~/.local/bin, then ${onPath}`);
 }
 
-const lstatOk = (path: string): boolean => { try { lstatSync(path); return true; } catch { return false; } };
+export const lstatOk = (path: string): boolean => { try { lstatSync(path); return true; } catch { return false; } };
 
 function detectedHarness(rt: Runtime): Harness | null {
   return Object.values(HARNESSES).find((h) => isDirectory(h.configDir(userHome(rt), rt.env))) ?? null;

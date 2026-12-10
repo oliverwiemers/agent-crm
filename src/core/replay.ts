@@ -3,11 +3,10 @@ import { AcrmError } from './errors.ts';
 import { canonicalJson, sha256Hex } from './json.ts';
 import { MIGRATIONS } from './migrations.ts';
 import type { Migration } from './migrations.ts';
-import { auditedTables } from './triggers.ts';
+import { auditedTables, q } from './triggers.ts';
 
 type Image = Record<string, SQLInputValue>;
 
-const q = (name: string): string => `"${name.replace(/"/g, '""')}"`;
 
 export function insertImage(db: DatabaseSync, table: string, image: Image): void {
   const cols = Object.keys(image);

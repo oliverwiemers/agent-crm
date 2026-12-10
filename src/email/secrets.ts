@@ -36,8 +36,8 @@ export function writeSecret(rt: Runtime, name: string, value: unknown): void {
   chmodSync(dir, 0o700);
   const temp = join(dir, `.${name}.${randomBytes(6).toString('hex')}.tmp`);
   try {
+    // An exclusive create with mode 0600: the umask can only take bits away, so the file is never readable by others.
     writeFileSync(temp, JSON.stringify(value), { mode: 0o600, flag: 'wx' });
-    chmodSync(temp, 0o600);
     renameSync(temp, path);
   } catch (e) {
     rmSync(temp, { force: true });

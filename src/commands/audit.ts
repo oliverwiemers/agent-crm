@@ -9,12 +9,13 @@ import { revertOp } from '../core/revert.ts';
 import type { Schema } from '../core/validate.ts';
 import { validate } from '../core/validate.ts';
 import { commandLine } from '../core/hint.ts';
+import { DAY_MS } from '../core/clock.ts';
 
 type Row = Record<string, any>;
 
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
-const UNIT_MS = { m: 60_000, h: 3_600_000, d: 86_400_000 } as const;
+const UNIT_MS = { m: 60_000, h: 3_600_000, d: DAY_MS } as const;
 const RELATIVE = /^(\d{1,4})([mhd])$/;
 const TIME_HINT = 'give an ISO-8601 time such as 2026-03-01T09:00:00Z, or a span back from now such as 30m, 24h or 7d';
 
@@ -257,9 +258,10 @@ const revert: CommandDef = {
     }
     const { reverted, rows } = revertOp(ctx.db, args.op, {
       schemaVersion: ctx.schemaVersion,
+      // Sensitive and revertible: false commands were refused above (revertOp refuses failed operations before it asks).
       revertible: (command) => {
         const def = ctx.registry.get(command);
-        return def !== undefined && def.kind === 'write' && def.bootstrap !== true && !def.sensitive && def.revertible !== false;
+        return def !== undefined && def.kind === 'write' && def.bootstrap !== true;
       },
     });
     return { reverted, rows, reverts: args.op };

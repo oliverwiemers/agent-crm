@@ -3,6 +3,7 @@ import { AcrmError } from './errors.ts';
 import { line } from './hint.ts';
 import { canonicalJson } from './json.ts';
 import { deleteRow, insertImage, updateImage } from './replay.ts';
+import { q } from './triggers.ts';
 
 interface ChangeRow { tbl: string; row_id: string; kind: string; before: string | null; after: string | null }
 type Image = Record<string, SQLInputValue>;
@@ -37,7 +38,7 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
   for (const c of changes) finalAfter.set(`${c.tbl}\u0000${c.row_id}`, { tbl: c.tbl, row_id: c.row_id, after: c.after });
   const rows = [...finalAfter.values()].map(({ tbl, row_id }) => ({ tbl, row_id }));
   const conflicts = [...finalAfter.values()].filter((f) => {
-    const current = db.prepare(`SELECT * FROM "${f.tbl.replace(/"/g, '""')}" WHERE id = ?`).get(f.row_id);
+    const current = db.prepare(`SELECT * FROM ${q(f.tbl)} WHERE id = ?`).get(f.row_id);
     const expected = f.after === null ? null : (JSON.parse(f.after) as unknown);
     return (current === undefined ? null : canonicalJson({ ...current })) !== (expected === null ? null : canonicalJson(expected));
   }).map(({ tbl, row_id }) => ({ tbl, row_id }));
@@ -45,8 +46,7 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
     throw new AcrmError('conflict', `${conflicts.length} row(s) changed after operation ${opId}`, 'revert the later operations that touched these rows first', { rows: conflicts });
   }
 
-  // The caller holds the op's transaction, but the refusal must not depend on its rollback: a savepoint undoes a half-applied revert here.
-  db.exec('SAVEPOINT acrm_revert');
+  // The caller holds the op's transaction, and a refusal thrown here rolls it back with whatever was half applied.
   let current: ChangeRow | undefined;
   try {
     for (const c of [...changes].reverse()) {
@@ -55,10 +55,7 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
       else if (c.kind === 'update') updateImage(db, c.tbl, c.row_id, JSON.parse(c.before!) as Image);
       else insertImage(db, c.tbl, JSON.parse(c.before!) as Image);
     }
-    db.exec('RELEASE acrm_revert');
   } catch (e) {
-    db.exec('ROLLBACK TO acrm_revert');
-    db.exec('RELEASE acrm_revert');
     if (current !== undefined && e instanceof Error && /constraint/i.test(e.message)) {
       const unique = /UNIQUE constraint failed: (.+)$/.exec(e.message);
       if (unique && current.before !== null) {

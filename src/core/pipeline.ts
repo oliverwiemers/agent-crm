@@ -5,6 +5,8 @@ import type { Db } from './db.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
 import { line, SETUP_LINE } from './hint.ts';
+import { getPolicy } from '../commands/policy.ts';
+import { DAY_MS } from './clock.ts';
 import { canonicalJson, sha256Hex } from './json.ts';
 import { unknownCommand } from './suggest.ts';
 import { ROLE_RANK } from './registry.ts';
@@ -16,7 +18,6 @@ const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
 const SQLITE_CONSTRAINT_UNIQUE = 2067;
-const DEFAULT_READ_RETENTION_DAYS = 90;
 const BUSY_HINT = 'retry in a moment';
 /** Machine-readable: a busy refusal is told apart from the other conflicts (a duplicate, a record still referenced) by details.busy. */
 const BUSY_DETAILS = { busy: true };
@@ -375,14 +376,14 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   /** Reads go to access_log, outside the chain, without waiting for a disk sync. */
   function logRead(data: unknown): void {
     const conn = db!.raw;
-    const days = retentionDays(conn);
+    const days = getPolicy<number>(conn, 'audit.read_retention_days');
     const now = rt.deps.clock.now();
     conn.exec('PRAGMA synchronous = NORMAL');
     try {
       conn.prepare('INSERT INTO access_log(ts, agent_id, agent_name, session, interface, command, args, result_summary, evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(now, actor!.id, actor!.name, globals.session ?? null, inv.interface, inv.command,
           canonicalJson(loggableArgs(inv.args, def, true, false, registry)), canonicalJson(summarize(data)), canonicalJson(evidence));
-      conn.prepare('DELETE FROM access_log WHERE ts < ?').run(new Date(Date.parse(now) - days * 86_400_000).toISOString());
+      conn.prepare('DELETE FROM access_log WHERE ts < ?').run(new Date(Date.parse(now) - days * DAY_MS).toISOString());
     } finally {
       conn.exec('PRAGMA synchronous = FULL');
     }
@@ -393,13 +394,6 @@ function withoutAttestation(globals: Globals): Globals {
   const { attestHuman, ...rest } = globals;
   void attestHuman;
   return rest;
-}
-
-function retentionDays(conn: Db['raw']): number {
-  const row = conn.prepare("SELECT value FROM policy WHERE id = 'audit.read_retention_days'").get() as { value: string } | undefined;
-  let n = NaN;
-  try { n = row ? Number(JSON.parse(row.value)) : NaN; } catch { /* a malformed policy value must not break reads */ }
-  return Number.isFinite(n) && n >= 0 ? n : DEFAULT_READ_RETENTION_DAYS;
 }
 
 export function validationError(def: CommandDef, errors: { path: string; message: string }[]): AcrmError {

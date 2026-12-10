@@ -4,8 +4,8 @@ import { getPolicy } from './policy.ts';
 import { crudCommands, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { line } from '../core/hint.ts';
+import { DAY_MS } from '../core/clock.ts';
 
-const DAY_MS = 86_400_000;
 const CLOSED = ['won', 'lost'];
 
 function checkStage(ctx: HandlerCtx, stage: unknown): string {

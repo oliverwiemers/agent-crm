@@ -5,6 +5,7 @@ import { auditedTables } from '../core/triggers.ts';
 import { addressForm } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
+import { q } from '../core/triggers.ts';
 
 type Row = Record<string, unknown>;
 
@@ -73,7 +74,6 @@ const prefixOf = (table: string): string => {
   if (!entry) throw new AcrmError('internal', `no id prefix for table ${table}`, 'add the table to the entity table list');
   return entry.prefix;
 };
-const q = (name: string): string => `"${name.replace(/"/g, '""')}"`;
 
 export function getRow(db: DatabaseSync, table: string, id: string): Row | undefined {
   const row = db.prepare(`SELECT * FROM ${q(table)} WHERE id = ?`).get(id);
@@ -90,8 +90,7 @@ function parseJson(text: unknown): unknown {
   try { return JSON.parse(String(text)); } catch { return text; }
 }
 
-export function present(table: string, row: Row): Row {
-  void table;
+export function present(row: Row): Row {
   const out: Row = {};
   for (const [key, value] of Object.entries(row)) {
     if (JSON_COLUMNS.has(key) && typeof value === 'string') out[key] = parseJson(value);
@@ -114,7 +113,7 @@ export function insertRow(ctx: HandlerCtx, table: string, values: Row): Row {
   const columns = Object.keys(all);
   ctx.db.prepare(`INSERT INTO ${q(table)}(${columns.map(q).join(', ')}) VALUES (${columns.map(() => '?').join(', ')})`)
     .run(...columns.map((c) => toColumn(all[c])));
-  return present(table, requireRow(ctx.db, table, id));
+  return present(requireRow(ctx.db, table, id));
 }
 
 export function updateRow(ctx: HandlerCtx, table: string, id: string, patch: Row): Row {
@@ -124,7 +123,7 @@ export function updateRow(ctx: HandlerCtx, table: string, id: string, patch: Row
     ctx.db.prepare(`UPDATE ${q(table)} SET ${[...changed, 'updated_at'].map((c) => `${q(c)} = ?`).join(', ')} WHERE id = ?`)
       .run(...changed.map((c) => toColumn(patch[c])), ctx.now, id);
   }
-  return present(table, requireRow(ctx.db, table, id));
+  return present(requireRow(ctx.db, table, id));
 }
 
 /** Every row that points at `table.id`, found from the live foreign keys so new tables are covered. */
@@ -170,8 +169,8 @@ export function deleteRow(ctx: HandlerCtx, table: string, id: string, force: boo
 // ---- generated commands ----
 
 const registered = new WeakSet<DatabaseSync>();
-/** SQLite's own lower() and LIKE only fold ASCII; this folds every script. */
-function ensureLowerFunction(db: DatabaseSync): void {
+/** SQLite's own lower() and LIKE only fold ASCII; this registers acrm_lower, which folds every script. */
+export function ensureLowerFunction(db: DatabaseSync): void {
   if (registered.has(db)) return;
   db.function('acrm_lower', { deterministic: true }, (v) => (typeof v === 'string' ? v.toLowerCase() : v));
   registered.add(db);
@@ -363,7 +362,7 @@ export function listCommand(spec: EntitySpec): CommandDef {
       const rows = ctx.db.prepare(`SELECT * FROM ${q(spec.table)}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`)
         .all(...params, limit + 1).map((r) => ({ ...r })) as Row[];
       const page = rows.slice(0, limit);
-      return { items: page.map((r) => present(spec.table, r)), next_cursor: rows.length > limit ? encodeCursor(page[page.length - 1]!) : null };
+      return { items: page.map((r) => present(r)), next_cursor: rows.length > limit ? encodeCursor(page[page.length - 1]!) : null };
     },
   };
 }
@@ -387,7 +386,7 @@ export function crudCommands(spec: EntitySpec): CommandDef[] {
     name: `${spec.name} get`, kind: 'read', role: 'reader', summary: `Show one ${spec.name} by id`, positional: ['id'],
     args: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: idArg } },
     examples: [`acrm ${spec.name} get ${spec.idPrefix}_<id> --as me`],
-    handler: (ctx, args) => present(spec.table, requireRow(ctx.db, spec.table, args.id)),
+    handler: (ctx, args) => present(requireRow(ctx.db, spec.table, args.id)),
   };
 
   const updateProps = addProperties(spec, true);

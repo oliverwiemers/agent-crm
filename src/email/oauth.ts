@@ -60,9 +60,6 @@ export function endpoints(rt: Runtime): Endpoints {
   return { ...urls, msDeviceCode: withTenant(urls.msDeviceCode), msToken: withTenant(urls.msToken) };
 }
 
-/** Client ids a maintainer may ship later; `account connect` without --client-id uses these when set. Both are null in v1. */
-export const BUILTIN_CLIENTS: { gmail: { client_id: string; client_secret: string } | null; outlook: { client_id: string } | null } = { gmail: null, outlook: null };
-
 export const GMAIL_SEND_SCOPE = 'https://www.googleapis.com/auth/gmail.send';
 export const GMAIL_SCOPES = `${GMAIL_SEND_SCOPE} openid email`;
 export const OUTLOOK_SCOPES = 'offline_access Mail.Send User.Read';

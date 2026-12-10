@@ -5,7 +5,7 @@ import { join } from 'node:path';
 import { AcrmError } from '../src/core/errors.ts';
 import type { AccountRow } from '../src/core/types.ts';
 import { realGateway } from '../src/email/gateway.ts';
-import { accessToken, BUILTIN_CLIENTS, endpoints } from '../src/email/oauth.ts';
+import { accessToken, endpoints } from '../src/email/oauth.ts';
 import type { TokenSecret } from '../src/email/oauth.ts';
 import { deleteSecret, readSecret, writeSecret } from '../src/email/secrets.ts';
 import { addAccount, fakeFetch, makeEnv, networkError, tempRuntime } from './helpers.ts';
@@ -30,8 +30,7 @@ function rig(t: { after(fn: () => void): void }, reply: (call: FetchCall, i: num
   return { ...r, f };
 }
 
-test('BUILTIN_CLIENTS are empty slots in v1, and endpoints are the real provider URLs', (t) => {
-  assert.deepEqual(BUILTIN_CLIENTS, { gmail: null, outlook: null });
+test('endpoints are the real provider URLs', (t) => {
   const { rt } = rig(t, () => ({}));
   const e = endpoints(rt);
   assert.equal(e.googleAuth, 'https://accounts.google.com/o/oauth2/v2/auth');

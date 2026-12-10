@@ -5,7 +5,8 @@ import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readd
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildRegistry } from '../src/commands/index.ts';
-import { HARNESSES, renderSkill, SHARED_AGENT_NAME, shellWord } from '../src/commands/install.ts';
+import { HARNESSES, renderSkill, SHARED_AGENT_NAME } from '../src/commands/install.ts';
+import { shellWord } from '../src/core/shell.ts';
 import { realGateway } from '../src/email/gateway.ts';
 import { readSecret, writeSecret } from '../src/email/secrets.ts';
 import { addAccount, fakeFetch, fakeMail, idToken, makeEnv, mcpSession } from './helpers.ts';
