@@ -34,8 +34,10 @@ SQLITE_DONE = getattr(sqlite3, "SQLITE_DONE", 101)
 SQLITE_MAX_INT = (1 << 63) - 1
 SCHEMA_VERSION = 5
 # Older schemas that read commands open read-only (they carry the hash-chained audit table); writes
-# refuse them until `crm migrate` ships. v2 predates the hash chain and stays refused for every command.
+# refuse them and name `crm migrate`, which upgrades them in place to the current schema. v2 predates
+# the hash chain and stays refused for every command (and cannot be migrated).
 READ_ONLY_OLDER_VERSIONS: Tuple[int, ...] = (3, 4)
+MIGRATABLE_VERSIONS: Tuple[int, ...] = (3, 4)
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
 TOMBSTONE_CHANGES = '{"redacted":true}'
 BAD_IDS_CAP = 100
@@ -57,7 +59,7 @@ AuditAction = Literal[
 ]
 EntityType = Literal["contact", "note", "followup", "database", "tier"]
 AuditedTable = Literal["contacts", "notes", "followups", "tiers"]
-# Single source for the audit_entries action CHECK. Schema v5 adds 'migrate' for the coming `crm migrate`.
+# Single source for the audit_entries action CHECK. Schema v5 adds 'migrate', the entry `crm migrate` appends.
 AUDIT_ACTIONS: Tuple[AuditAction, ...] = (
     "contact.add", "note.add", "followup.add", "followup.close", "reset",
     "tier.add", "tier.set", "contact.tier", "migrate",
@@ -448,8 +450,15 @@ def _shipped_sql_by_name() -> Dict[str, str]:
 
 
 def normalize_sql(sql: str) -> str:
-    """Whitespace- and identifier-quote-insensitive form (ALTER TABLE ... RENAME quotes the new name)."""
-    return re.sub(r"\s+", " ", re.sub(r'"(\w+)"', r"\1", sql)).strip()
+    """Whitespace- and identifier-quote-insensitive form.
+
+    ALTER TABLE ... RENAME quotes the new name, and ALTER TABLE ... ADD COLUMN (`crm migrate` on a v3
+    file) splices ", <column>" in front of the closing parenthesis, so whitespace next to "(", ")" and
+    "," is dropped too. No shipped string literal depends on such whitespace (only RAISE messages
+    contain commas), so this never makes two different shipped statements equal.
+    """
+    collapsed = re.sub(r"\s+", " ", re.sub(r'"(\w+)"', r"\1", sql))
+    return re.sub(r" ?([(),]) ?", r"\1", collapsed).strip()
 
 
 SHIPPED_SQL_BY_NAME: Dict[str, str] = _shipped_sql_by_name()
@@ -1172,22 +1181,31 @@ def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) ->
         )
     if kind == "older":
         info = read_db_info(conn)
+        if info.schema_version not in MIGRATABLE_VERSIONS:
+            rebuild = (
+                "run './crm reset --yes --actor <name>' to rebuild this demo database"
+                if info.mode == "demo" else "real databases are never reset"
+            )
+            return CrmError(
+                "db_error",
+                f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and cannot be migrated "
+                f"(migration with 'crm migrate' supports schema v3 and v4 only); {rebuild}: {db_path}",
+            )
         reads = (
             "; read commands (list, show, due, audit, verify-audit, backup) still open it read-only"
             if info.schema_version in READ_ONLY_OLDER_VERSIONS else ""
         )
+        migrate_hint = "writes need it upgraded in place first: run './crm migrate --yes --backup-out <path> --actor <name>'"
         if info.mode == "demo":
             return CrmError(
                 "db_error",
                 f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration; "
-                f"writes need 'crm migrate' (ships in the next release), or run "
-                f"'./crm reset --yes --actor <name>' to rebuild this demo database{reads}: {db_path}",
+                f"{migrate_hint}, or './crm reset --yes --actor <name>' to rebuild this demo database{reads}: {db_path}",
             )
         return CrmError(
             "db_error",
             f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration; "
-            f"writes need 'crm migrate', which ships in the next release, and real databases are never reset"
-            f"{reads}: {db_path}",
+            f"{migrate_hint} (real databases are never reset){reads}: {db_path}",
         )
     if kind == "newer":
         return CrmError(
@@ -2627,6 +2645,8 @@ ACTION_TABLES: Dict[str, AuditedTable] = {
     "contact.add": "contacts", "contact.tier": "contacts", "note.add": "notes",
     "followup.add": "followups", "followup.close": "followups", "tier.add": "tiers", "tier.set": "tiers",
 }
+# Schema v3 `contact.add` entries predate tiers and carry no "tier" key; they describe an untiered contact.
+LEGACY_V3_CONTACT_ADD_KEYS: Tuple[str, ...] = ("id", "kind", "name", "email", "created_at")
 ADD_ACTION_KEYS: Dict[str, Tuple[str, ...]] = {
     "contact.add": ("id", "kind", "name", "email", "created_at", "tier"),
     "note.add": RECONCILE_COLUMNS["notes"],
@@ -2703,7 +2723,10 @@ def fold_audit(rows: Sequence[RawAuditRow]) -> Tuple[ExpectedState, List[Reconci
             problems.append(ReconcileProblem(None, None, "invalid_entry", audit_id))
             continue
         if action == "migrate":
-            continue  # schema-only entry; no data row changes
+            # Schema-only entry appended by `crm migrate`: it licenses and changes no data row.
+            if entity_id is not None:
+                problems.append(ReconcileProblem(None, entity_id, "invalid_entry", audit_id))
+            continue
         table = ACTION_TABLES.get(action)
         if table is None or entity_id is None:
             # Includes 'reset': a real database is never reset, so a reset entry there is not a CLI write.
@@ -2726,6 +2749,8 @@ def fold_audit(rows: Sequence[RawAuditRow]) -> Tuple[ExpectedState, List[Reconci
 
         if ok and action in ADD_ACTION_KEYS:
             keys = ADD_ACTION_KEYS[action]
+            if action == "contact.add" and tuple(sorted(changes)) == tuple(sorted(LEGACY_V3_CONTACT_ADD_KEYS)):
+                changes = {**changes, "tier": None}
             ok = (
                 tuple(sorted(changes)) == tuple(sorted(keys))
                 and _is_int(changes["id"])
@@ -2786,7 +2811,7 @@ def fold_audit(rows: Sequence[RawAuditRow]) -> Tuple[ExpectedState, List[Reconci
     return state, problems
 
 
-def _fetch_table_rows(conn: sqlite3.Connection, table: str) -> Dict[Any, Dict[str, Any]]:
+def _fetch_table_rows(conn: sqlite3.Connection, table: str, source: Optional[str] = None) -> Dict[Any, Dict[str, Any]]:
     cols = RECONCILE_COLUMNS[table]
     prev_text_factory = conn.text_factory
     prev_row_factory = conn.row_factory
@@ -2794,20 +2819,29 @@ def _fetch_table_rows(conn: sqlite3.Connection, table: str) -> Dict[Any, Dict[st
     conn.text_factory = lambda b: b.decode("utf-8", errors="surrogateescape")
     conn.row_factory = None
     try:
-        rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY id").fetchall()
+        rows = conn.execute(f"SELECT {', '.join(cols)} FROM {source or table} ORDER BY id").fetchall()
     finally:
         conn.text_factory = prev_text_factory
         conn.row_factory = prev_row_factory
     return {row[0]: dict(zip(cols, row)) for row in rows}
 
 
-def reconcile(conn: sqlite3.Connection, rows: Sequence[RawAuditRow]) -> ReconcileResult:
+# `crm migrate` reconciles a v3 file before upgrading it: no tiers table and no contacts.tier_id yet.
+V3_RECONCILE_SOURCES: Dict[str, str] = {
+    "contacts": "(SELECT id, kind, name, email, created_at, NULL AS tier_id FROM contacts)",
+    "tiers": "(SELECT NULL AS id, NULL AS name, NULL AS cadence_days WHERE 0)",
+}
+
+
+def reconcile(
+    conn: sqlite3.Connection, rows: Sequence[RawAuditRow], sources: Optional[Mapping[str, str]] = None,
+) -> ReconcileResult:
     """Compare the four audited tables with the state the audit entries describe."""
     expected, problems = fold_audit(rows)
     checked = 0
     unverifiable = 0
     for table in AUDITED_TABLES:
-        actual = _fetch_table_rows(conn, table)
+        actual = _fetch_table_rows(conn, table, (sources or {}).get(table))
         want = expected[table]
         for row_id in sorted(set(actual) | set(want), key=lambda v: (str(type(v)), v)):
             if row_id not in want:
@@ -2839,14 +2873,14 @@ def reconcile_report(info: DbInfo, result: Optional[ReconcileResult]) -> Dict[st
     }
 
 
-def _raise_reconcile_mismatch(result: ReconcileResult) -> None:
+def _raise_reconcile_mismatch(result: ReconcileResult, prefix: str = "", suffix: str = "") -> None:
     if not result.problems:
         return
     first = result.problems[0]
     raise CrmError(
         "audit_broken",
-        f"Tables differ from the audit trail ({len(result.problems)} problem(s); first: {first.kind} "
-        f"in {first.table} id {first.id}).",
+        f"{prefix}Tables differ from the audit trail ({len(result.problems)} problem(s); first: {first.kind} "
+        f"in {first.table} id {first.id}){suffix}.",
         details={
             "reason": "reconcile_mismatch",
             "problem_count": len(result.problems),
@@ -3053,6 +3087,363 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
     }
 
 
+# --- crm migrate: schema v3/v4 -> v5 in place -------------------------------------------------------
+#
+# One BEGIN IMMEDIATE covers everything: read-only pre-checks (chain, anchors, reconcile for real
+# files), the backup, the DDL, the 'migrate' audit entry, and the post-checks. Any failure rolls the
+# transaction back (SQLite DDL is transactional) and removes the backup file, so the database and the
+# --backup-out path are exactly as before.
+#
+# Backup while holding the lock: SQLite's backup API refuses to read from a connection that holds a
+# write transaction (sqlite3_backup_step returns SQLITE_BUSY while the source pager is in a write
+# transaction, and VACUUM INTO cannot run inside a transaction). So the backup is copied through a
+# second, read-only connection to the same file while the migrating connection holds the RESERVED lock
+# and has written nothing yet: other writers stay locked out, readers (the backup) may still read, and
+# the copy is the committed state the migration starts from. The copy is then compared with what the
+# migrating connection sees (every audit row byte for byte, head hash, entry count, data rows) and
+# checked with PRAGMA integrity_check before any DDL runs.
+
+AUDIT_TRIGGER_NAMES: Tuple[str, ...] = ("audit_entries_no_update", "audit_entries_no_delete", "audit_entries_append_only")
+CRM_META_TRIGGER_NAMES: Tuple[str, ...] = ("crm_meta_no_second_insert", "crm_meta_immutable", "crm_meta_no_delete")
+AUDIT_COLUMNS: Tuple[str, ...] = (
+    "id", "actor", "action", "entity_type", "entity_id", "changes", "created_at", "changes_hash", "prev_hash", "hash",
+)
+MIGRATE_OLD_AUDIT_TABLE = "audit_entries_pre_v5"
+V3_TIER_COLUMN_SQL = "ALTER TABLE contacts ADD COLUMN tier_id INTEGER REFERENCES tiers(id)"
+
+
+@dataclass(frozen=True)
+class MigrationSnapshot:
+    schema_version: int
+    audit_rows: Tuple[RawAuditRow, ...]
+    chain: ChainResult
+    data_rows: Dict[str, Tuple[Tuple[Any, ...], ...]]
+
+
+def _snapshot_data_columns(table: str, schema_version: int) -> Tuple[str, ...]:
+    cols = RECONCILE_COLUMNS[table]
+    if schema_version == 3 and table == "contacts":
+        return tuple(c for c in cols if c != "tier_id")
+    return cols
+
+
+def _snapshot_data_rows(conn: sqlite3.Connection, schema_version: int) -> Dict[str, Tuple[Tuple[Any, ...], ...]]:
+    """Data rows of the audited tables with storage types (a v3 file has no tiers and no tier_id)."""
+    prev_text_factory = conn.text_factory
+    prev_row_factory = conn.row_factory
+    conn.text_factory = bytes
+    conn.row_factory = None
+    try:
+        out: Dict[str, Tuple[Tuple[Any, ...], ...]] = {}
+        for table in AUDITED_TABLES:
+            if schema_version == 3 and table == "tiers":
+                out[table] = ()
+                continue
+            select = ", ".join(f"{c}, typeof({c})" for c in _snapshot_data_columns(table, schema_version))
+            out[table] = tuple(tuple(r) for r in conn.execute(f"SELECT {select} FROM {table} ORDER BY id").fetchall())
+        return out
+    finally:
+        conn.text_factory = prev_text_factory
+        conn.row_factory = prev_row_factory
+
+
+def _migration_snapshot(conn: sqlite3.Connection, schema_version: int, genesis: str) -> MigrationSnapshot:
+    rows = tuple(fetch_audit_chain_rows(conn))
+    return MigrationSnapshot(
+        schema_version=schema_version,
+        audit_rows=rows,
+        chain=verify_chain(rows, genesis),
+        data_rows=_snapshot_data_rows(conn, schema_version),
+    )
+
+
+def _guard_opened_file(target: Target, info: DbInfo, held_fd: Optional[int]) -> None:
+    """The checks open_db applies after classify: real path rules, post-open recheck, expected mode."""
+    if info.mode == "real":
+        _require_path_ok_for_real(target)
+        _recheck_real_db_after_open(target.path, held_fd)
+    check_expect_mode(info.mode)
+
+
+def _read_migrate_anchor_lines(anchor_file: str, info: DbInfo) -> List[bytes]:
+    anchor_path = os.path.abspath(anchor_file)
+    if info.mode == "real" and not outside_repo(anchor_path):
+        raise CrmError("refused", f"Anchor file for a real database must be outside the repository: {anchor_path}")
+    try:
+        with open(anchor_path, "rb") as fh:
+            existing = fh.read()
+    except FileNotFoundError:
+        raise CrmError("invalid_args", f"Anchor file does not exist: {anchor_path}") from None
+    if not existing.strip():
+        raise CrmError("invalid_args", f"Anchor file is empty: {anchor_path}")
+    return existing.splitlines()
+
+
+def _refuse_migration(exc: CrmError) -> CrmError:
+    return CrmError(exc.code, f"Refusing to migrate: {exc.message} Nothing was changed.", exc.details)
+
+
+def _migration_prechecks(
+    conn: sqlite3.Connection, info: DbInfo, genesis: str, pre: MigrationSnapshot, anchor_file: Optional[str],
+) -> None:
+    """Read-only checks before anything is written: a migrate entry is never stamped onto a bad chain."""
+    chain = pre.chain
+    if not chain.ok:
+        raise CrmError(
+            "audit_broken",
+            f"Refusing to migrate: audit chain verification failed ({chain.first_reason}) at id "
+            f"{chain.first_bad_id}. Nothing was changed.",
+            details={
+                "reason": chain.first_reason,
+                "first_bad_id": chain.first_bad_id,
+                "bad_count": chain.bad_count,
+                "bad_ids": list(chain.bad_ids),
+            },
+        )
+    if anchor_file is not None:
+        try:
+            # Read-only use: the line evaluate_anchors would append is discarded.
+            evaluate_anchors(_read_migrate_anchor_lines(anchor_file, info), info, genesis, chain, False)
+        except CrmError as exc:
+            raise _refuse_migration(exc) from None
+    if info.mode == "real":
+        sources = V3_RECONCILE_SOURCES if pre.schema_version == 3 else None
+        _raise_reconcile_mismatch(
+            reconcile(conn, pre.audit_rows, sources), prefix="Refusing to migrate: ", suffix="; nothing was changed",
+        )
+
+
+def _backup_while_locked(
+    target: Target, info: DbInfo, out_path: str, pre: MigrationSnapshot, held_fd: Optional[int],
+) -> Tuple[int, int]:
+    """Back up the file (unchanged so far) while the caller holds BEGIN IMMEDIATE; return the backup's key."""
+    if info.mode == "real" and not outside_repo(out_path):
+        raise CrmError("refused", f"Backup path for a real database must be outside the repository: {out_path}")
+    if _is_same_dir_as_source(out_path, target.path):
+        raise CrmError(
+            "refused",
+            f"Backup must be written to a different directory than the source database: {os.path.dirname(out_path)}",
+        )
+    for suffix in ("-journal", "-wal", "-shm"):
+        if os.path.lexists(out_path + suffix):
+            raise CrmError("refused", f"Refusing to back up over an existing SQLite sidecar: {out_path + suffix}")
+    claim_fd, created_key = _claim_backup_file(out_path)
+    src_conn: Optional[sqlite3.Connection] = None
+    dst_conn: Optional[sqlite3.Connection] = None
+    verify_conn: Optional[sqlite3.Connection] = None
+    try:
+        src_conn = connect_sqlite_uri(target.path, "ro")
+        if held_fd is not None:
+            held_st = os.fstat(held_fd)
+            path_st = os.stat(target.path)
+            if (held_st.st_dev, held_st.st_ino) != (path_st.st_dev, path_st.st_ino):
+                raise CrmError("db_error", f"Database path changed during migration; nothing was changed: {target.path}")
+        if not _is_same_regular_file(out_path, created_key):
+            raise CrmError("db_error", f"Backup output path changed before write: {out_path}")
+        dst_conn = connect_sqlite(out_path)
+        if not _is_same_regular_file(out_path, created_key):
+            raise CrmError("db_error", f"Backup output path changed during open: {out_path}")
+        deadline = time.monotonic() + (BUSY_TIMEOUT_MS / 1000.0)
+
+        def _on_backup_progress(status: int, _remaining: int, _total: int) -> None:
+            if status != SQLITE_DONE and time.monotonic() >= deadline:
+                raise CrmError(
+                    "db_error",
+                    f"Migration backup timed out after {BUSY_TIMEOUT_MS / 1000.0:g} seconds (database is locked).",
+                )
+
+        src_conn.backup(dst_conn, pages=-1, progress=_on_backup_progress, sleep=BACKUP_BUSY_SLEEP_S)
+        dst_conn.close()
+        dst_conn = None
+        src_conn.close()
+        src_conn = None
+        os.fchmod(claim_fd, 0o400)
+        if not _is_same_regular_file(out_path, created_key):
+            raise CrmError("db_error", f"Backup output path changed during backup: {out_path}")
+
+        verify_conn = connect_sqlite_uri(out_path, "ro", immutable=True)
+        failed: List[str] = []
+        if [r[0] for r in verify_conn.execute("PRAGMA integrity_check").fetchall()] != ["ok"]:
+            failed.append("integrity_check")
+        elif classify(verify_conn) != "older" or read_db_info(verify_conn) != info:
+            failed.append("schema")
+        else:
+            copy = _migration_snapshot(verify_conn, info.schema_version, genesis_hash(info.db_id, info.mode))
+            if (copy.chain.entries, copy.chain.head_hash) != (pre.chain.entries, pre.chain.head_hash):
+                failed.append("head")
+            if copy.audit_rows != pre.audit_rows:
+                failed.append("audit_rows")
+            if copy.data_rows != pre.data_rows:
+                failed.append("data_rows")
+        verify_conn.close()
+        verify_conn = None
+        if failed:
+            raise CrmError(
+                "db_error",
+                f"Migration backup failed verification ({', '.join(failed)}); nothing was changed: {out_path}",
+                details={"reason": "backup_unverified", "failed_checks": failed},
+            )
+        if os.fstat(claim_fd).st_size == 0 or not _is_same_regular_file(out_path, created_key):
+            raise CrmError("db_error", f"Backup output path changed before completion: {out_path}")
+    except BaseException:
+        for c in (verify_conn, dst_conn, src_conn):
+            if c is not None:
+                try:
+                    c.close()
+                except sqlite3.Error:
+                    pass
+        _unlink_if_same_file(out_path, created_key)
+        raise
+    finally:
+        os.close(claim_fd)
+    return created_key
+
+
+def _migrate_add_tiers(conn: sqlite3.Connection) -> None:
+    """v3 only, as v4 did: the tiers table and contacts.tier_id (classify normalises the spliced SQL)."""
+    conn.execute(SHIPPED_SQL_BY_NAME["tiers"])
+    conn.execute(V3_TIER_COLUMN_SQL)
+
+
+def _rebuild_audit_entries(conn: sqlite3.Connection) -> None:
+    """Recreate audit_entries with the v5 action CHECK (SQLite cannot alter a CHECK) and copy every row.
+
+    The new table carries the exact shipped SQL and its shipped triggers before the copy, so the live
+    append-only trigger makes the copy arrive in id order, each row linked to the one before it.
+    """
+    for name in AUDIT_TRIGGER_NAMES:
+        conn.execute(f"DROP TRIGGER {name}")
+    conn.execute(f"ALTER TABLE audit_entries RENAME TO {MIGRATE_OLD_AUDIT_TABLE}")
+    conn.execute(SHIPPED_SQL_BY_NAME["audit_entries"])
+    for name in AUDIT_TRIGGER_NAMES:
+        conn.execute(SHIPPED_SQL_BY_NAME[name])
+    cols = ", ".join(AUDIT_COLUMNS)
+    conn.execute(f"INSERT INTO audit_entries ({cols}) SELECT {cols} FROM {MIGRATE_OLD_AUDIT_TABLE} ORDER BY id")
+    conn.execute(f"DROP TABLE {MIGRATE_OLD_AUDIT_TABLE}")
+
+
+def _rebuild_crm_meta_triggers(conn: sqlite3.Connection) -> None:
+    """v3/v4 classify checked trigger names only, so a neutered crm_meta trigger is replaced here."""
+    for name in CRM_META_TRIGGER_NAMES:
+        conn.execute(f"DROP TRIGGER {name}")
+        conn.execute(SHIPPED_SQL_BY_NAME[name])
+
+
+def _apply_migration(conn: sqlite3.Connection, actor: str, info: DbInfo) -> int:
+    if info.schema_version == 3:
+        _migrate_add_tiers(conn)
+    _rebuild_audit_entries(conn)
+    _rebuild_crm_meta_triggers(conn)
+    for stmt in DATA_TRIGGER_STMTS:
+        conn.execute(stmt)
+    conn.execute("UPDATE crm_meta SET schema_version = ? WHERE id = 1", (SCHEMA_VERSION,))
+    changes = {"from_version": info.schema_version, "to_version": SCHEMA_VERSION}
+    return _append_audit(conn, actor, "migrate", "database", None, changes, now_utc())
+
+
+def _migration_postchecks(
+    conn: sqlite3.Connection, info: DbInfo, genesis: str, pre: MigrationSnapshot, migrate_id: int,
+) -> None:
+    """Before COMMIT: the result must be a current v5 file holding exactly the old data plus one entry."""
+    failed: List[str] = []
+    if classify(conn) != "current" or read_db_info(conn) != DbInfo(info.mode, SCHEMA_VERSION, info.db_id):
+        failed.append("classify")
+    rows = tuple(fetch_audit_chain_rows(conn))
+    chain = verify_chain(rows, genesis)
+    n = pre.chain.entries
+    if not chain.ok:
+        failed.append("chain")
+    if chain.entries != n + 1:
+        failed.append("entry_count")
+    # Every pre-migration entry, the old head included, byte for byte: anchors taken before stay valid.
+    if rows[:n] != pre.audit_rows:
+        failed.append("audit_copy")
+    head = rows[-1] if rows else None
+    if head is None or (head.id, head.action, head.entity_type, head.entity_id) != (migrate_id, b"migrate", b"database", None):
+        failed.append("migrate_entry")
+    data = _snapshot_data_rows(conn, pre.schema_version)
+    untiered = conn.execute("SELECT COUNT(*) FROM contacts WHERE tier_id IS NOT NULL").fetchone()[0] == 0
+    if data != pre.data_rows or (pre.schema_version == 3 and not untiered):
+        failed.append("data_rows")
+    if info.mode == "real" and reconcile(conn, rows).problems:
+        failed.append("reconcile")
+    if failed:
+        raise CrmError(
+            "db_error",
+            f"Migration post-check failed ({', '.join(failed)}); rolled back, the database is unchanged.",
+            details={"reason": "post_check_failed", "failed_checks": failed},
+        )
+
+
+def handle_migrate(args: Dict[str, Any], actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
+    assert actor is not None
+    out_raw: str = args["backup_out"]
+    if "\x00" in out_raw:
+        raise CrmError("invalid_args", "--backup-out must not contain NUL bytes.")
+    out_path = os.path.abspath(out_raw)
+    db_path = target.path
+    if is_absent_path(db_path):
+        raise CrmError("db_error", f"Database does not exist. Run './crm init' first: {db_path}")
+    held_fd = _open_ro(db_path)
+    try:
+        conn = connect_sqlite(db_path)
+    except BaseException:
+        if held_fd is not None:
+            os.close(held_fd)
+        raise
+    in_tx = False
+    backup_key: Optional[Tuple[int, int]] = None
+    try:
+        conn.execute("BEGIN IMMEDIATE")
+        in_tx = True
+        kind = classify(conn)
+        if kind == "current":
+            # Already v5: nothing to do, nothing written, no backup taken (--backup-out is not touched).
+            info = read_db_info(conn)
+            _guard_opened_file(target, info, held_fd)
+            entries = int(conn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0])
+            head = _read_head_hash(conn, info)
+            conn.execute("ROLLBACK")
+            in_tx = False
+            return info.mode, {
+                "db_path": db_path, "from_version": SCHEMA_VERSION, "to_version": SCHEMA_VERSION,
+                "migrated": False, "backup": None, "entries_before": entries, "entries_after": entries,
+                "head_hash_before": head, "head_hash_after": head, "migrate_audit_id": None,
+            }
+        if kind != "older" or read_db_info(conn).schema_version not in MIGRATABLE_VERSIONS:
+            raise db_error_for_kind(kind, conn, db_path)
+        info = read_db_info(conn)
+        _guard_opened_file(target, info, held_fd)
+        genesis = genesis_hash(info.db_id, info.mode)
+        pre = _migration_snapshot(conn, info.schema_version, genesis)
+        _migration_prechecks(conn, info, genesis, pre, args["anchor_file"])
+        backup_key = _backup_while_locked(target, info, out_path, pre, held_fd)
+        migrate_id = _apply_migration(conn, actor, info)
+        _migration_postchecks(conn, info, genesis, pre, migrate_id)
+        head_after = _read_head_hash(conn, read_db_info(conn))
+        conn.execute("COMMIT")
+        in_tx = False
+    except BaseException:
+        if in_tx:
+            try:
+                conn.execute("ROLLBACK")
+            except sqlite3.Error:
+                pass
+        if backup_key is not None:
+            _unlink_if_same_file(out_path, backup_key)
+        raise
+    finally:
+        conn.close()
+        if held_fd is not None:
+            os.close(held_fd)
+    return info.mode, {
+        "db_path": db_path, "from_version": info.schema_version, "to_version": SCHEMA_VERSION,
+        "migrated": True, "backup": out_path, "entries_before": pre.chain.entries,
+        "entries_after": pre.chain.entries + 1, "head_hash_before": pre.chain.head_hash,
+        "head_hash_after": head_after, "migrate_audit_id": migrate_id,
+    }
+
+
 ACTOR_FLAG = FlagSpec("actor")
 
 COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
@@ -3194,6 +3585,16 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
         "backup", None,
         {"--out": FlagSpec("out", parse_text, required=True)},
         False, "crm backup --out <path>", handle_backup,
+    ),
+    ("migrate",): CommandSpec(
+        "migrate", None,
+        {
+            "--yes": FlagSpec("yes", required=True, takes_value=False),
+            "--backup-out": FlagSpec("backup_out", parse_text, required=True),
+            "--anchor-file": FlagSpec("anchor_file", parse_text),
+            "--actor": ACTOR_FLAG,
+        },
+        True, "crm migrate --yes --backup-out <path> [--anchor-file <path>] [--actor <name>]", handle_migrate,
     ),
 }
 

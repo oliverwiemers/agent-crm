@@ -4095,6 +4095,7 @@ class CrmCliTest(unittest.TestCase):
             ("audit",): [["audit"]],
             ("verify-audit",): [["verify-audit"], ["verify-audit", "--anchor-file", str(out_anchor), "--anchor-new"]],
             ("backup",): [["backup", "--out", str(out_backup)]],
+            ("migrate",): [["migrate", "--yes", "--backup-out", str(out_backup), "--actor", "ops"]],
         }
         self.assertEqual(
             set(cmd_invocations.keys()),
@@ -7346,7 +7347,8 @@ class AuditWritePathTest(unittest.TestCase):
         self.assertIn("'migrate'", stmt)
 
     def test_only_allowed_functions_write_audited_tables(self) -> None:
-        """Source scan: data DML only in DataStatement(...) or insert_seed_rows; audit INSERT only in _append_audit."""
+        """Source scan: data DML only in DataStatement(...) or insert_seed_rows; audit INSERT only in _append_audit
+        (and in _rebuild_audit_entries, which copies the existing rows into the rebuilt table during crm migrate)."""
         import ast
 
         source = CRM_BIN.read_text(encoding="utf-8")
@@ -7357,7 +7359,11 @@ class AuditWritePathTest(unittest.TestCase):
             re.IGNORECASE,
         )
         dynamic_dml = re.compile(r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+$", re.IGNORECASE)
-        allowed = {"insert_seed_rows": {"contacts", "notes", "followups", "tiers"}, "_append_audit": {"audit_entries"}}
+        allowed = {
+            "insert_seed_rows": {"contacts", "notes", "followups", "tiers"},
+            "_append_audit": {"audit_entries"},
+            "_rebuild_audit_entries": {"audit_entries"},
+        }
         offenders = []
 
         def visit(node, func, in_data_statement):
@@ -7394,7 +7400,7 @@ class AuditWritePathTest(unittest.TestCase):
             if isinstance(n, ast.FunctionDef)
             and any(isinstance(c, ast.Call) and getattr(c.func, "id", None) == "_append_audit" for c in ast.walk(n))
         }
-        self.assertEqual(callers, {"audited_write", "handle_reset"})
+        self.assertEqual(callers, {"audited_write", "handle_reset", "_apply_migration"})
 
     def test_handlers_append_audit_before_data(self) -> None:
         """audited_write appends the licence first; the data statement runs second."""
@@ -7573,6 +7579,635 @@ class AuditCanonicalChangesTest(unittest.TestCase):
             [(b.id, b.reason) for b in result.breaks], [(2, "noncanonical_changes"), (3, "noncanonical_changes")],
         )
         self.assertEqual(result.redacted, 1)
+
+
+# --- crm migrate (audit hardening P2): schema v3/v4 -> v5 in place ------------------------------------
+
+FIXTURES_DIR = REPO_ROOT / "tests" / "fixtures"
+MIGRATE_FIXTURES = (("v3", "demo"), ("v3", "real"), ("v4", "demo"), ("v4", "real"))
+
+
+def _cli(args, db_path: str, env_extra: dict | None = None, crm_bin: Path = CRM_BIN):
+    env = os.environ.copy()
+    for key in ("AGENT_CRM_DB", "AGENT_CRM_ACTOR", "AGENT_CRM_EXPECT_MODE"):
+        env.pop(key, None)
+    env["AGENT_CRM_DB"] = db_path
+    for key, value in (env_extra or {}).items():
+        if value is None:
+            env.pop(key, None)
+        else:
+            env[key] = value
+    proc = subprocess.run([sys.executable, str(crm_bin), *args], capture_output=True, text=True, env=env, cwd=str(REPO_ROOT))
+    return proc.returncode, json.loads(proc.stdout)
+
+
+def _audit_rows(db_path: str):
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    conn.text_factory = bytes
+    try:
+        cols = ["id", "actor", "action", "entity_type", "entity_id", "changes", "created_at", "changes_hash", "prev_hash", "hash"]
+        select = ", ".join(cols + [f"typeof({c})" for c in cols])
+        return conn.execute(f"SELECT {select} FROM audit_entries ORDER BY id").fetchall()
+    finally:
+        conn.close()
+
+
+def _schema_objects(db_path: str):
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        return {
+            (r[0], r[1]): r[2]
+            for r in conn.execute("SELECT type, name, sql FROM sqlite_master WHERE substr(name,1,7) <> 'sqlite_'")
+        }
+    finally:
+        conn.close()
+
+
+def _data_rows(db_path: str):
+    conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+        out = {}
+        for table in ("contacts", "notes", "followups", "tiers"):
+            if table not in tables:
+                out[table] = []
+                continue
+            cols = [r[1] for r in conn.execute(f"PRAGMA table_info({table})") if r[1] != "tier_id"]
+            out[table] = conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY id").fetchall()
+        return out
+    finally:
+        conn.close()
+
+
+class MigrateCommandTest(unittest.TestCase):
+    """`crm migrate` on v3/v4 fixtures built from git history by tests/make_fixtures.py."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.root = Path(os.path.realpath(self.tmpdir.name))
+        self.out_dir = self.root / "out"
+        self.out_dir.mkdir()
+        self._n = 0
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def fixture(self, version: str, mode: str) -> str:
+        self._n += 1
+        d = self.root / f"{version}-{mode}-{self._n}"
+        d.mkdir()
+        dst = d / "crm.db"
+        shutil.copyfile(FIXTURES_DIR / f"{version}-{mode}.db", dst)
+        os.chmod(dst, 0o600)
+        return str(dst)
+
+    def migrate(self, db_path: str, backup: str | None = "auto", *extra: str, env_extra: dict | None = None):
+        args = ["migrate", "--yes"]
+        if backup == "auto":
+            self._n += 1
+            backup = str(self.out_dir / f"backup-{self._n}.db")
+        if backup is not None:
+            args += ["--backup-out", backup]
+        args += ["--actor", "migrator", *extra]
+        return _cli(args, db_path, env_extra)
+
+    def assert_unchanged(self, db_path: str, before: bytes) -> None:
+        self.assertEqual(Path(db_path).read_bytes(), before)
+        for suffix in ("-journal", "-wal"):
+            side = db_path + suffix
+            self.assertFalse(os.path.exists(side) and os.path.getsize(side) > 0, side)
+
+    def test_every_fixture_migrates_to_current_v5(self) -> None:
+        for version, mode in MIGRATE_FIXTURES:
+            with self.subTest(fixture=f"{version}-{mode}"):
+                db = self.fixture(version, mode)
+                rows_before = _audit_rows(db)
+                data_before = _data_rows(db)
+                _, st0 = _cli(["status"], db)
+                self.assertEqual((st0["data"]["kind"], st0["data"]["schema_version"]), ("older", int(version[1])))
+                _, va0 = _cli(["verify-audit"], db)
+                backup = str(self.out_dir / f"{version}-{mode}.bak")
+                rc, res = self.migrate(db, backup)
+                self.assertEqual(rc, 0, res)
+                data = res["data"]
+                n = len(rows_before)
+                self.assertEqual(res["mode"], mode)
+                self.assertEqual(
+                    {k: data[k] for k in ("from_version", "to_version", "migrated", "backup", "entries_before", "entries_after", "head_hash_before", "migrate_audit_id")},
+                    {"from_version": int(version[1]), "to_version": 5, "migrated": True, "backup": backup,
+                     "entries_before": n, "entries_after": n + 1, "head_hash_before": va0["data"]["head_hash"], "migrate_audit_id": n + 1},
+                )
+                _, st = _cli(["status"], db)
+                self.assertEqual((st["data"]["kind"], st["data"]["schema_version"], st["data"]["db_id"]), ("current", 5, st0["data"]["db_id"]))
+                self.assertEqual(st["data"]["head_hash"], data["head_hash_after"])
+                rows_after = _audit_rows(db)
+                self.assertEqual(rows_after[:n], rows_before, "every pre-migration audit row must be copied byte for byte")
+                last = rows_after[-1]
+                self.assertEqual((last[1], last[2], last[3], last[4]), (b"migrator", b"migrate", b"database", None))
+                self.assertEqual(json.loads(last[5]), {"from_version": int(version[1]), "to_version": 5})
+                self.assertEqual(_data_rows(db), data_before)
+                conn = sqlite3.connect(db)
+                self.assertEqual(conn.execute("SELECT COUNT(*) FROM contacts WHERE tier_id IS NOT NULL").fetchone()[0] > 0, version == "v4")
+                conn.close()
+                rc, va = _cli(["verify-audit"], db)
+                self.assertEqual(rc, 0, va)
+                self.assertEqual((va["data"]["entries"], va["data"]["bad_count"]), (n + 1, 0))
+                if mode == "real":
+                    rows = sum(len(v) for v in data_before.values())
+                    self.assertEqual(va["data"]["reconcile"], {"status": "ok", "checked": rows, "unverifiable": 0, "problems": []})
+                else:
+                    self.assertEqual(va["data"]["reconcile"]["status"], "skipped")
+                # The backup is the unchanged pre-migration file, read-only.
+                self.assertEqual(stat.S_IMODE(os.stat(backup).st_mode), 0o400)
+                _, bst = _cli(["status"], backup)
+                self.assertEqual((bst["data"]["kind"], bst["data"]["schema_version"]), ("older", int(version[1])))
+                self.assertEqual(_audit_rows(backup), rows_before)
+                self.assertEqual(_data_rows(backup), data_before)
+
+    def test_migrated_schema_equals_fresh_v5(self) -> None:
+        fresh = str(self.root / "fresh" / "crm.db")
+        rc, res = _cli(["init", "--mode", "real"], fresh)
+        self.assertEqual(rc, 0, res)
+        fresh_objects = _schema_objects(fresh)
+        for version, mode in MIGRATE_FIXTURES:
+            with self.subTest(fixture=f"{version}-{mode}"):
+                db = self.fixture(version, mode)
+                rc, res = self.migrate(db)
+                self.assertEqual(rc, 0, res)
+                objects = _schema_objects(db)
+                self.assertEqual(set(objects), set(fresh_objects))
+                for key, sql in objects.items():
+                    self.assertEqual(self.crm.normalize_sql(sql), self.crm.normalize_sql(fresh_objects[key]), key)
+                    if version == "v3" and key == ("table", "contacts"):
+                        # ALTER TABLE ... ADD COLUMN splices the column in; only whitespace differs.
+                        self.assertNotEqual(sql, fresh_objects[key])
+                    else:
+                        self.assertEqual(sql, fresh_objects[key], key)
+
+    def test_already_current_is_a_no_op(self) -> None:
+        db = self.fixture("v4", "real")
+        rc, first = self.migrate(db)
+        self.assertEqual(rc, 0, first)
+        before = Path(db).read_bytes()
+        backup = self.out_dir / "never-written.db"
+        rc, res = self.migrate(db, str(backup))
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(res["data"], {
+            "db_path": db, "from_version": 5, "to_version": 5, "migrated": False, "backup": None,
+            "entries_before": first["data"]["entries_after"], "entries_after": first["data"]["entries_after"],
+            "head_hash_before": first["data"]["head_hash_after"], "head_hash_after": first["data"]["head_hash_after"],
+            "migrate_audit_id": None,
+        })
+        self.assertFalse(backup.exists())
+        self.assert_unchanged(db, before)
+        fresh = str(self.root / "fresh-demo.db")
+        _cli(["init"], fresh)
+        rc, res = self.migrate(fresh)
+        self.assertEqual((rc, res["data"]["migrated"], res["data"]["from_version"]), (0, False, 5))
+
+    def test_writes_work_and_triggers_are_active_after_migration(self) -> None:
+        for version in ("v3", "v4"):
+            with self.subTest(version=version):
+                db = self.fixture(version, "real")
+                self.assertEqual(self.migrate(db)[0], 0)
+                rc, res = _cli(["tier", "add", "--name", "after", "--cadence-days", "5", "--actor", "ops"], db)
+                self.assertEqual(rc, 0, res)
+                rc, res = _cli(["contact", "add", "--kind", "person", "--name", "After Migrate", "--actor", "ops"], db)
+                self.assertEqual(rc, 0, res)
+                cid = res["data"]["contact"]["id"]
+                rc, res = _cli(["contact", "tier", str(cid), "--tier", "after", "--actor", "ops"], db)
+                self.assertEqual(rc, 0, res)
+                rc, res = _cli(["verify-audit"], db)
+                self.assertEqual((rc, res["data"]["reconcile"]["status"]), (0, "ok"), res)
+                bare = sqlite3.connect(db)
+                try:
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "contacts insert requires its audit entry"):
+                        bare.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Ghost', 'x')", (cid + 1,))
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "notes are append-only"):
+                        bare.execute("UPDATE notes SET body = 'x'")
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "audit_entries is append-only"):
+                        bare.execute("DELETE FROM audit_entries")
+                    with self.assertRaisesRegex(sqlite3.DatabaseError, "crm_meta cannot be deleted"):
+                        bare.execute("DELETE FROM crm_meta")
+                finally:
+                    bare.close()
+
+    def _tamper(self, db: str, sql: str, params=(), drop=("audit_entries_no_update",)) -> None:
+        conn = sqlite3.connect(db, isolation_level=None)
+        conn.execute("BEGIN IMMEDIATE")
+        saved = [conn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (n,)).fetchone()[0] for n in drop]
+        for n in drop:
+            conn.execute(f"DROP TRIGGER {n}")
+        conn.execute(sql, params)
+        for s in saved:
+            conn.execute(s)
+        conn.execute("COMMIT")
+        conn.close()
+
+    def test_refuses_a_broken_chain(self) -> None:
+        for version, mode in MIGRATE_FIXTURES:
+            with self.subTest(fixture=f"{version}-{mode}"):
+                db = self.fixture(version, mode)
+                self._tamper(db, "UPDATE audit_entries SET actor = 'rewritten' WHERE id = 2")
+                before = Path(db).read_bytes()
+                backup = self.out_dir / f"broken-{version}-{mode}.db"
+                rc, res = self.migrate(db, str(backup))
+                self.assertEqual((rc, res["error"]["code"]), (1, "audit_broken"), res)
+                self.assertEqual(res["error"]["details"]["reason"], "hash_mismatch")
+                self.assertEqual(res["error"]["details"]["first_bad_id"], 2)
+                self.assertIn("Refusing to migrate", res["error"]["message"])
+                self.assertFalse(backup.exists())
+                self.assert_unchanged(db, before)
+
+    def test_anchor_file_is_checked_read_only(self) -> None:
+        db = self.fixture("v4", "real")
+        anchor = self.out_dir / "anchor.txt"
+        rc, res = _cli(["verify-audit", "--anchor-file", str(anchor), "--anchor-new"], db)
+        self.assertEqual(rc, 0, res)
+        good = anchor.read_bytes()
+        db_id = good.decode().split(":")[0]
+        bad_cases = {
+            "anchor_mismatch": f"{db_id}:3:{'0' * 64}:0:0\n",
+            "anchor_beyond_tail": f"{db_id}:99:{'0' * 64}:0:0\n",
+            "anchor_malformed": "not an anchor line\n",
+        }
+        for reason, text in bad_cases.items():
+            with self.subTest(reason=reason):
+                bad = self.out_dir / f"{reason}.txt"
+                bad.write_text(good.decode() + text, encoding="utf-8")
+                bad_bytes = bad.read_bytes()
+                before = Path(db).read_bytes()
+                backup = self.out_dir / f"anchor-{reason}.db"
+                rc, res = self.migrate(db, str(backup), "--anchor-file", str(bad))
+                self.assertEqual((rc, res["error"]["code"]), (1, "audit_broken"), res)
+                self.assertEqual(res["error"]["details"]["reason"], reason)
+                self.assertIn("Refusing to migrate", res["error"]["message"])
+                self.assertFalse(backup.exists())
+                self.assert_unchanged(db, before)
+                self.assertEqual(bad.read_bytes(), bad_bytes)
+        other = self.out_dir / "other-db.txt"
+        other.write_text(f"{'f' * 32}:0:{'0' * 64}:0:0\n", encoding="utf-8")
+        rc, res = self.migrate(db, "auto", "--anchor-file", str(other))
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        rc, res = self.migrate(db, "auto", "--anchor-file", str(self.out_dir / "missing.txt"))
+        self.assertEqual((rc, res["error"]["code"]), (2, "invalid_args"), res)
+        rc, res = self.migrate(db, "auto", "--anchor-file", str(REPO_ROOT / "README.md"))
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        # A truncated chain (an older copy put back) passes verify_chain alone; the anchor catches it.
+        self._tamper(db, "DELETE FROM audit_entries WHERE id = (SELECT MAX(id) FROM audit_entries)", drop=("audit_entries_no_delete",))
+        rc, res = self.migrate(db, "auto", "--anchor-file", str(anchor))
+        self.assertEqual((rc, res["error"]["details"]["reason"]), (1, "anchor_beyond_tail"), res)
+        # The good anchor passes and is not appended to.
+        db2 = self.fixture("v4", "real")
+        rc, res = self.migrate(db2, "auto", "--anchor-file", str(anchor))
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(anchor.read_bytes(), good)
+
+    def test_anchor_taken_before_migration_still_verifies(self) -> None:
+        for version, mode in MIGRATE_FIXTURES:
+            with self.subTest(fixture=f"{version}-{mode}"):
+                db = self.fixture(version, mode)
+                anchor = self.out_dir / f"still-{version}-{mode}.txt"
+                rc, va = _cli(["verify-audit", "--anchor-file", str(anchor), "--anchor-new"], db)
+                self.assertEqual(rc, 0, va)
+                self.assertEqual(self.migrate(db, "auto", "--anchor-file", str(anchor))[0], 0)
+                rc, res = _cli(["verify-audit", "--anchor-file", str(anchor)], db)
+                self.assertEqual(rc, 0, res)
+                lines = anchor.read_text(encoding="utf-8").splitlines()
+                self.assertEqual(len(lines), 2)
+                self.assertEqual(int(lines[1].split(":")[1]), va["data"]["entries"] + 1)
+
+    def test_real_reconcile_mismatch_refuses_demo_skips(self) -> None:
+        for version in ("v3", "v4"):
+            for mode in ("real", "demo"):
+                with self.subTest(fixture=f"{version}-{mode}"):
+                    db = self.fixture(version, mode)
+                    conn = sqlite3.connect(db)
+                    ghost = conn.execute("SELECT MAX(id) + 1 FROM contacts").fetchone()[0]
+                    conn.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Ghost', '2026-01-01T00:00:00Z')", (ghost,))
+                    conn.execute("UPDATE notes SET body = 'edited' WHERE id = 1")
+                    conn.commit()
+                    conn.close()
+                    before = Path(db).read_bytes()
+                    backup = self.out_dir / f"reconcile-{version}-{mode}.db"
+                    rc, res = self.migrate(db, str(backup))
+                    if mode == "demo":
+                        self.assertEqual(rc, 0, res)
+                        continue
+                    self.assertEqual((rc, res["error"]["code"]), (1, "audit_broken"), res)
+                    det = res["error"]["details"]
+                    self.assertEqual(det["reason"], "reconcile_mismatch")
+                    self.assertEqual(det["problems"], [
+                        {"table": "contacts", "id": ghost, "kind": "unaudited_row"},
+                        {"table": "notes", "id": 1, "kind": "fields_differ"},
+                    ])
+                    self.assertIn("Refusing to migrate", res["error"]["message"])
+                    self.assertFalse(backup.exists())
+                    self.assert_unchanged(db, before)
+
+    def test_backup_out_and_yes_are_required(self) -> None:
+        db = self.fixture("v4", "real")
+        before = Path(db).read_bytes()
+        rc, res = self.migrate(db, None)
+        self.assertEqual((rc, res["error"]["code"]), (2, "invalid_args"), res)
+        self.assertIn("--backup-out", res["error"]["message"])
+        rc, res = _cli(["migrate", "--backup-out", str(self.out_dir / "x.db"), "--actor", "ops"], db)
+        self.assertEqual((rc, res["error"]["code"]), (2, "invalid_args"), res)
+        rc, res = _cli(["migrate", "--yes", "--backup-out", str(self.out_dir / "x.db")], db)
+        self.assertEqual((rc, res["error"]["code"]), (2, "missing_actor"), res)
+        existing = self.out_dir / "exists.db"
+        existing.write_bytes(b"keep")
+        rc, res = self.migrate(db, str(existing))
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        self.assertEqual(existing.read_bytes(), b"keep")
+        rc, res = self.migrate(db, str(Path(db).parent / "same-dir.db"))
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        rc, res = self.migrate(db, db)
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        in_repo = REPO_ROOT / "migrate-backup-in-repo.db"
+        rc, res = self.migrate(db, str(in_repo))
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        self.assertFalse(in_repo.exists())
+        (self.out_dir / "side.db-journal").write_bytes(b"")
+        rc, res = self.migrate(db, str(self.out_dir / "side.db"))
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        rc, res = self.migrate(db, str(self.out_dir / "no-such-dir" / "b.db"))
+        self.assertEqual((rc, res["error"]["code"]), (1, "db_error"), res)
+        self.assert_unchanged(db, before)
+        _, st = _cli(["status"], db)
+        self.assertEqual(st["data"]["schema_version"], 4)
+
+    def test_guards_mode_and_path(self) -> None:
+        db = self.fixture("v4", "real")
+        before = Path(db).read_bytes()
+        rc, res = self.migrate(db, env_extra={"AGENT_CRM_EXPECT_MODE": "demo"})
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        rc, res = self.migrate(os.path.relpath(db, str(REPO_ROOT)))
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        link = str(Path(db).parent / "hardlink.db")
+        os.link(db, link)
+        rc, res = self.migrate(db)
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        os.unlink(link)
+        self.assert_unchanged(db, before)
+        demo = self.fixture("v3", "demo")
+        rc, res = self.migrate(demo, env_extra={"AGENT_CRM_EXPECT_MODE": "real"})
+        self.assertEqual((rc, res["error"]["code"]), (1, "refused"), res)
+        rc, res = self.migrate(str(self.root / "absent.db"))
+        self.assertEqual((rc, res["error"]["code"]), (1, "db_error"), res)
+        self.assertFalse((self.root / "absent.db").exists())
+        foreign = self.root / "foreign.db"
+        conn = sqlite3.connect(str(foreign))
+        conn.execute("CREATE TABLE t (x)")
+        conn.commit()
+        conn.close()
+        rc, res = self.migrate(str(foreign))
+        self.assertEqual((rc, res["error"]["code"]), (1, "db_error"), res)
+
+    def test_v2_cannot_be_migrated(self) -> None:
+        for mode in ("demo", "real"):
+            with self.subTest(mode=mode):
+                db = self.fixture("v3", mode)
+                conn = sqlite3.connect(db, isolation_level=None)
+                conn.execute("BEGIN")
+                for name in ("audit_entries_no_update", "audit_entries_no_delete", "audit_entries_append_only"):
+                    conn.execute(f"DROP TRIGGER {name}")
+                conn.execute("DROP TABLE audit_entries")
+                conn.execute(
+                    "CREATE TABLE audit_entries (id INTEGER PRIMARY KEY, actor TEXT NOT NULL, action TEXT NOT NULL, "
+                    "entity_type TEXT NOT NULL, entity_id INTEGER, changes TEXT NOT NULL, created_at TEXT NOT NULL)"
+                )
+                conn.execute("COMMIT")
+                conn.close()
+                self._set_meta_version_2(db)
+                _, st = _cli(["status"], db)
+                self.assertEqual((st["data"]["kind"], st["data"]["schema_version"]), ("older", 2), st)
+                rc, res = self.migrate(db)
+                self.assertEqual((rc, res["error"]["code"]), (1, "db_error"), res)
+                self.assertIn("cannot be migrated", res["error"]["message"])
+
+    def _set_meta_version_2(self, db: str) -> None:
+        """Rebuild crm_meta in the v2 shape (no genesis_hash) with schema_version 2, as a v2 file has it."""
+        conn = sqlite3.connect(db, isolation_level=None)
+        conn.execute("BEGIN")
+        triggers = [r[0] for r in conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'crm_meta'")]
+        for name in ("crm_meta_no_second_insert", "crm_meta_immutable", "crm_meta_no_delete"):
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute(
+            "CREATE TABLE crm_meta_v2 (id INTEGER PRIMARY KEY CHECK (id = 1), schema_version INTEGER NOT NULL, "
+            "mode TEXT NOT NULL, db_id TEXT NOT NULL, created_at TEXT NOT NULL)"
+        )
+        conn.execute("INSERT INTO crm_meta_v2 SELECT id, 2, mode, db_id, created_at FROM crm_meta")
+        conn.execute("DROP TABLE crm_meta")
+        conn.execute("ALTER TABLE crm_meta_v2 RENAME TO crm_meta")
+        for sql in triggers:
+            conn.execute(sql.replace("\n        OR NEW.genesis_hash IS NOT OLD.genesis_hash", ""))
+        conn.execute("COMMIT")
+        conn.close()
+
+    def test_neutered_crm_meta_trigger_is_rebuilt(self) -> None:
+        db = self.fixture("v4", "real")
+        conn = sqlite3.connect(db)
+        conn.execute("DROP TRIGGER crm_meta_no_delete")
+        conn.execute("CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT 1; END")
+        conn.commit()
+        conn.close()
+        rc, res = self.migrate(db)
+        self.assertEqual(rc, 0, res)
+        self.assertEqual(_schema_objects(db)[("trigger", "crm_meta_no_delete")], self.crm.SHIPPED_SQL_BY_NAME["crm_meta_no_delete"])
+
+    def test_wal_mode_file_migrates(self) -> None:
+        db = self.fixture("v4", "demo")
+        conn = sqlite3.connect(db)
+        conn.execute("PRAGMA journal_mode=WAL")
+        conn.close()
+        rc, res = self.migrate(db)
+        self.assertEqual(rc, 0, res)
+        _, bst = _cli(["status"], res["data"]["backup"])
+        self.assertEqual((bst["data"]["kind"], bst["data"]["schema_version"]), ("older", 4))
+
+    # In-process: fault injection, and the write lock held across backup and DDL.
+
+    def run_inprocess(self, db: str, argv):
+        import contextlib
+        import io
+        out = io.StringIO()
+        env = {k: v for k, v in os.environ.items() if k not in ("AGENT_CRM_EXPECT_MODE", "AGENT_CRM_ACTOR")}
+        env["AGENT_CRM_DB"] = db
+        with mock.patch.dict(os.environ, env, clear=True):
+            with contextlib.redirect_stdout(out):
+                rc = self.crm.main(argv)
+        return rc, json.loads(out.getvalue())
+
+    def test_backup_is_taken_while_the_write_lock_is_held(self) -> None:
+        db = self.fixture("v4", "real")
+        backup = self.out_dir / "locked.db"
+        seen = {}
+        real_apply = self.crm._apply_migration
+
+        def probe(conn, actor, info):
+            seen["backup_exists"] = backup.exists()
+            other = sqlite3.connect(db, timeout=0, isolation_level=None)
+            try:
+                other.execute("BEGIN IMMEDIATE")
+                seen["other_writer"] = "got the lock"
+            except sqlite3.OperationalError as exc:
+                seen["other_writer"] = str(exc)
+            finally:
+                other.close()
+            return real_apply(conn, actor, info)
+
+        with mock.patch.object(self.crm, "_apply_migration", probe):
+            rc, res = self.run_inprocess(db, ["migrate", "--yes", "--backup-out", str(backup), "--actor", "ops"])
+        self.assertEqual(rc, 0, res)
+        self.assertTrue(seen["backup_exists"])
+        self.assertIn("locked", seen["other_writer"])
+
+    def test_backup_failure_aborts_with_nothing_changed(self) -> None:
+        db = self.fixture("v4", "real")
+        before = Path(db).read_bytes()
+        backup = self.out_dir / "fail.db"
+        real_uri = self.crm.connect_sqlite_uri
+
+        class BrokenBackup:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def backup(self, *a, **k):
+                raise sqlite3.OperationalError("injected backup failure")
+
+            def __getattr__(self, name):
+                return getattr(self.inner, name)
+
+        def fake_uri(path, mode, *, immutable=False):
+            conn = real_uri(path, mode, immutable=immutable)
+            return BrokenBackup(conn) if path == db and mode == "ro" else conn
+
+        with mock.patch.object(self.crm, "connect_sqlite_uri", fake_uri):
+            rc, res = self.run_inprocess(db, ["migrate", "--yes", "--backup-out", str(backup), "--actor", "ops"])
+        self.assertEqual((rc, res["error"]["code"]), (1, "db_error"), res)
+        self.assertFalse(backup.exists())
+        self.assert_unchanged(db, before)
+        # A backup that does not match the source (here: its notes differ) is refused too.
+        real_snapshot = self.crm._snapshot_data_rows
+        calls = []
+
+        def skewed(conn, version):
+            rows = real_snapshot(conn, version)
+            calls.append(1)
+            return {**rows, "notes": ()} if len(calls) == 2 else rows
+
+        with mock.patch.object(self.crm, "_snapshot_data_rows", skewed):
+            rc, res = self.run_inprocess(db, ["migrate", "--yes", "--backup-out", str(backup), "--actor", "ops"])
+        det = res["error"].get("details") or {}
+        self.assertEqual((rc, det.get("reason"), det.get("failed_checks")), (1, "backup_unverified", ["data_rows"]), res)
+        self.assertFalse(backup.exists())
+        self.assert_unchanged(db, before)
+
+    def test_failed_post_check_rolls_back(self) -> None:
+        crm = self.crm
+        real_rebuild = crm._rebuild_audit_entries
+        real_meta = crm._rebuild_crm_meta_triggers
+
+        def rewrite_head(conn):
+            # A consistent rewrite of the old head: the chain still verifies and the count is unchanged.
+            real_rebuild(conn)
+            head = conn.execute(
+                "SELECT id, actor, action, entity_type, entity_id, changes_hash, created_at, prev_hash "
+                "FROM audit_entries ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            row = crm.AuditRow(id=head[0], actor="rewritten", action=head[2], entity_type=head[3], entity_id=head[4], changes_hash=head[5], created_at=head[6])
+            conn.execute("DROP TRIGGER audit_entries_no_update")
+            conn.execute("UPDATE audit_entries SET actor = 'rewritten', hash = ? WHERE id = ?", (crm.audit_hash(head[7], row), head[0]))
+            conn.execute(crm.SHIPPED_SQL_BY_NAME["audit_entries_no_update"])
+
+        def neuter_meta(conn):
+            real_meta(conn)
+            conn.execute("DROP TRIGGER crm_meta_no_delete")
+            conn.execute("CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT 1; END")
+
+        def drop_a_note(conn):
+            real_rebuild(conn)
+            conn.execute("DELETE FROM notes WHERE id = (SELECT MAX(id) FROM notes)")
+
+        def explode(conn):
+            real_rebuild(conn)
+            raise sqlite3.OperationalError("injected failure after the audit copy")
+
+        cases = (
+            ("_rebuild_audit_entries", rewrite_head, ["audit_copy"]),
+            ("_rebuild_crm_meta_triggers", neuter_meta, ["classify"]),
+            ("_rebuild_audit_entries", drop_a_note, ["data_rows", "reconcile"]),
+            ("_rebuild_audit_entries", explode, None),
+        )
+        for i, (name, fault, failed) in enumerate(cases):
+            with self.subTest(fault=fault.__name__):
+                db = self.fixture("v4", "real")
+                before = Path(db).read_bytes()
+                backup = self.out_dir / f"rollback-{i}.db"
+                with mock.patch.object(crm, name, fault):
+                    rc, res = self.run_inprocess(db, ["migrate", "--yes", "--backup-out", str(backup), "--actor", "ops"])
+                self.assertEqual((rc, res["error"]["code"]), (1, "db_error"), res)
+                if failed is not None:
+                    self.assertEqual(res["error"]["details"], {"reason": "post_check_failed", "failed_checks": failed})
+                self.assertFalse(backup.exists(), "the backup is removed when the migration rolls back")
+                self.assert_unchanged(db, before)
+                _, st = _cli(["status"], db)
+                self.assertEqual((st["data"]["kind"], st["data"]["schema_version"]), ("older", 4))
+
+
+class MigrateHelpersTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def test_normalize_sql_accepts_the_add_column_splice(self) -> None:
+        spliced = "CREATE TABLE t (\n    id INTEGER,\n    a TEXT NOT NULL\n    , b INTEGER REFERENCES u(id))"
+        fresh = "CREATE TABLE t (\n    id INTEGER,\n    a TEXT NOT NULL,\n    b INTEGER REFERENCES u(id)\n)"
+        self.assertEqual(self.crm.normalize_sql(spliced), self.crm.normalize_sql(fresh))
+        self.assertNotEqual(self.crm.normalize_sql("CHECK (a IN ('x', 'y'))"), self.crm.normalize_sql("CHECK (a IN ('x', 'z'))"))
+        self.assertNotEqual(self.crm.normalize_sql("NEW.a IS NOT OLD.a"), self.crm.normalize_sql("NEW.a IS OLD.a"))
+        forms = [self.crm.normalize_sql(s) for s in self.crm.SHIPPED_SQL_BY_NAME.values()]
+        self.assertEqual(len(set(forms)), len(forms))
+
+    def test_fold_audit_accepts_v3_contact_add_and_ignores_migrate(self) -> None:
+        crm = self.crm
+
+        def raw(i, action, etype, eid, changes):
+            return crm.RawAuditRow(i, "a", action, etype, eid, json.dumps(changes), "t", "h", "p", "h")
+
+        legacy = {"id": 1, "kind": "person", "name": "A", "email": None, "created_at": "t"}
+        state, problems = crm.fold_audit([
+            raw(1, "contact.add", "contact", 1, legacy),
+            raw(2, "migrate", "database", None, {"from_version": 3, "to_version": 5}),
+        ])
+        self.assertEqual(problems, [])
+        self.assertEqual(state["contacts"][1], {**legacy, "tier_id": None})
+        _, problems = crm.fold_audit([raw(1, "migrate", "database", 7, {})])
+        self.assertEqual([p.kind for p in problems], ["invalid_entry"])
+        _, problems = crm.fold_audit([raw(1, "contact.add", "contact", 1, {**legacy, "extra": 1})])
+        self.assertEqual([p.kind for p in problems], ["invalid_entry"])
+
+
+class MigrateFixturesTest(unittest.TestCase):
+    def test_fixtures_regenerate_from_git_history(self) -> None:
+        sys.path.insert(0, str(REPO_ROOT / "tests"))
+        try:
+            import make_fixtures
+        finally:
+            sys.path.remove(str(REPO_ROOT / "tests"))
+        if not make_fixtures.history_available():
+            self.skipTest("fixture source commits are not in this checkout's git history (shallow clone)")
+        with tempfile.TemporaryDirectory() as tmp:
+            written = make_fixtures.build_all(Path(tmp))
+            self.assertEqual(sorted(p.name for p in written), sorted(p.name for p in FIXTURES_DIR.glob("*.db")))
+            for path in written:
+                with self.subTest(fixture=path.name):
+                    self.assertEqual(make_fixtures.logical_dump(path), make_fixtures.logical_dump(FIXTURES_DIR / path.name))
 
 
 if __name__ == "__main__":

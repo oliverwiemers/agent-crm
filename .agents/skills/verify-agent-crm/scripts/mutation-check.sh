@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1369,6 +1370,106 @@ def mut_backup_refuses_older(src: str) -> str:
     )
 
 
+# --- Audit hardening P2 mutants (crm migrate) ---
+# Dropping the ORDER BY alone is equivalent (SQLite scans an INTEGER PRIMARY KEY table in id order),
+# so the out-of-order mutant copies newest first; the live append-only trigger must refuse it.
+
+def mut_migrate_copy_out_of_order(src: str) -> str:
+    return replace_once(
+        src,
+        'SELECT {cols} FROM {MIGRATE_OLD_AUDIT_TABLE} ORDER BY id")',
+        'SELECT {cols} FROM {MIGRATE_OLD_AUDIT_TABLE} ORDER BY id DESC")',
+    )
+
+
+def mut_migrate_skips_head_check(src: str) -> str:
+    return replace_once(
+        src,
+        '    if rows[:n] != pre.audit_rows:\n        failed.append("audit_copy")',
+        '    if False:\n        failed.append("audit_copy")',
+    )
+
+
+def mut_migrate_skips_crm_meta_rebuild(src: str) -> str:
+    return replace_once(
+        src,
+        "    _rebuild_audit_entries(conn)\n    _rebuild_crm_meta_triggers(conn)\n",
+        "    _rebuild_audit_entries(conn)\n",
+    )
+
+
+def mut_migrate_skips_backup(src: str) -> str:
+    return replace_once(
+        src,
+        "        backup_key = _backup_while_locked(target, info, out_path, pre, held_fd)",
+        "        backup_key = None",
+    )
+
+
+def mut_migrate_keeps_schema_version(src: str) -> str:
+    return replace_once(
+        src,
+        '    conn.execute("UPDATE crm_meta SET schema_version = ? WHERE id = 1", (SCHEMA_VERSION,))',
+        '    conn.execute("UPDATE crm_meta SET schema_version = ? WHERE id = 1", (info.schema_version,))',
+    )
+
+
+def mut_migrate_skips_anchor_check(src: str) -> str:
+    return replace_once(
+        src,
+        "    if anchor_file is not None:\n        try:\n            # Read-only use",
+        "    if False:\n        try:\n            # Read-only use",
+    )
+
+
+def mut_migrate_skips_chain_check(src: str) -> str:
+    return replace_once(
+        src,
+        '    if not chain.ok:\n        raise CrmError(\n            "audit_broken",\n            f"Refusing to migrate',
+        '    if False:\n        raise CrmError(\n            "audit_broken",\n            f"Refusing to migrate',
+    )
+
+
+def mut_migrate_skips_reconcile_check(src: str) -> str:
+    return replace_once(
+        src,
+        '    if info.mode == "real":\n        sources = V3_RECONCILE_SOURCES',
+        '    if False:\n        sources = V3_RECONCILE_SOURCES',
+    )
+
+
+def mut_migrate_commits_despite_failed_postcheck(src: str) -> str:
+    return replace_once(
+        src,
+        '    if failed:\n        raise CrmError(\n            "db_error",\n            f"Migration post-check failed',
+        '    if False:\n        raise CrmError(\n            "db_error",\n            f"Migration post-check failed',
+    )
+
+
+def mut_migrate_appends_no_entry(src: str) -> str:
+    return replace_once(
+        src,
+        '    return _append_audit(conn, actor, "migrate", "database", None, changes, now_utc())',
+        "    return int(conn.execute(\"SELECT COALESCE(MAX(id), 0) FROM audit_entries\").fetchone()[0])",
+    )
+
+
+def mut_migrate_backup_out_optional(src: str) -> str:
+    return replace_once(
+        src,
+        '"--backup-out": FlagSpec("backup_out", parse_text, required=True),',
+        '"--backup-out": FlagSpec("backup_out", parse_text, required=False),',
+    )
+
+
+def mut_migrate_current_reports_migrated(src: str) -> str:
+    return replace_once(
+        src,
+        '                "migrated": False, "backup": None,',
+        '                "migrated": True, "backup": None,',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 # --- Cadence tier mutants ---
 
@@ -1781,6 +1882,18 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("audit-p1", "demo_reconcile_reported_ok", "audit.reconcile_demo_skipped", mut_demo_reconcile_reported_ok),
     ("audit-p1", "canonical_check_skipped", "audit.noncanonical_changes", mut_canonical_check_skipped),
     ("audit-p1", "backup_refuses_older", "audit.older_db_readonly", mut_backup_refuses_older),
+    ("audit-p2", "migrate_copy_out_of_order", "migrate.v3_to_v5", mut_migrate_copy_out_of_order),
+    ("audit-p2", "migrate_skips_head_check", "migrate.rollback_on_failure", mut_migrate_skips_head_check),
+    ("audit-p2", "migrate_skips_crm_meta_rebuild", "migrate.v4_to_v5", mut_migrate_skips_crm_meta_rebuild),
+    ("audit-p2", "migrate_skips_backup", "migrate.requires_backup", mut_migrate_skips_backup),
+    ("audit-p2", "migrate_keeps_schema_version", "migrate.v3_to_v5", mut_migrate_keeps_schema_version),
+    ("audit-p2", "migrate_skips_anchor_check", "migrate.anchor_checked", mut_migrate_skips_anchor_check),
+    ("audit-p2", "migrate_skips_chain_check", "migrate.refuses_broken_chain", mut_migrate_skips_chain_check),
+    ("audit-p2", "migrate_skips_reconcile_check", "migrate.refuses_reconcile_mismatch", mut_migrate_skips_reconcile_check),
+    ("audit-p2", "migrate_commits_despite_failed_postcheck", "migrate.rollback_on_failure", mut_migrate_commits_despite_failed_postcheck),
+    ("audit-p2", "migrate_appends_no_entry", "migrate.v3_to_v5", mut_migrate_appends_no_entry),
+    ("audit-p2", "migrate_backup_out_optional", "migrate.requires_backup", mut_migrate_backup_out_optional),
+    ("audit-p2", "migrate_current_reports_migrated", "migrate.idempotent", mut_migrate_current_reports_migrated),
 ]
 
 def parse_shard(raw: str) -> Optional[Tuple[int, int]]:
@@ -1815,6 +1928,22 @@ if list_only_raw not in ("", "0", "1"):
     sys.exit(2)
 list_only = list_only_raw == "1"
 
+
+def parse_verify_timeout(raw: str) -> int:
+    """Parse MUTANT_VERIFY_TIMEOUT (seconds, positive integer). Empty/unset means 600."""
+    if raw == "":
+        return 600
+    if not (raw.isascii() and raw.isdigit()) or raw.startswith("0"):
+        print(
+            f"FAIL: invalid MUTANT_VERIFY_TIMEOUT={raw!r}: expected a positive integer number of seconds (e.g. 600)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return int(raw)
+
+
+verify_timeout = parse_verify_timeout(os.environ.get("MUTANT_VERIFY_TIMEOUT", ""))
+
 # Select by index in the fixed MUTANTS order; skipped mutants never enter the run loop,
 # so they cannot be counted as caught, missed, or wrong-step.
 if shard is None:
@@ -1836,16 +1965,32 @@ orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
 orig_demo = (source_dir / "demo.json").read_text(encoding="utf-8")
 
 
+class VerifyTimeout(Exception):
+    pass
+
+
 def run_verify_against(repo_copy: Path, ev_dir: Path) -> Tuple[int, Optional[str], str]:
+    """Run verify-loop.sh against repo_copy. Raises VerifyTimeout after verify_timeout seconds,
+    having killed the whole process group so no verify-loop child keeps running."""
     env = os.environ.copy()
     env["VERIFY_EVIDENCE_DIR"] = str(ev_dir)
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [str(verify_script), str(repo_copy)],
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=120,
+        start_new_session=True,
     )
+    try:
+        proc.communicate(timeout=verify_timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise VerifyTimeout()
     summaries = sorted(ev_dir.glob("run.*/summary.json"))
     if len(summaries) != 1:
         return proc.returncode, None, f"expected 1 per-run summary.json, found {len(summaries)}"
@@ -1866,7 +2011,15 @@ try:
     ctrl_crm.write_text(orig_crm, encoding="utf-8")
     ctrl_crm.chmod(ctrl_crm.stat().st_mode | stat.S_IXUSR)
     (ctrl_repo / "demo.json").write_text(orig_demo, encoding="utf-8")
-    ctrl_rc, ctrl_failed, ctrl_detail = run_verify_against(ctrl_repo, ctrl_ev)
+    try:
+        ctrl_rc, ctrl_failed, ctrl_detail = run_verify_against(ctrl_repo, ctrl_ev)
+    except VerifyTimeout:
+        print(
+            f"[FAIL] control (unmutated) timed out after {verify_timeout}s; "
+            f"raise MUTANT_VERIFY_TIMEOUT (seconds, default 600) if the verify loop is just slow",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if ctrl_rc != 0 or ctrl_failed is not None:
         print(f"[FAIL] control (unmutated) exited {ctrl_rc}: {ctrl_detail}", file=sys.stderr)
         sys.exit(1)
@@ -1874,6 +2027,7 @@ try:
 
     caught = 0
     missed: List[str] = []
+    timed_out: List[str] = []
     wrong_step: List[str] = []
     group_counts: dict[str, List[int]] = {}
 
@@ -1891,7 +2045,13 @@ try:
         m_crm.chmod(m_crm.stat().st_mode | stat.S_IXUSR)
         (m_repo / "demo.json").write_text(orig_demo, encoding="utf-8")
 
-        rc, failed_step, detail = run_verify_against(m_repo, m_ev)
+        try:
+            rc, failed_step, detail = run_verify_against(m_repo, m_ev)
+        except VerifyTimeout:
+            # A mutant that hangs the verify loop is never counted as caught.
+            timed_out.append(name)
+            print(f"[TIMEOUT] ({group}) {name}: verify loop killed after {verify_timeout}s (expected failed_step={expected_step}); not caught")
+            continue
         if rc == 0:
             missed.append(name)
             print(f"[MISSED] ({group}) {name}: exited 0 (expected failed_step={expected_step})")
@@ -1908,9 +2068,11 @@ try:
     print(f"Mutation check summary: {caught}/{len(selected_mutants)} caught on expected step ({breakdown})")
     if missed:
         print(f"Uncaught mutants: {', '.join(missed)}", file=sys.stderr)
+    if timed_out:
+        print(f"Timed out (not caught, MUTANT_VERIFY_TIMEOUT={verify_timeout}s): {', '.join(timed_out)}", file=sys.stderr)
     if wrong_step:
         print(f"Wrong failing step: {', '.join(wrong_step)}", file=sys.stderr)
-    if missed or wrong_step:
+    if missed or timed_out or wrong_step:
         sys.exit(1)
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)

@@ -110,12 +110,18 @@ class CiConfigTest(unittest.TestCase):
             self.fail("CI config validation failed:\n- " + "\n- ".join(problems))
 
 
-def _list_mutants(shard: str | None) -> "subprocess.CompletedProcess[str]":
-    env = {k: v for k, v in os.environ.items() if k not in ("MUTANT_SHARD", "MUTANT_LIST_ONLY")}
+def _list_mutants(shard: str | None, verify_timeout: str | None = None) -> "subprocess.CompletedProcess[str]":
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if k not in ("MUTANT_SHARD", "MUTANT_LIST_ONLY", "MUTANT_VERIFY_TIMEOUT")
+    }
     env["MUTANT_LIST_ONLY"] = "1"
     env["VERIFY_PYTHON"] = sys.executable
     if shard is not None:
         env["MUTANT_SHARD"] = shard
+    if verify_timeout is not None:
+        env["MUTANT_VERIFY_TIMEOUT"] = verify_timeout
     return subprocess.run(
         ["bash", str(MUTATION_CHECK_PATH)],
         env=env,
@@ -154,6 +160,19 @@ class MutantShardTest(unittest.TestCase):
             self.assertEqual(proc.returncode, 2, f"MUTANT_SHARD={raw!r}: {proc.stderr}")
             self.assertIn("invalid MUTANT_SHARD", proc.stderr)
             self.assertEqual(proc.stdout, "")
+
+    def test_invalid_verify_timeout_exits_2(self) -> None:
+        for raw in ("0", "-1", "abc", "1.5", "010", " 5", "5s"):
+            proc = _list_mutants(None, raw)
+            self.assertEqual(proc.returncode, 2, f"MUTANT_VERIFY_TIMEOUT={raw!r}: {proc.stderr}")
+            self.assertIn("invalid MUTANT_VERIFY_TIMEOUT", proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+    def test_valid_verify_timeout_accepted(self) -> None:
+        for raw in ("", "1", "600", "3600"):
+            proc = _list_mutants(None, raw)
+            self.assertEqual(proc.returncode, 0, f"MUTANT_VERIFY_TIMEOUT={raw!r}: {proc.stderr}")
+            self.assertTrue(proc.stdout.strip())
 
     def test_workflow_mutants_job_uses_three_shards_for_both_pythons(self) -> None:
         jobs = _extract_top_level_jobs(WORKFLOW_PATH.read_text(encoding="utf-8"))
