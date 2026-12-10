@@ -86,8 +86,10 @@ Go on to "Connect the mailbox".
 
 
    ```
-   ~/.agent-crm/app/bin/acrm account connect gmail --json - --as <name> --attest-human "<the person's words>" < connect.json
+   ~/.agent-crm/app/bin/acrm account connect gmail --json - --as <name> --attest-human "<the person's words>" < <private-folder>/connect.json
    ```
+
+   `<private-folder>` is the path `mktemp -d` printed. Each shell command of yours may start in another directory, so give the full path (or `cd` into the folder in the same command).
 
 2. If `data.browser_opened` is `false`, show the person `data.authorize_url` and ask them to open it. Tell them what to do on Google's pages: choose the Gmail account to connect; if the "unverified app" warning appears (part B only) continue past it; and on the permission page leave "Send email on your behalf" ticked, then click "Continue" or "Allow". If they untick it, acrm cannot send, and step 3 says so (go back to step 1 and connect again).
 
@@ -138,8 +140,10 @@ Use this when you run on a server, in a container, or the person is at a differe
    ```
 
    ```
-   ~/.agent-crm/app/bin/acrm account finish gmail --json - --as <name> --attest-human "<the person's words>" < finish.json
+   ~/.agent-crm/app/bin/acrm account finish gmail --json - --as <name> --attest-human "<the person's words>" < <private-folder>/finish.json
    ```
+
+   As with `connect.json`, `<private-folder>` is the full path `mktemp -d` printed.
 
    Check `data.status` is `connected` and `data.account.address` is the address they meant. Do not keep the address in notes or memory.
 
@@ -154,6 +158,7 @@ Use this when you run on a server, in a container, or the person is at a differe
 - Google shows "Access blocked" or "has not completed the Google verification process" and offers no way to continue: the app is External and still in "Testing" and the person is not a listed test user. Publish it (part B step 9) rather than adding test users, because Testing ends the authorization after seven days.
 - `provider_error` where `error.details.status` is `expired` or `denied`: the ten minutes ran out, or the person clicked "Cancel". Run `account connect` again.
 - Later, `account list` shows the account with status `needs_reauth`, or an email fails with `not_connected`: Google stopped honouring the stored sign-in. Google ends it when the person removes the app's access, when the app is in Testing for seven days, when it has not been used for six months, when the Google password changes while Gmail permissions are granted, or when a Workspace administrator restricts the app. Run `account connect gmail` again with the same file.
+- The first send fails with `provider_error` and a 403 that names `accessNotConfigured` or `SERVICE_DISABLED`: the Gmail API is not enabled for the project that holds the OAuth client. Enable it (part A step 7, or part B step 2) in that project, wait a few minutes, then send again. The connection itself does not need to be redone.
 - Anything else: run `~/.agent-crm/app/bin/acrm doctor` and read `fix` on the failing item.
 
 ## Disconnect, and revoke at Google

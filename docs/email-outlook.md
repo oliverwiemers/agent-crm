@@ -27,7 +27,7 @@ Tell the person this before you start, in your own words:
 
 ## Register the app
 
-1. Only if the person has no tenant: ask them to sign up for a free Azure account at `https://azure.microsoft.com/pricing/purchase-options/azure-account`, using their Microsoft account, and to finish the sign-up. Then continue with step 2, signed in with the same account.
+1. Only if the person has no tenant: ask them to sign up for a free Azure account at `https://azure.microsoft.com/pricing/purchase-options/azure-account`, using their Microsoft account, and to finish the sign-up. Then continue with step 2, signed in with the same account. Warn them first: Microsoft's sign-up asks for a phone number and a credit or debit card (not prepaid) to verify their identity. Microsoft's page says the card is not charged at sign-up ([Azure free account FAQ](https://azure.microsoft.com/pricing/purchase-options/azure-account), read on 2026-12-10).
 
 2. Ask the person to open `https://entra.microsoft.com` and sign in as the administrator of their tenant (the account from step 1, or their work account). If they can reach several tenants, they choose the one to use with the "Settings" icon in the top menu.
 
@@ -107,6 +107,7 @@ If the client id is passed on stdin instead (it is not secret, but this keeps th
 - `provider_error` where `error.details.status` is `authorization_declined`, `expired_token` or `bad_verification_code`: the person clicked "Cancel", the fifteen minutes ran out, or the code was mistyped. Run `account connect` again, and give them the new code.
 - `provider_error` where `error.details.status` is `send_not_granted`: the person signed in but did not accept the permission to send mail. Run `account connect` again and ask them to accept every permission on Microsoft's page.
 - Later, `account list` shows the account with status `needs_reauth`, or an email fails with `not_connected`: Microsoft stopped honouring the stored sign-in. That happens when the sign-in is not used for 90 days, when the person's password was changed, or when an administrator revoked it. Run `account connect outlook` again with the same client id and tenant.
+- The first send fails with `provider_error` naming `MailboxNotEnabledForRESTAPI`: the Microsoft account that signed in has no Outlook mailbox that Microsoft Graph can reach (for example a work account with no Exchange Online licence). Connect an account that has a mailbox: run `account connect outlook` again and have the person sign in with it.
 - Anything else: run `~/.agent-crm/app/bin/acrm doctor` and read `fix` on the failing item.
 
 ## Disconnect, and revoke at Microsoft

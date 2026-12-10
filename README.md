@@ -39,7 +39,7 @@ Ask your agent: "What did the agents do in the CRM in the last day?" It runs `ac
 2. What acrm does is make honest mistakes and overreaching agents visible and reversible: nothing changes without a log entry that names the agent, and most changes can be undone; the exceptions are a sent email, policy and permission changes, and a few more (see the security page).
 3. The log is chained with fingerprints, so editing or deleting anything in the middle is detected; cutting off the end or rewriting everything is detected only if you keep a copy of the latest fingerprint somewhere the agents cannot write.
 4. The words an agent records as "what you said" are only a record, not proof; an agent that lies is caught by you reading the log, not by the software.
-5. Your email sign-in is stored in a folder only your user can read, never in the database or the log, and acrm never contacts anyone except Google or Microsoft when you use email, and the repository acrm was installed from when you ask it to update.
+5. Your email sign-in is stored in a folder only your user can read, never in the database or the log, and acrm contacts nobody except Google or Microsoft when you use email or run `doctor --online` (which checks the email sign-in), and, when you ask it to update, whatever repository the app folder's git `origin` remote points at (normally the one it was installed from).
 
 Read [docs/security.md](docs/security.md) for the full list of what acrm does and does not stop.
 

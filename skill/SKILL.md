@@ -18,7 +18,7 @@ If you are a different agent that also loads this file (some harnesses read othe
 Several harnesses read this file, so no name is written in it. Choose your name once: your harness's name, for example `codex`. Register it as shown below, then put `--as <that name>` after every command (never before it, never as an environment prefix). In the examples, `{{AGENT_NAME}}` stands for that name.
 {{/SHARED}}
 
-To register (safe to repeat: it changes nothing if the name already exists, and `--skill skip` keeps it from touching any skill file):
+To register, in a terminal (safe to repeat: it changes nothing if the name already exists, and `--skill skip` keeps it from touching any skill file). No MCP tool runs setup; without a shell, ask the person to run it:
 
 ```
 {{ACRM_BIN}} setup --agent-name <your-harness-name> --harness <your-harness-name> --skill skip
@@ -112,4 +112,4 @@ Lifting a block takes the person's words and nothing else does it (no other comm
 
 ## Health and tools
 
-`{{ACRM_BIN}} doctor` checks the install and says how to fix each problem. If the CRM was registered as an MCP server (the launcher's `mcp` argument), the same commands are the tools `acrm_help`, `acrm_run`, `acrm_run_sensitive` (commands that need the person's attestation) and `acrm_send_email`; the server already knows your name.
+`{{ACRM_BIN}} doctor` checks the install and says how to fix each problem. If the CRM was registered as an MCP server (the launcher's `mcp` argument), the same commands (all but `setup`) are the tools `acrm_help`, `acrm_run`, `acrm_run_sensitive` (commands that need the person's attestation) and `acrm_send_email`; the server already knows your name.

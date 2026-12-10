@@ -270,6 +270,10 @@ test('the documents name the four MCP tools of the real server and no other', ()
   } finally { rmSync(home, { recursive: true, force: true }); }
 });
 
+test('INSTALL.md and docs/security.md keep telling the person about acrm_run_sensitive', () => {
+  for (const path of ['INSTALL.md', 'docs/security.md']) assert.match(read(path), /\bacrm_run_sensitive\b/, `${path} no longer mentions acrm_run_sensitive`);
+});
+
 /** `data.x.y` paths as one throwaway home really prints them. Arrays are leaves. */
 function paths(value: unknown, prefix: string, out: Set<string>): void {
   out.add(prefix);

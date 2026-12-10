@@ -72,14 +72,14 @@ Rules for the whole install:
    - `ok` is `true`. If it is `false` and `error.code` is `usage` or `validation`, the name does not fit the rule in step 3 or a flag is wrong: fix it as `error.hint` says and run the command again. Running setup again is safe: it changes nothing that already exists, and it does not overwrite a skill file that was written for another agent (the answer then says `kept`, see step 7).
    - `data.agent.name` is the name you chose, and `data.agent.role` is `admin` (the first agent is the admin; a later agent that is registered by setup is a writer). Remember the name: every later command carries `--as <name>`.
    - `data.link.status` is `created` or `exists`. If it is `foreign`, a different file is already at `~/.local/bin/acrm` and was left alone. That is fine: keep using the full path.
-   - `data.skill.status` and `data.mcp.snippet` are used in the next steps.
+   - `data.skill.status`, `data.skill.reason` and `data.mcp.snippet` are used in the next steps. When the status is `skipped`, the reason reads `no known skill location for harness "<name>"` or `<folder> does not exist, so <harness> does not seem to be installed`.
 
 7. Make future sessions know about the CRM. Look at `data.skill.status` from step 6.
 
    - `written` or `unchanged`: the skill file is in place at `data.skill.path`. Nothing more to do. Tell the person at the end that a session already running may need a restart or a skill reload.
    - `kept`: a skill file is already at `data.skill.path` and setup did not replace it, because it was written for another agent, was not written by setup, or is behind a symlink. `data.skill.reason` says which. Store the text in `data.skill.text` in your own persistent instructions or memory instead. Only if that file is really yours, run setup again with `--skill write` to replace it.
-   - `skipped` and `data.skill.reason` says the harness is unknown (the usual case for a harness other than `claude-code`, `codex` and `hermes`): store the text in `data.skill.text` in your own persistent instructions or memory, under the name `agent-crm`, or as a skill file if your harness has skills. It already contains your name and the full launcher path. Do this now; it is the only way a later session learns that the CRM exists.
-   - `skipped` and `data.skill.reason` says the harness folder does not exist: your harness keeps its settings somewhere else or is not installed under that name. Run setup again with the skill written anyway:
+   - `skipped` and `data.skill.reason` reads `no known skill location for harness "<name>"` (the usual case for a harness other than `claude-code`, `codex` and `hermes`): store the text in `data.skill.text` in your own persistent instructions or memory, under the name `agent-crm`, or as a skill file if your harness has skills. It already contains your name and the full launcher path. Do this now; it is the only way a later session learns that the CRM exists.
+   - `skipped` and `data.skill.reason` reads `<folder> does not exist, so <harness> does not seem to be installed`: your harness keeps its settings somewhere else or is not installed under that name. Run setup again with the skill written anyway; `--skill write` creates the harness's skill folder:
 
    ```
    ~/.agent-crm/app/bin/acrm setup --agent-name <name> --harness <name> --skill write
@@ -116,6 +116,7 @@ Rules for the whole install:
 11. Ask the person whether they want email connected now. Ask in plain words, for example: "Do you want me to connect your Gmail or Outlook mailbox now, so I can send emails for you? Sending will always ask you first." Do not connect anything without a yes.
 
    - If they say no, or not now: skip to step 12. Email can be connected later by following the same guide.
+   - If you cannot ask them (you run unattended, or they do not answer): leave email unconnected, skip to step 12, and say there that email was not connected because nobody could be asked.
    - If they say Gmail: follow `~/.agent-crm/app/docs/email-gmail.md` from its first step.
    - If they say Outlook: follow `~/.agent-crm/app/docs/email-outlook.md` from its first step.
 
@@ -128,6 +129,7 @@ Rules for the whole install:
     - Sending email asks for their approval every time by default: you show them the email, and it goes only after they say yes. Sending needs a connected mailbox, which they can add any time (say whether it is connected now).
     - To see what the agents did, they can ask you "what did the agents do in the CRM?". You answer by running `~/.agent-crm/app/bin/acrm audit log --since 24h --as <name>`. To check that the log was not tampered with, you run `~/.agent-crm/app/bin/acrm audit verify --as <name>`; for a check that also catches a log cut short or rewritten, the person keeps the `seq` and `hash` from `audit head` somewhere you cannot write (see `docs/security.md`).
     - Most changes to their data can be undone by asking you to revert that operation. It cannot undo a sent email, policy or permission changes, or an address added to the never-email list; `docs/security.md` has the full list.
+    - If you could not ask the person anything during the install, say so first, and that email is therefore not connected.
     - Anything you noticed along the way: `acrm` is not on PATH (and the one line that would fix it), a skill that needs a restart to appear, or an update that could not be applied.
 
     Then stop. Do not add contacts or run other commands unless the person asks.
@@ -136,4 +138,5 @@ Rules for the whole install:
 
 - To update the app: `~/.agent-crm/app/bin/acrm update --as <name> --attest-human "<the person's words>"` (ask the person first). Expect `ok` `true`. It runs `git pull --ff-only` and refuses when the folder has local changes. If a command fails with `schema_changed` because the database is newer than the code, `update` cannot start either: run the `git -C ... pull --ff-only` command from the error's `hint`, then run the failed command again.
 - To see every command: `~/.agent-crm/app/bin/acrm help`. To see one command's arguments: `~/.agent-crm/app/bin/acrm help person upsert`.
+- A home moved elsewhere with the variable `ACRM_HOME` must have `ACRM_HOME` set in every later session and in the MCP server entry, because the skill file does not record it.
 - The person's security notes are in `docs/security.md`. Do not change the permission settings of your harness for the CRM yourself.

@@ -64,9 +64,9 @@ To check against an anchor later, give both values to `audit verify`:
 ~/.agent-crm/app/bin/acrm audit verify --anchor-seq <seq> --anchor-hash <hash> --as <name>
 ```
 
-Read `data.anchor.ok` in the answer (`data.ok` is `false` whenever it is). `audit verify` recomputes every fingerprint from the stored entries, so it does not trust the fingerprints written in the log: `anchor.ok` is `true` only when the entry at that position still exists and its recomputed fingerprint equals the one you wrote down. A log that was cut short before that position, or rewritten from an earlier entry on, fails the check. Looking at a stored hash by eye is not a check, because someone who edits earlier entries can leave the stored text unchanged; only the recomputation catches it. The check proves nothing about entries after your anchor, so keep anchoring.
+Read `data.anchor.ok` in the answer; when `anchor.ok` is `false`, `data.ok` is `false` too. `audit verify` recomputes every fingerprint from the stored entries, so it does not trust the fingerprints written in the log: `anchor.ok` is `true` only when the entry at that position still exists and its recomputed fingerprint equals the one you wrote down. A log that was cut short before that position, or rewritten from an earlier entry on, fails the check. Looking at a stored hash by eye is not a check, because someone who edits earlier entries can leave the stored text unchanged; only the recomputation catches it. The check proves nothing about entries after your anchor, so keep anchoring.
 
-Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both.
+Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both. One refusal is not in the log: an operation refused because the database was busy before it started (`conflict` with `details.busy`) changed nothing and left no entry; run it again.
 
 ## Email
 
@@ -133,7 +133,7 @@ This section uses Claude Code's rule syntax, checked against its documentation (
 - An MCP rule is `mcp__<server>__<tool>`. `setup` registers the server under the name `acrm`.
 - A command that matches no rule is handled by the permission mode. In the default mode Claude Code asks. In an automatic mode a classifier decides, in `dontAsk` mode it is refused, and in `bypassPermissions` mode it runs. The rules below do not change what the other modes do with commands they do not match.
 
-Why the MCP server has four tools. A harness can allow or ask only by tool name; it cannot look inside a tool call to see which command is being run. So the server splits its tools by what they may do: `acrm_help` and `acrm_run` run ordinary commands and refuse the sensitive ones and the send, `acrm_run_sensitive` runs only the sensitive commands, and `acrm_send_email` only sends. Allow the first two, and ask for the last two.
+Why the MCP server has four tools. A harness can allow or ask only by tool name; it cannot look inside a tool call to see which command is being run. So the server splits its tools by what they may do: `acrm_help` only describes commands and runs none; `acrm_run` runs ordinary commands and refuses the sensitive ones and the send; `acrm_run_sensitive` runs only the sensitive commands; and `acrm_send_email` only sends. Allow the first two, and ask for the last two. Know what allowing `acrm_run` permits: every ordinary command with no prompt, and that includes deletes (`--force` too), `batch`, `export` to any path you can write, `audit revert`, and `agent register`. If that is more than you want, put `acrm_run` on ask too.
 
 Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it without a restart). Settings files are strict JSON. Replace `/home/you` with the real home directory. The `ask` list has one rule per command for each way an agent can reasonably write the launcher: `acrm` (when it is on PATH), `~/.agent-crm/app/bin/acrm`, the absolute path `/home/you/.agent-crm/app/bin/acrm` (which `INSTALL.md` and the installed skill teach), and the link that `setup` makes, `~/.local/bin/acrm`, with `~` written out or not. The `allow` list is optional and covers ordinary CRM work in the two spellings agents are taught; anything else, including the `~` spelling, simply falls to the permission mode.
 
@@ -235,7 +235,7 @@ Spellings that no rule above covers: `"$HOME"/.agent-crm/app/bin/acrm`, a path w
 
 Do not replace the `allow` list with `Bash(acrm *)` or `Bash(/home/you/.agent-crm/app/bin/acrm *)`, and do not allow `mcp__acrm` or `mcp__acrm__*`. A blanket allow would let any spelling that no `ask` rule matches run every command, sensitive ones included, with no prompt; a blanket MCP allow would include `acrm_run_sensitive` and `acrm_send_email`. The CLI `ask` list above is exactly the sensitive commands and the send as the product defines them (`acrm help <command>` shows `"sensitive": true`), and a test in this repository fails if the two ever differ.
 
-Optionally, people who want to approve every undo themselves can also ask for `audit revert`, which is not sensitive in the product's terms but changes your data back and forth:
+Optionally, people who want to approve every undo themselves can also ask for `audit revert`, which is not sensitive in the product's terms but changes your data back and forth. These rules cover the shell only: over MCP, `audit revert` runs through `acrm_run`, so to approve undos there, put `mcp__acrm__acrm_run` on ask as well.
 
 ```json
 {
@@ -263,7 +263,18 @@ prefix_rule(
 )
 ```
 
-After setting any rule, test it: ask the agent to send a draft email and check that the prompt appears before the approval code is used. If your agent has no way to prompt on one command, set the policy `email.send_mode` to `off` and send mail yourself.
+After setting any rule, test it: ask the agent to send a draft email and check that the prompt appears before the approval code is used. If your agent has no way to prompt on one command, stop acrm from sending and send mail yourself. Setting the policy `email.send_mode` to `off` is not enough on its own: an agent with its own sending setting (`agent update <name> --email-send auto` or `ask`) keeps it. To stop all sending at once, disconnect the accounts (`acrm account list --as <name>` shows their ids):
+
+```
+~/.agent-crm/app/bin/acrm account disconnect acct_<id> --as <name> --attest-human "<the person's words>"
+```
+
+or turn the mode off and clear every agent's own setting (run the second line once for each agent that `acrm agent list --as <name>` shows with an `email_send` of its own):
+
+```
+~/.agent-crm/app/bin/acrm policy set email.send_mode off --as <name> --reason "<why>" --attest-human "<the person's words>"
+~/.agent-crm/app/bin/acrm agent update <agent-name> --email-send inherit --as <name> --attest-human "<the person's words>"
+```
 
 ## What acrm cannot stop
 

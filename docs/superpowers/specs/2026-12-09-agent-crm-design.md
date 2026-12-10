@@ -14,7 +14,7 @@ What the owner asked for, in his words:
 - "connect to gmail or outlook to send mails for the user"
 - "make it great"
 
-Everything else in this document is Claude's call, made on the owner's behalf. The owner also asked that implementation not be done by the Fable model.
+Everything else in this document is Claude's call, made on the owner's behalf.
 
 ## 2. Goals, non-goals, anti-goals
 
@@ -218,7 +218,7 @@ Each is a named property test. Random command sequences are generated with fast-
 | I1 | Every row change in an audited table has exactly one `audit_change` row tied to an existing `audit_op` |
 | I2 | Replaying `audit_change` from an empty database reproduces every audited table exactly |
 | I3 | `audit verify` passes after any command sequence, including several processes writing at once; changing, deleting, or reordering any audit row makes it fail |
-| I4 | UPDATE and DELETE on audit tables fail from any connection |
+| I4 | UPDATE, DELETE and REPLACE (an insert that would take an existing row's key: `INSERT OR REPLACE`, `REPLACE`, upsert) on audit tables fail from any connection |
 | I5 | Direct writes to audited tables outside the pipeline fail |
 | I6 | Every op has a registered agent or is a logged refusal; observed evidence is always present |
 | I7 | Under any interleaving of sends, retries, crashes, and provider faults, the provider accepts each email at most once |
@@ -227,11 +227,11 @@ Each is a named property test. Random command sequences are generated with fast-
 | I10 | `revert` restores the pre-op rows exactly or refuses and changes nothing |
 | I11 | Same idempotency key and args returns the stored result and runs once; same key with different args is a conflict |
 | I12 | CLI and MCP give the same result for the same command and args; every command is reachable from both, except that a send is reachable over MCP only through `acrm_send_email` and a sensitive command only through `acrm_run_sensitive` |
-| I13 | No two people share an email; no two companies share a domain |
+| I13 | No two people share an email; no two companies share a domain. Emails and domains (and every recipient and suppressed address) are normalised before they are stored or compared: NFC, then lower case; a control, invisible or space character is refused |
 | I14 | Token and secret values never appear in the database, stdout, the log, or exports |
 | I15 | Running `setup` twice changes nothing the second time |
 | I16 | Every command prints exactly one JSON object on stdout, on success and on failure |
-| I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb. A sensitive command is likewise reachable over MCP only through `acrm_run_sensitive`, and `acrm_run` refuses it, so a harness can require approval per tool. Admin is granted only by `agent update` and by being the first agent `setup` registers; no other command grants a role. |
+| I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb. A sensitive command is likewise reachable over MCP only through `acrm_run_sensitive`, and `acrm_run` refuses it, so a harness can require approval per tool. Admin is granted only by `agent update` and by being the first agent `setup` registers; no other command grants a role. The person's attestation reaches only the handler of a sensitive command or a send; every other handler runs without it. `setup` runs only in a terminal: no MCP tool runs it. |
 | I18 | I1, I2, and I3 still hold across a schema migration that adds a column and rebuilds a table |
 | I19 | A suppression is removed only by `suppression remove` with an attestation |
 
@@ -250,20 +250,22 @@ Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":fals
 - `policy get|set`
 - `audit ...` as in section 7
 
-`brief` is the call an agent makes at the start of a session: tasks overdue and due today, deals by stage with totals, deals with no activity in 14 days, emails that are draft, failed, or unknown, and what other agents did in the last 24 hours.
+`brief` is the call an agent makes at the start of a session: tasks overdue and due today, deals by stage and currency with totals (amounts in different currencies are never added together), deals with no activity in 14 days, emails that are draft, failed, or unknown, and what other agents did in the last 24 hours.
 
 `context <id>` returns one record with everything linked to it: related records, recent activities and emails, open tasks.
 
-`search` uses FTS5 and falls back to a LIKE scan when FTS5 is missing; `doctor` reports which.
+`search` uses FTS5 and falls back to a LIKE scan when FTS5 is missing; `doctor` reports which. A query has at most 20 words, all of which must match; a longer one is refused, never cut.
+
+Every list with a cap (`search`, each list in `brief` and in `context`) says how many matched in all (`total`) and sets `truncated: true` when it left some out. The `list` commands page with `next_cursor` instead.
 
 **MCP.** `acrm mcp` speaks JSON-RPC over stdio (hand-written; `initialize`, `ping`, `tools/list`, `tools/call`) and exposes four tools:
 
 - `acrm_help`: the command list, or one command's schema
-- `acrm_run`: any command except a send and the sensitive commands
+- `acrm_run`: any command except a send, the sensitive commands and `setup` (which runs only in a terminal)
 - `acrm_run_sensitive`: only the sensitive commands (`policy set`, `agent update`, `suppression remove`, `email resolve`, `account connect|finish|disconnect`, `update`); it takes `attest_human`, the person's own words, and is annotated as having outside effects
 - `acrm_send_email`: the only tool that can send, annotated as having outside effects
 
-Identity comes from `ACRM_AGENT` in the server's env; the client name and version from `initialize` go into the evidence.
+The MCP snippet `setup` prints starts the Node.js that ran setup by its full path, so an app with a minimal PATH can start the server. Identity comes from `ACRM_AGENT` in the server's env; the client name and version from `initialize` go into the evidence.
 
 ## 12. Install
 
