@@ -232,3 +232,20 @@ test('getPolicy falls back to the default when the stored value is missing, malf
     assert.throws(() => getPolicy(db.raw, 'no.such'), /no\.such/);
   } finally { db.close(); }
 });
+
+test('agent register help is short and runnable, and a bad role gets a hint that names the roles and how an admin is made', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const def = env.registry.get('agent register')!;
+  assert.ok(def.summary.length <= 60, def.summary);
+  assert.match(def.args.properties!.role!.description!, /agent update <name> --role admin/);
+  for (const d of env.registry.list().filter((c) => /^(agent|audit) /.test(c.name))) for (const example of d.examples ?? []) assert.doesNotMatch(example, /\s\(.*\)\s*$/, `${d.name}: an example must be a command line that runs, with no trailing note: ${example}`);
+  for (const role of ['root', 5, 'admin']) {
+    const refused = failure(await env.run('agent register', { name: 'zed', kind: 'x', role }));
+    assert.equal(refused.code, 'validation', String(role));
+    assert.match(refused.hint, /reader or writer/, String(role));
+    assert.match(refused.hint, /agent update <name> --role admin --attest-human/, String(role));
+    assert.match(refused.hint, /acrm help agent register/, String(role));
+  }
+  assert.equal(raw(env, "SELECT * FROM agents WHERE name = 'zed'").length, 0);
+});

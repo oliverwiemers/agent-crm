@@ -4,6 +4,7 @@ import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { buildRegistry } from '../src/commands/index.ts';
 import { HARNESSES, renderSkill, SHARED_AGENT_NAME, shellWord } from '../src/commands/install.ts';
 import { realGateway } from '../src/email/gateway.ts';
 import { readSecret, writeSecret } from '../src/email/secrets.ts';
@@ -712,11 +713,13 @@ test('update over MCP: acrm_run refuses it and names acrm_run_sensitive; acrm_ru
 });
 
 test('every hint an install command gives that runs a sensitive command shows --attest-human and says the person approves', async (t) => {
-  const sensitive = makeEnv().registry.list().filter((d) => d.sensitive).map((d) => d.name);
+  const sensitive = buildRegistry().list().filter((d) => d.sensitive).map((d) => d.name);
   const texts: string[] = [];
   const keep = (e: unknown): void => {
-    const err = (e as { error?: { hint?: string }; next?: string }).error;
-    if (err?.hint) texts.push(err.hint);
+    const answer = e as { error?: { hint?: string }; data?: { next?: string; next_steps?: string[] } };
+    if (answer.error?.hint) texts.push(answer.error.hint);
+    if (answer.data?.next) texts.push(answer.data.next);
+    texts.push(...(answer.data?.next_steps ?? []));
   };
   // not a git checkout, local changes, a failed pull
   const { upstream, app } = appRepo(t);

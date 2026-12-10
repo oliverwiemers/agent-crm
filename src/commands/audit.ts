@@ -232,7 +232,7 @@ const head: CommandDef = {
   name: 'audit head', kind: 'read', role: 'reader',
   summary: 'Show the newest operation in the chain (seq, hash, ts). Keep seq and hash somewhere the agents cannot write (an anchor): later `acrm audit verify --anchor-seq <seq> --anchor-hash <hash>` recomputes the chain and proves nothing up to that operation was cut off or rewritten',
   args: { type: 'object', additionalProperties: false },
-  examples: ['acrm audit head --as me', 'acrm audit verify --anchor-seq <seq> --anchor-hash <hash> --as me   (the pair from audit head, checked later)'],
+  examples: ['acrm audit head --as me', 'acrm audit verify --anchor-seq <seq> --anchor-hash <hash> --as me'],
   handler(ctx) {
     const r = ctx.db.prepare('SELECT seq, hash, ts FROM audit_op ORDER BY seq DESC LIMIT 1').get() as Row | undefined;
     if (!r) throw new AcrmError('internal', 'the audit log is empty', 'the database is damaged; run `acrm doctor`');
