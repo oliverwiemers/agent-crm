@@ -19,4 +19,5 @@ Default demo seed counts are proven by the `init` step in [`init-reset-safety.md
 - [Init and reset safety](./init-reset-safety.md): initialize or reset demo databases safely while protecting non-CRM, legacy, and real files.
 - [Modes and paths](./modes-and-paths.md): create `real` databases outside the repo with strict permissions and path guards.
 - [Backup](./backup.md): snapshot databases into read-only backups in a separate directory and follow the restore flow.
+- [Migration](./migration.md): upgrade schema v3/v4 files to v5 in place with `crm migrate` after a verified backup, keeping the audit chain and earlier anchors valid.
 - [Error envelope](./error-envelope.md): rely on strict flag parsing, deterministic error precedence, exit codes, and plain-text `--help`.

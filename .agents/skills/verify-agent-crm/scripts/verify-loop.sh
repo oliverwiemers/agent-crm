@@ -144,7 +144,14 @@ cp "$SOURCE_DIR/crm" "$WORK_DIR/crm" || exit 1
 cp "$SOURCE_DIR/demo.json" "$WORK_DIR/demo.json" || exit 1
 chmod +x "$WORK_DIR/crm" || exit 1
 
-"$PYTHON_BIN" - "$SOURCE_DIR" "$WORK_DIR" "$EVIDENCE_DIR" "$TRANSCRIPT" "$SUMMARY_JSON" <<'PY' &
+# Schema v3/v4 fixture files for the migrate steps (built from git history by tests/make_fixtures.py).
+# mutation-check.sh passes a source dir holding only crm and demo.json, so fall back to this checkout.
+FIXTURES_DIR="$SOURCE_DIR/tests/fixtures"
+if [ ! -d "$FIXTURES_DIR" ]; then
+    FIXTURES_DIR="$DEFAULT_REPO_DIR/tests/fixtures"
+fi
+
+"$PYTHON_BIN" - "$SOURCE_DIR" "$WORK_DIR" "$EVIDENCE_DIR" "$TRANSCRIPT" "$SUMMARY_JSON" "$FIXTURES_DIR" <<'PY' &
 from __future__ import annotations
 
 from datetime import datetime, timedelta, timezone
@@ -164,7 +171,7 @@ import threading
 import time
 from typing import Any, Dict, List, Optional, Tuple
 
-source_dir, work_dir, evidence_dir, transcript_path, summary_path = sys.argv[1:6]
+source_dir, work_dir, evidence_dir, transcript_path, summary_path, fixtures_dir = sys.argv[1:7]
 utc_re = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
 
 base_env = os.environ.copy()
@@ -4074,6 +4081,418 @@ try:
         det = _check_audit_broken(rc, res, "noncanonical_changes", f"noncanonical {label}")
         check(det["first_bad_id"] == len(nc_entries) + 1 and det["bad_count"] == 1, f"{label}: unexpected details {det}")
     record_step(current_step, current_feature, current_entry, True, "correctly hashed entries whose changes are not canonical json.dumps (compact separators, duplicate key) failed verify-audit with noncanonical_changes")
+
+    # Phase 10: crm migrate (audit hardening P2). The v3/v4 files are tests/fixtures/*.db, built by the
+    # released crm of each schema version (tests/make_fixtures.py); every step works on a /tmp copy.
+    mig_root = Path(real_ext_dir) / "migrate"
+    mig_out = mig_root / "out"
+    mig_out.mkdir(parents=True)
+    mig_counter = [0]
+    mig_tables = ("contacts", "notes", "followups", "tiers")
+
+    def mig_copy(fixture: str) -> Path:
+        src = Path(fixtures_dir) / f"{fixture}.db"
+        check(src.is_file(), f"missing migrate fixture {src} (run tests/make_fixtures.py)")
+        mig_counter[0] += 1
+        dst_dir = mig_root / f"{fixture}-{mig_counter[0]}"
+        dst_dir.mkdir()
+        dst = dst_dir / "crm.db"
+        shutil.copyfile(src, dst)
+        os.chmod(dst, 0o600)
+        return dst
+
+    def mig_backup_path(label: str) -> Path:
+        mig_counter[0] += 1
+        return mig_out / f"{label}-{mig_counter[0]}.db"
+
+    def mig_audit_rows(db_path: Path) -> List[Tuple[Any, ...]]:
+        rconn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        rconn.text_factory = bytes
+        try:
+            cols = ["id", "actor", "action", "entity_type", "entity_id", "changes", "created_at", "changes_hash", "prev_hash", "hash"]
+            return rconn.execute(f"SELECT {', '.join(cols + [f'typeof({c})' for c in cols])} FROM audit_entries ORDER BY id").fetchall()
+        finally:
+            rconn.close()
+
+    def mig_data_rows(db_path: Path) -> Dict[str, List[Tuple[Any, ...]]]:
+        rconn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            present = {r[0] for r in rconn.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
+            out: Dict[str, List[Tuple[Any, ...]]] = {}
+            for table in mig_tables:
+                if table not in present:
+                    out[table] = []
+                    continue
+                cols = [r[1] for r in rconn.execute(f"PRAGMA table_info({table})") if r[1] != "tier_id"]
+                out[table] = rconn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY id").fetchall()
+            return out
+        finally:
+            rconn.close()
+
+    def mig_schema(db_path: Path) -> Dict[Tuple[str, str], str]:
+        rconn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True)
+        try:
+            return {(r[0], r[1]): r[2] for r in rconn.execute("SELECT type, name, sql FROM sqlite_master WHERE substr(name,1,7) <> 'sqlite_'")}
+        finally:
+            rconn.close()
+
+    def mig_normalize(sql: str) -> str:
+        collapsed = re.sub(r"\s+", " ", re.sub(r'"(\w+)"', r"\1", sql))
+        return re.sub(r" ?([(),]) ?", r"\1", collapsed).strip()
+
+    def mig_sha(db_path: Path) -> str:
+        return hashlib.sha256(db_path.read_bytes()).hexdigest()
+
+    def mig_tamper(db_path: Path, sql: str, drop: Tuple[str, ...]) -> None:
+        tconn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            tconn.execute("BEGIN IMMEDIATE")
+            saved = [tconn.execute("SELECT sql FROM sqlite_master WHERE name = ?", (n,)).fetchone()[0] for n in drop]
+            for n in drop:
+                tconn.execute(f"DROP TRIGGER {n}")
+            tconn.execute(sql)
+            for s in saved:
+                tconn.execute(s)
+            tconn.execute("COMMIT")
+        finally:
+            tconn.close()
+
+    def mig_refused(rc_val: int, payload: Dict[str, Any], code: str, label: str, db_path: Path, sha_before: str, backup: Optional[Path]) -> Dict[str, Any]:
+        check_error(rc_val, payload, 2 if code in ("invalid_args", "missing_actor") else 1, code, "migrate", label)
+        check(mig_sha(db_path) == sha_before, f"{label}: a refused migrate changed the database file")
+        if backup is not None:
+            check(not backup.exists(), f"{label}: a refused migrate left a backup file at {backup}")
+        return payload["error"].get("details") or {}
+
+    def mig_status(db_path: Path, label: str) -> Dict[str, Any]:
+        rc_s, st_s = run_crm(current_step, current_feature, ["status"], db_env=str(db_path))
+        check(rc_s == 0 and st_s.get("ok") is True, f"{label}: status failed: {st_s}")
+        return st_s["data"]
+
+    def mig_ok(db_path: Path, fixture: str, backup: Path, label: str) -> Dict[str, Any]:
+        """Migrate a fixture copy and check the envelope, the result, and the backup."""
+        version = int(fixture[1])
+        mode = fixture.split("-")[1]
+        st0 = mig_status(db_path, label)
+        check((st0["kind"], st0["schema_version"], st0["mode"]) == ("older", version, mode), f"{label}: fixture is not an older v{version} {mode} file: {st0}")
+        rows_before = mig_audit_rows(db_path)
+        data_before = mig_data_rows(db_path)
+        rc_v, va0 = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(db_path))
+        check(rc_v == 0 and va0["data"]["bad_count"] == 0, f"{label}: fixture chain is not clean: {va0}")
+        rc_m, res_m = run_crm(
+            current_step, current_feature, ["migrate", "--yes", "--backup-out", str(backup), "--actor", "mig-agent"], db_env=str(db_path),
+        )
+        check(rc_m == 0 and res_m.get("ok") is True and res_m.get("command") == "migrate" and res_m.get("mode") == mode, f"{label}: migrate failed: {res_m}")
+        n = len(rows_before)
+        data = res_m["data"]
+        expected = {
+            "db_path": str(db_path), "from_version": version, "to_version": 5, "migrated": True, "backup": str(backup),
+            "entries_before": n, "entries_after": n + 1, "head_hash_before": va0["data"]["head_hash"], "migrate_audit_id": n + 1,
+        }
+        check({k: data.get(k) for k in expected} == expected, f"{label}: migrate envelope mismatch: {data} != {expected}")
+        st1 = mig_status(db_path, label)
+        check((st1["kind"], st1["schema_version"], st1["db_id"], st1["head_hash"]) == ("current", 5, st0["db_id"], data["head_hash_after"]), f"{label}: not current v5 after migrate: {st1}")
+        rows_after = mig_audit_rows(db_path)
+        check(rows_after[:n] == rows_before, f"{label}: pre-migration audit rows were not copied byte for byte")
+        last = rows_after[-1]
+        check(len(rows_after) == n + 1 and (last[1], last[2], last[3], last[4]) == (b"mig-agent", b"migrate", b"database", None), f"{label}: the newest entry is not the migrate entry: {last[:5]}")
+        check(json.loads(last[5]) == {"from_version": version, "to_version": 5}, f"{label}: migrate entry changes: {last[5]!r}")
+        check(mig_data_rows(db_path) == data_before, f"{label}: data rows changed during migrate")
+        rc_v, va1 = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(db_path))
+        check(rc_v == 0 and (va1["data"]["entries"], va1["data"]["bad_count"]) == (n + 1, 0), f"{label}: verify-audit after migrate failed: {va1}")
+        expected_reconcile = (
+            {"status": "ok", "checked": sum(len(v) for v in data_before.values()), "unverifiable": 0, "problems": []}
+            if mode == "real" else {"status": "skipped", "checked": 0, "unverifiable": 0, "problems": []}
+        )
+        check(va1["data"]["reconcile"] == expected_reconcile, f"{label}: reconcile after migrate: {va1['data']['reconcile']}")
+        check(backup.is_file() and (backup.stat().st_mode & 0o777) == 0o400, f"{label}: backup missing or not 0400: {backup}")
+        bst = mig_status(backup, label + " backup")
+        check((bst["kind"], bst["schema_version"], bst["db_id"]) == ("older", version, st0["db_id"]), f"{label}: backup is not the pre-migration file: {bst}")
+        check(mig_audit_rows(backup) == rows_before and mig_data_rows(backup) == data_before, f"{label}: backup content differs from the pre-migration file")
+        return data
+
+    mig_fresh = mig_root / "fresh" / "crm.db"
+
+    current_step, current_feature, current_entry = "migrate.requires_backup", "migrate-v3-v4", "./crm migrate"
+    rb_db = mig_copy("v4-real")
+    rb_sha = mig_sha(rb_db)
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--actor", "mig-agent"], db_env=str(rb_db))
+    mig_refused(rc, res, "invalid_args", "missing --backup-out", rb_db, rb_sha, None)
+    check("--backup-out" in res["error"]["message"], f"missing --backup-out must be named: {res}")
+    rb_backup = mig_backup_path("rb")
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--backup-out", str(rb_backup), "--actor", "mig-agent"], db_env=str(rb_db))
+    mig_refused(rc, res, "invalid_args", "missing --yes", rb_db, rb_sha, rb_backup)
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(rb_backup)], db_env=str(rb_db))
+    mig_refused(rc, res, "missing_actor", "missing actor", rb_db, rb_sha, rb_backup)
+    rb_existing = mig_out / "existing.db"
+    rb_existing.write_bytes(b"keep me")
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(rb_existing), "--actor", "mig-agent"], db_env=str(rb_db))
+    mig_refused(rc, res, "refused", "existing --backup-out", rb_db, rb_sha, None)
+    check(rb_existing.read_bytes() == b"keep me", "an existing --backup-out file was overwritten")
+    for label, path in (
+        ("same directory as the DB", rb_db.parent / "backup.db"),
+        ("the DB itself", rb_db),
+        ("inside the repo (real)", Path(work_dir) / "migrate-backup.db"),
+    ):
+        rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(path), "--actor", "mig-agent"], db_env=str(rb_db))
+        mig_refused(rc, res, "refused", f"--backup-out {label}", rb_db, rb_sha, None if path == rb_db else path)
+    st = mig_status(rb_db, "requires_backup")
+    check((st["kind"], st["schema_version"]) == ("older", 4), f"refusals must leave the file at v4: {st}")
+    record_step(current_step, current_feature, current_entry, True, "migrate refused a missing --backup-out or --yes (invalid_args) and actor (missing_actor), and an existing, same-directory, self, or in-repo backup path (refused); file bytes unchanged and no backup left behind")
+
+    current_step, current_feature, current_entry = "migrate.v3_to_v5", "migrate-v3-v4", "./crm migrate"
+    for fixture in ("v3-demo", "v3-real"):
+        v3_db = mig_copy(fixture)
+        mig_ok(v3_db, fixture, mig_backup_path(fixture), fixture)
+        rc, res = run_crm(current_step, current_feature, ["tier", "list"], db_env=str(v3_db))
+        check(rc == 0 and res["data"]["tiers"] == [], f"{fixture}: a migrated v3 file has no tiers: {res}")
+        rc, res = run_crm(current_step, current_feature, ["contact", "show", "1"], db_env=str(v3_db))
+        check(rc == 0 and res["data"]["contact"]["tier"] is None, f"{fixture}: contacts are untiered after v3 migration: {res}")
+    record_step(current_step, current_feature, current_entry, True, "v3 demo and real fixtures migrated to current v5: envelope, audit rows byte for byte plus one migrate entry, data rows unchanged, verify-audit clean (real reconcile ok), 0400 backup of the v3 file, no tiers")
+
+    current_step, current_feature, current_entry = "migrate.v4_to_v5", "migrate-v3-v4", "./crm migrate"
+    v4_db = mig_copy("v4-demo")
+    mig_ok(v4_db, "v4-demo", mig_backup_path("v4-demo"), "v4-demo")
+    v4r_db = mig_copy("v4-real")
+    nconn = sqlite3.connect(str(v4r_db))
+    nconn.execute("DROP TRIGGER crm_meta_immutable")
+    nconn.execute("CREATE TRIGGER crm_meta_immutable BEFORE UPDATE ON crm_meta WHEN 0 BEGIN SELECT RAISE(ABORT, 'never'); END")
+    nconn.commit()
+    nconn.close()
+    mig_ok(v4r_db, "v4-real", mig_backup_path("v4-real"), "v4-real (neutered crm_meta_immutable)")
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(mig_fresh))
+    check(rc == 0, f"fresh real init failed: {res}")
+    check(
+        mig_schema(v4r_db)[("trigger", "crm_meta_immutable")] == mig_schema(mig_fresh)[("trigger", "crm_meta_immutable")],
+        "the neutered crm_meta_immutable trigger was not rebuilt from the shipped SQL",
+    )
+    rc, res = run_crm(current_step, current_feature, ["contact", "show", "1"], db_env=str(v4r_db))
+    check(rc == 0 and res["data"]["contact"]["tier"] == "vip", f"v4 tier assignment lost: {res}")
+    rc, res = run_crm(current_step, current_feature, ["tier", "list"], db_env=str(v4r_db))
+    check(rc == 0 and [(t["name"], t["cadence_days"]) for t in res["data"]["tiers"]] == [("vip", 14), ("quarterly", 90)], f"v4 tiers lost: {res}")
+    record_step(current_step, current_feature, current_entry, True, "v4 demo and real fixtures migrated to current v5 with tiers and tier assignments kept; a neutered crm_meta_immutable (same name, WHEN 0) was replaced by the shipped trigger")
+
+    current_step, current_feature, current_entry = "migrate.refuses_broken_chain", "migrate-v3-v4", "./crm migrate"
+    for fixture in ("v4-real", "v3-demo"):
+        bc_db = mig_copy(fixture)
+        mig_tamper(bc_db, "UPDATE audit_entries SET actor = 'rewritten' WHERE id = 2", ("audit_entries_no_update",))
+        bc_sha = mig_sha(bc_db)
+        bc_backup = mig_backup_path("broken")
+        rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(bc_backup), "--actor", "mig-agent"], db_env=str(bc_db))
+        det = mig_refused(rc, res, "audit_broken", f"broken chain {fixture}", bc_db, bc_sha, bc_backup)
+        check((det.get("reason"), det.get("first_bad_id")) == ("hash_mismatch", 2), f"broken chain {fixture}: expected hash_mismatch at id 2 from the pre-check: {res}")
+        check("Refusing to migrate" in res["error"]["message"], f"broken chain {fixture}: message must say the migration was refused: {res}")
+    record_step(current_step, current_feature, current_entry, True, "v4 real and v3 demo files with a rewritten audit actor were refused before any write (audit_broken, hash_mismatch at id 2); bytes unchanged, no backup")
+
+    current_step, current_feature, current_entry = "migrate.anchor_checked", "migrate-v3-v4", "./crm migrate"
+    ac_db = mig_copy("v4-real")
+    ac_anchor = mig_out / "ac.anchor"
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(ac_anchor), "--anchor-new"], db_env=str(ac_db))
+    check(rc == 0 and ac_anchor.is_file(), f"anchoring the v4 fixture failed: {res}")
+    ac_good = ac_anchor.read_bytes()
+    ac_db_id = ac_good.decode("utf-8").split(":")[0]
+    ac_bad = mig_out / "ac-bad.anchor"
+    ac_bad.write_bytes(ac_good + f"{ac_db_id}:3:{'0' * 64}:0:0\n".encode("utf-8"))
+    ac_bad_bytes = ac_bad.read_bytes()
+    ac_sha = mig_sha(ac_db)
+    ac_backup = mig_backup_path("anchor")
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(ac_backup), "--anchor-file", str(ac_bad), "--actor", "mig-agent"], db_env=str(ac_db))
+    det = mig_refused(rc, res, "audit_broken", "anchor mismatch", ac_db, ac_sha, ac_backup)
+    check(det.get("reason") == "anchor_mismatch", f"expected anchor_mismatch: {res}")
+    check(ac_bad.read_bytes() == ac_bad_bytes, "migrate must never append to the anchor file")
+    tr_db = mig_copy("v4-real")
+    mig_tamper(tr_db, "DELETE FROM audit_entries WHERE id = (SELECT MAX(id) FROM audit_entries)", ("audit_entries_no_delete",))
+    tr_sha = mig_sha(tr_db)
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(tr_db))
+    check(rc == 0 and res["data"]["bad_count"] == 0, f"a truncated chain must still verify without an anchor: {res}")
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(ac_backup), "--anchor-file", str(ac_anchor), "--actor", "mig-agent"], db_env=str(tr_db))
+    det = mig_refused(rc, res, "audit_broken", "truncated chain", tr_db, tr_sha, ac_backup)
+    check(det.get("reason") == "anchor_beyond_tail", f"expected anchor_beyond_tail for the truncated chain: {res}")
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(ac_backup), "--anchor-file", str(ac_anchor), "--actor", "mig-agent"], db_env=str(ac_db))
+    check(rc == 0 and res["data"]["migrated"] is True, f"migrate with a matching anchor file failed: {res}")
+    check(ac_anchor.read_bytes() == ac_good, "migrate appended to a matching anchor file")
+    record_step(current_step, current_feature, current_entry, True, "--anchor-file: a mismatching line and a truncated chain (which verifies on its own) were refused with anchor_mismatch / anchor_beyond_tail, bytes and anchor file unchanged; a matching anchor file let the migration run and was not appended to")
+
+    current_step, current_feature, current_entry = "migrate.refuses_reconcile_mismatch", "migrate-v3-v4", "./crm migrate"
+    for fixture in ("v4-real", "v3-real", "v4-demo"):
+        rm_db = mig_copy(fixture)
+        rconn = sqlite3.connect(str(rm_db))
+        rm_ghost = rconn.execute("SELECT MAX(id) + 1 FROM contacts").fetchone()[0]
+        rconn.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Ghost', '2026-01-01T00:00:00Z')", (rm_ghost,))
+        rconn.execute("UPDATE notes SET body = 'edited behind the CLI' WHERE id = 1")
+        rconn.commit()
+        rconn.close()
+        rm_sha = mig_sha(rm_db)
+        rm_backup = mig_backup_path("reconcile")
+        rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(rm_backup), "--actor", "mig-agent"], db_env=str(rm_db))
+        if fixture.endswith("demo"):
+            check(rc == 0 and res["data"]["migrated"] is True, f"demo files skip reconcile and must migrate: {res}")
+            continue
+        det = mig_refused(rc, res, "audit_broken", f"reconcile mismatch {fixture}", rm_db, rm_sha, rm_backup)
+        check(det.get("reason") == "reconcile_mismatch", f"{fixture}: expected reconcile_mismatch from the pre-check: {res}")
+        check(
+            det.get("problems") == [
+                {"table": "contacts", "id": rm_ghost, "kind": "unaudited_row"},
+                {"table": "notes", "id": 1, "kind": "fields_differ"},
+            ],
+            f"{fixture}: unexpected problem list: {det}",
+        )
+    record_step(current_step, current_feature, current_entry, True, "v4 and v3 real files with an unaudited contact and an edited note were refused with reconcile_mismatch and the problem list, bytes unchanged; the same edit on a demo file migrated (demo skips reconcile)")
+
+    current_step, current_feature, current_entry = "migrate.schema_equals_fresh", "migrate-v3-v4", "./crm migrate"
+    fresh_schema = mig_schema(mig_fresh)
+    for fixture in ("v3-real", "v4-real", "v3-demo", "v4-demo"):
+        sf_db = mig_copy(fixture)
+        rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(mig_backup_path("fresh")), "--actor", "mig-agent"], db_env=str(sf_db))
+        check(rc == 0, f"{fixture}: migrate failed: {res}")
+        got = mig_schema(sf_db)
+        check(set(got) == set(fresh_schema), f"{fixture}: schema objects differ from a fresh v5 init: {sorted(set(got) ^ set(fresh_schema))}")
+        for key, sql in got.items():
+            if fixture.startswith("v3") and key == ("table", "contacts"):
+                check(mig_normalize(sql) == mig_normalize(fresh_schema[key]), f"{fixture}: contacts SQL differs beyond the ADD COLUMN splice: {sql!r}")
+            else:
+                check(sql == fresh_schema[key], f"{fixture}: {key} SQL differs from a fresh v5 init: {sql!r}")
+    record_step(current_step, current_feature, current_entry, True, "every migrated fixture has the same schema objects as a fresh v5 init with identical SQL; only a v3 contacts table differs, by the whitespace ALTER TABLE ADD COLUMN leaves")
+
+    current_step, current_feature, current_entry = "migrate.idempotent", "migrate-v3-v4", "./crm migrate"
+    id_db = mig_copy("v4-real")
+    rc, first = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(mig_backup_path("idem")), "--actor", "mig-agent"], db_env=str(id_db))
+    check(rc == 0 and first["data"]["migrated"] is True, f"first migrate failed: {first}")
+    id_sha = mig_sha(id_db)
+    id_backup = mig_backup_path("idem-second")
+    for label, db_path in (("second run", id_db), ("fresh v5", mig_fresh)):
+        sha_before = mig_sha(db_path)
+        rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(id_backup), "--actor", "mig-agent"], db_env=str(db_path))
+        check(rc == 0 and res.get("ok") is True, f"{label}: migrate on a current file failed: {res}")
+        d = res["data"]
+        check(
+            (d["from_version"], d["to_version"], d["migrated"], d["backup"], d["migrate_audit_id"]) == (5, 5, False, None, None)
+            and d["entries_before"] == d["entries_after"] and d["head_hash_before"] == d["head_hash_after"],
+            f"{label}: expected migrated=false with nothing written: {d}",
+        )
+        check(mig_sha(db_path) == sha_before and not id_backup.exists(), f"{label}: a no-op migrate wrote the DB or a backup")
+    record_step(current_step, current_feature, current_entry, True, "migrate on an already migrated file and on a fresh v5 file returned migrated=false, backup null, entries unchanged; no bytes written and no backup created")
+
+    current_step, current_feature, current_entry = "migrate.triggers_active_after", "migrate-v3-v4", "sqlite3"
+    ta_db = mig_copy("v3-real")
+    rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(mig_backup_path("ta")), "--actor", "mig-agent"], db_env=str(ta_db))
+    check(rc == 0, f"migrate failed: {res}")
+    ta_next = len(mig_data_rows(ta_db)["contacts"]) + 1
+    for label, sql, params, msg in (
+        ("unaudited contacts insert", "INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Ghost', ?)", (ta_next, p1_ts), "contacts insert requires its audit entry"),
+        ("notes update", "UPDATE notes SET body = 'x' WHERE id = 1", (), "notes are append-only"),
+        ("followups delete", "DELETE FROM followups", (), "followups rows are never deleted"),
+        ("audit delete", "DELETE FROM audit_entries", (), "audit_entries is append-only"),
+    ):
+        p1_refused(ta_db, f"after migrate: {label}", lambda c, s=sql, p=params: c.execute(s, p), msg)
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "After Migrate", "--actor", "mig-agent"], db_env=str(ta_db))
+    check(rc == 0 and res["data"]["contact"]["id"] == ta_next, f"CLI write after migrate failed: {res}")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(ta_db))
+    check(rc == 0 and res["data"]["reconcile"]["status"] == "ok", f"verify-audit after migrate and a CLI write: {res}")
+    record_step(current_step, current_feature, current_entry, True, "after migrating a v3 real file, a bare sqlite3 client's unaudited insert, notes update, followups delete, and audit delete were refused by the v5 triggers; a CLI contact add worked and reconcile stayed ok")
+
+    current_step, current_feature, current_entry = "migrate.anchor_still_valid", "migrate-v3-v4", "./crm verify-audit"
+    for fixture in ("v4-real", "v3-real"):
+        av_db = mig_copy(fixture)
+        av_anchor = mig_out / f"still-{fixture}.anchor"
+        rc, va = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(av_anchor), "--anchor-new"], db_env=str(av_db))
+        check(rc == 0, f"{fixture}: anchoring before migrate failed: {va}")
+        av_first = av_anchor.read_text(encoding="utf-8")
+        rc, res = run_crm(current_step, current_feature, ["migrate", "--yes", "--backup-out", str(mig_backup_path("still")), "--actor", "mig-agent"], db_env=str(av_db))
+        check(rc == 0, f"{fixture}: migrate failed: {res}")
+        rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(av_anchor)], db_env=str(av_db))
+        check(rc == 0 and res.get("ok") is True, f"{fixture}: an anchor taken before migrate no longer verifies: {res}")
+        av_lines = av_anchor.read_text(encoding="utf-8").splitlines()
+        check(
+            av_anchor.read_text(encoding="utf-8").startswith(av_first) and len(av_lines) == 2
+            and int(av_lines[1].split(":")[1]) == va["data"]["entries"] + 1,
+            f"{fixture}: expected the old line kept and one new line at entries+1: {av_lines}",
+        )
+    record_step(current_step, current_feature, current_entry, True, "anchor lines written before migrating v4 and v3 real files still verified afterwards; verify-audit appended one line at entries+1")
+
+    current_step, current_feature, current_entry = "migrate.rollback_on_failure", "migrate-v3-v4", "crm module"
+    import contextlib
+    import io
+    import importlib.machinery
+    import importlib.util
+    rf_loader = importlib.machinery.SourceFileLoader("crm_under_test_migrate", os.path.join(work_dir, "crm"))
+    rf_spec = importlib.util.spec_from_loader("crm_under_test_migrate", rf_loader)
+    check(rf_spec is not None, "could not load crm as a module")
+    rf_mod = importlib.util.module_from_spec(rf_spec)
+    sys.modules["crm_under_test_migrate"] = rf_mod
+    rf_loader.exec_module(rf_mod)
+    rf_real_rebuild = rf_mod._rebuild_audit_entries
+    rf_real_meta = rf_mod._rebuild_crm_meta_triggers
+
+    def _rf_rewrite_head(c: sqlite3.Connection) -> None:
+        # A consistent rewrite of the old head after the copy: the chain verifies and the count is right.
+        rf_real_rebuild(c)
+        h = c.execute(
+            "SELECT id, actor, action, entity_type, entity_id, changes_hash, created_at, prev_hash "
+            "FROM audit_entries ORDER BY id DESC LIMIT 1"
+        ).fetchone()
+        c.execute("DROP TRIGGER audit_entries_no_update")
+        c.execute(
+            "UPDATE audit_entries SET actor = 'rewritten', hash = ? WHERE id = ?",
+            (_va_audit_hash(h[7], h[0], "rewritten", h[2], h[3], h[4], h[5], h[6]), h[0]),
+        )
+        c.execute(rf_mod.SHIPPED_SQL_BY_NAME["audit_entries_no_update"])
+
+    def _rf_neuter_meta(c: sqlite3.Connection) -> None:
+        rf_real_meta(c)
+        c.execute("DROP TRIGGER crm_meta_no_delete")
+        c.execute("CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT 1; END")
+
+    def _rf_explode(c: sqlite3.Connection) -> None:
+        rf_real_rebuild(c)
+        raise sqlite3.OperationalError("injected failure after the audit copy")
+
+    rf_saved_env = {k: os.environ.get(k) for k in ("AGENT_CRM_DB", "AGENT_CRM_ACTOR", "AGENT_CRM_EXPECT_MODE")}
+    rf_results: List[str] = []
+    try:
+        for attr, fault, failed in (
+            ("_rebuild_audit_entries", _rf_rewrite_head, ["audit_copy"]),
+            ("_rebuild_crm_meta_triggers", _rf_neuter_meta, ["classify"]),
+            ("_rebuild_audit_entries", _rf_explode, None),
+        ):
+            rf_db = mig_copy("v4-real")
+            rf_sha = mig_sha(rf_db)
+            rf_backup = mig_backup_path("rollback")
+            rf_argv = ["migrate", "--yes", "--backup-out", str(rf_backup), "--actor", "mig-agent"]
+            os.environ.pop("AGENT_CRM_ACTOR", None)
+            os.environ.pop("AGENT_CRM_EXPECT_MODE", None)
+            os.environ["AGENT_CRM_DB"] = str(rf_db)
+            transcript_lines.append(f"## {current_step} [feature={current_feature}] [entry=./crm migrate]")
+            transcript_lines.append(f"$ AGENT_CRM_DB={shlex.quote(str(rf_db))} ./crm {shlex.join(rf_argv)}")
+            transcript_lines.append(f"# in-process: crm loaded as a module, {attr} replaced by the fault {fault.__name__}")
+            rf_out = io.StringIO()
+            original = getattr(rf_mod, attr)
+            setattr(rf_mod, attr, fault)
+            try:
+                with contextlib.redirect_stdout(rf_out):
+                    rf_rc = rf_mod.main(rf_argv)
+            finally:
+                setattr(rf_mod, attr, original)
+            transcript_lines.append(f"exit_code={rf_rc}")
+            transcript_lines.append(f"stdout={rf_out.getvalue().rstrip()}")
+            rf_res = parse_single_json(rf_out.getvalue(), "")
+            check_error(rf_rc, rf_res, 1, "db_error", "migrate", f"rollback {fault.__name__}")
+            if failed is not None:
+                check(rf_res["error"].get("details") == {"reason": "post_check_failed", "failed_checks": failed}, f"{fault.__name__}: expected post_check_failed {failed}: {rf_res}")
+            check(mig_sha(rf_db) == rf_sha, f"{fault.__name__}: the database changed after a failed migration")
+            check(not rf_backup.exists(), f"{fault.__name__}: the backup was not removed after the rollback")
+            check(not Path(str(rf_db) + "-journal").exists() or Path(str(rf_db) + "-journal").stat().st_size == 0, f"{fault.__name__}: hot journal left behind")
+            rf_results.append(fault.__name__)
+    finally:
+        for k, v in rf_saved_env.items():
+            if v is None:
+                os.environ.pop(k, None)
+            else:
+                os.environ[k] = v
+    # Nothing was left in the way: the CLI retry on the last rolled-back file reuses the same backup path.
+    rc, res = run_crm(current_step, current_feature, rf_argv, db_env=str(rf_db))
+    check(rc == 0 and res["data"]["migrated"] is True and rf_backup.is_file(), f"retry after a rolled-back migrate failed: {res}")
+    record_step(current_step, current_feature, current_entry, True, f"injected faults ({', '.join(rf_results)}) made migrate fail with db_error (post_check_failed audit_copy / classify, or the raised error); the file bytes were unchanged and the backup was removed, and a CLI retry with the same --backup-out then migrated")
 
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"
     source_db_after = stat_file(source_db)

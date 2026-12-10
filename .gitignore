@@ -1,4 +1,6 @@
 data/
 *.db
+# Schema v3/v4 demo fixtures for `crm migrate`, built from git history by tests/make_fixtures.py.
+!tests/fixtures/*.db
 __pycache__/
 *.pyc

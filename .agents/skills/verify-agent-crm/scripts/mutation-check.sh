@@ -1369,6 +1369,106 @@ def mut_backup_refuses_older(src: str) -> str:
     )
 
 
+# --- Audit hardening P2 mutants (crm migrate) ---
+# Dropping the ORDER BY alone is equivalent (SQLite scans an INTEGER PRIMARY KEY table in id order),
+# so the out-of-order mutant copies newest first; the live append-only trigger must refuse it.
+
+def mut_migrate_copy_out_of_order(src: str) -> str:
+    return replace_once(
+        src,
+        'SELECT {cols} FROM {MIGRATE_OLD_AUDIT_TABLE} ORDER BY id")',
+        'SELECT {cols} FROM {MIGRATE_OLD_AUDIT_TABLE} ORDER BY id DESC")',
+    )
+
+
+def mut_migrate_skips_head_check(src: str) -> str:
+    return replace_once(
+        src,
+        '    if rows[:n] != pre.audit_rows:\n        failed.append("audit_copy")',
+        '    if False:\n        failed.append("audit_copy")',
+    )
+
+
+def mut_migrate_skips_crm_meta_rebuild(src: str) -> str:
+    return replace_once(
+        src,
+        "    _rebuild_audit_entries(conn)\n    _rebuild_crm_meta_triggers(conn)\n",
+        "    _rebuild_audit_entries(conn)\n",
+    )
+
+
+def mut_migrate_skips_backup(src: str) -> str:
+    return replace_once(
+        src,
+        "        backup_key = _backup_while_locked(target, info, out_path, pre, held_fd)",
+        "        backup_key = None",
+    )
+
+
+def mut_migrate_keeps_schema_version(src: str) -> str:
+    return replace_once(
+        src,
+        '    conn.execute("UPDATE crm_meta SET schema_version = ? WHERE id = 1", (SCHEMA_VERSION,))',
+        '    conn.execute("UPDATE crm_meta SET schema_version = ? WHERE id = 1", (info.schema_version,))',
+    )
+
+
+def mut_migrate_skips_anchor_check(src: str) -> str:
+    return replace_once(
+        src,
+        "    if anchor_file is not None:\n        try:\n            # Read-only use",
+        "    if False:\n        try:\n            # Read-only use",
+    )
+
+
+def mut_migrate_skips_chain_check(src: str) -> str:
+    return replace_once(
+        src,
+        '    if not chain.ok:\n        raise CrmError(\n            "audit_broken",\n            f"Refusing to migrate',
+        '    if False:\n        raise CrmError(\n            "audit_broken",\n            f"Refusing to migrate',
+    )
+
+
+def mut_migrate_skips_reconcile_check(src: str) -> str:
+    return replace_once(
+        src,
+        '    if info.mode == "real":\n        sources = V3_RECONCILE_SOURCES',
+        '    if False:\n        sources = V3_RECONCILE_SOURCES',
+    )
+
+
+def mut_migrate_commits_despite_failed_postcheck(src: str) -> str:
+    return replace_once(
+        src,
+        '    if failed:\n        raise CrmError(\n            "db_error",\n            f"Migration post-check failed',
+        '    if False:\n        raise CrmError(\n            "db_error",\n            f"Migration post-check failed',
+    )
+
+
+def mut_migrate_appends_no_entry(src: str) -> str:
+    return replace_once(
+        src,
+        '    return _append_audit(conn, actor, "migrate", "database", None, changes, now_utc())',
+        "    return int(conn.execute(\"SELECT COALESCE(MAX(id), 0) FROM audit_entries\").fetchone()[0])",
+    )
+
+
+def mut_migrate_backup_out_optional(src: str) -> str:
+    return replace_once(
+        src,
+        '"--backup-out": FlagSpec("backup_out", parse_text, required=True),',
+        '"--backup-out": FlagSpec("backup_out", parse_text, required=False),',
+    )
+
+
+def mut_migrate_current_reports_migrated(src: str) -> str:
+    return replace_once(
+        src,
+        '                "migrated": False, "backup": None,',
+        '                "migrated": True, "backup": None,',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 # --- Cadence tier mutants ---
 
@@ -1781,6 +1881,18 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("audit-p1", "demo_reconcile_reported_ok", "audit.reconcile_demo_skipped", mut_demo_reconcile_reported_ok),
     ("audit-p1", "canonical_check_skipped", "audit.noncanonical_changes", mut_canonical_check_skipped),
     ("audit-p1", "backup_refuses_older", "audit.older_db_readonly", mut_backup_refuses_older),
+    ("audit-p2", "migrate_copy_out_of_order", "migrate.v3_to_v5", mut_migrate_copy_out_of_order),
+    ("audit-p2", "migrate_skips_head_check", "migrate.rollback_on_failure", mut_migrate_skips_head_check),
+    ("audit-p2", "migrate_skips_crm_meta_rebuild", "migrate.v4_to_v5", mut_migrate_skips_crm_meta_rebuild),
+    ("audit-p2", "migrate_skips_backup", "migrate.requires_backup", mut_migrate_skips_backup),
+    ("audit-p2", "migrate_keeps_schema_version", "migrate.v3_to_v5", mut_migrate_keeps_schema_version),
+    ("audit-p2", "migrate_skips_anchor_check", "migrate.anchor_checked", mut_migrate_skips_anchor_check),
+    ("audit-p2", "migrate_skips_chain_check", "migrate.refuses_broken_chain", mut_migrate_skips_chain_check),
+    ("audit-p2", "migrate_skips_reconcile_check", "migrate.refuses_reconcile_mismatch", mut_migrate_skips_reconcile_check),
+    ("audit-p2", "migrate_commits_despite_failed_postcheck", "migrate.rollback_on_failure", mut_migrate_commits_despite_failed_postcheck),
+    ("audit-p2", "migrate_appends_no_entry", "migrate.v3_to_v5", mut_migrate_appends_no_entry),
+    ("audit-p2", "migrate_backup_out_optional", "migrate.requires_backup", mut_migrate_backup_out_optional),
+    ("audit-p2", "migrate_current_reports_migrated", "migrate.idempotent", mut_migrate_current_reports_migrated),
 ]
 
 def parse_shard(raw: str) -> Optional[Tuple[int, int]]:
