@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, symlinkSync, writeFileSync } from 'node:fs';
+import { chmodSync, existsSync, lstatSync, mkdirSync, readFileSync, readlinkSync, statSync, symlinkSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { makeEnv } from './helpers.ts';
 
@@ -146,4 +146,20 @@ test('link: ~/.local/bin being a regular file is reported as foreign, naming the
   assert.ok(out.next_steps.some((s: string) => s.includes(bin) && /not a directory/.test(s)), JSON.stringify(out.next_steps));
   assert.equal(readFileSync(bin, 'utf8'), 'a file');
   assert.equal(out.agent.created, true);
+});
+
+test('setup closes a home folder that is open to others (made by git clone, 755) to 0700, and leaves a private one alone', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  mkdirSync(env.home, { recursive: true });
+  chmodSync(env.home, 0o755);
+  await env.ok('setup', { agent_name: 'alpha', no_link: true });
+  assert.equal(statSync(env.home).mode & 0o777, 0o700);
+  assert.equal(statSync(env.rt.paths.dbPath).mode & 0o777, 0o600);
+  chmodSync(env.home, 0o750);
+  await env.ok('setup', { agent_name: 'alpha', no_link: true });
+  assert.equal(statSync(env.home).mode & 0o777, 0o700, 'a group-readable home is closed too');
+  chmodSync(env.home, 0o700);
+  await env.ok('setup', { agent_name: 'alpha', no_link: true });
+  assert.equal(statSync(env.home).mode & 0o777, 0o700);
 });

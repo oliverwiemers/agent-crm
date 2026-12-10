@@ -3,7 +3,7 @@ import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
 import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join } from 'node:path';
+import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { verifyChain } from '../core/audit.ts';
@@ -22,12 +22,23 @@ export interface Harness {
   /** Present means the harness is installed. `env` is only read for the relocation variable the harness documents. */
   configDir(home: string, env?: Env): string;
   skillPath(home: string, env?: Env): string;
-  mcpSnippet(acrmBin: string, agent: string): string;
+  mcpSnippet(server: McpServer, agent: string): string;
   /** True when other harnesses read the same file, so it must not carry one agent's name. */
   shared: boolean;
   /** The documented variable that moves the harness's directory. */
   relocation: string;
 }
+
+/**
+ * How a harness starts the MCP server: the Node binary that ran `setup`, by its absolute path, and acrm's entry point. An app launched from
+ * the desktop gets a minimal PATH without Homebrew, nvm or fnm, so the launcher (which looks `node` up on PATH) would not start there.
+ */
+export interface McpServer { node: string; script: string }
+/** The flags the launcher (bin/acrm) passes to Node; the snippet passes the same. */
+export const NODE_FLAGS = ['--disable-warning=ExperimentalWarning'];
+export const mcpServer = (rt: Runtime): McpServer => ({ node: process.execPath, script: join(rt.paths.appDir, 'src', 'cli.ts') });
+const serverArgs = (server: McpServer): string[] => [...NODE_FLAGS, server.script, 'mcp'];
+const shellCommand = (server: McpServer): string => [server.node, ...serverArgs(server)].map(shellWord).join(' ');
 
 export const SKILL_NAME = 'agent-crm';
 /** What a skill in a shared location says where an agent name goes. */
@@ -53,7 +64,7 @@ export const HARNESSES: Record<string, Harness> = {
     name: 'claude-code', shared: false, relocation: 'CLAUDE_CONFIG_DIR',
     configDir: claudeCodeDir,
     skillPath: (home, env) => join(claudeCodeDir(home, env), 'skills', SKILL_NAME, 'SKILL.md'),
-    mcpSnippet: (bin, agent) => `claude mcp add --scope user acrm --env ACRM_AGENT=${shellWord(agent)} -- ${shellWord(bin)} mcp`,
+    mcpSnippet: (server, agent) => `claude mcp add --scope user acrm --env ACRM_AGENT=${shellWord(agent)} -- ${shellCommand(server)}`,
   },
   // https://learn.chatgpt.com/docs/build-skills (was https://developers.openai.com/codex/skills; user skills: "$HOME/.agents/skills", SKILL.md must have name and description).
   // The skill location is not under CODEX_HOME, so only the detection directory follows CODEX_HOME (read in the official repo and the facts file; the skills page does not mention it).
@@ -62,7 +73,7 @@ export const HARNESSES: Record<string, Harness> = {
     name: 'codex', shared: true, relocation: 'CODEX_HOME',
     configDir: (home, env = {}) => absoluteOr(env.CODEX_HOME, join(home, '.codex')),
     skillPath: (home) => join(home, '.agents', 'skills', SKILL_NAME, 'SKILL.md'),
-    mcpSnippet: (bin, agent) => `codex mcp add acrm --env ACRM_AGENT=${shellWord(agent)} -- ${shellWord(bin)} mcp`,
+    mcpSnippet: (server, agent) => `codex mcp add acrm --env ACRM_AGENT=${shellWord(agent)} -- ${shellCommand(server)}`,
   },
   // https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/user-guide/features/skills.md (user skills: "~/.hermes/skills/", name and description needed)
   // https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/reference/environment-variables.md (HERMES_HOME: "configuration and user-data home", default ~/.hermes)
@@ -71,13 +82,13 @@ export const HARNESSES: Record<string, Harness> = {
     name: 'hermes', shared: false, relocation: 'HERMES_HOME',
     configDir: hermesDir,
     skillPath: (home, env) => join(hermesDir(home, env), 'skills', SKILL_NAME, 'SKILL.md'),
-    mcpSnippet: (bin, agent) => `Add this under mcp_servers: in Hermes's config.yaml (~/.hermes/config.yaml, or $HERMES_HOME/config.yaml), then restart Hermes:\n  acrm:\n    command: ${JSON.stringify(bin)}\n    args: ["mcp"]\n    env:\n      ACRM_AGENT: ${JSON.stringify(agent)}`,
+    mcpSnippet: (server, agent) => `Add this under mcp_servers: in Hermes's config.yaml (~/.hermes/config.yaml, or $HERMES_HOME/config.yaml), then restart Hermes:\n  acrm:\n    command: ${JSON.stringify(server.node)}\n    args: ${JSON.stringify(serverArgs(server))}\n    env:\n      ACRM_AGENT: ${JSON.stringify(agent)}`,
   },
 };
 
 /** The MCP entry for a harness not in HARNESSES: the common shape of every stdio MCP configuration. */
-export function genericMcpSnippet(acrmBin: string, agent: string): string {
-  return `Register a stdio MCP server in your harness's MCP configuration: ${JSON.stringify({ acrm: { command: acrmBin, args: ['mcp'], env: { ACRM_AGENT: agent } } })}`;
+export function genericMcpSnippet(server: McpServer, agent: string): string {
+  return `Register a stdio MCP server in your harness's MCP configuration: ${JSON.stringify({ acrm: { command: server.node, args: serverArgs(server), env: { ACRM_AGENT: agent } } })}`;
 }
 
 export interface SkillVars { agentName: string; acrmBin: string; harness?: string; shared?: boolean }
@@ -137,6 +148,19 @@ function writeAtomically(path: string, text: string): void {
   }
 }
 
+/**
+ * True when a folder between the harness's own folder and the skill file is a link: the real path of the skill's nearest existing folder
+ * differs from where it would be without links. The harness folder and the home are resolved first, so a home that is itself reached through
+ * a link (the temp folder on macOS) does not count. A skills folder linked to the shared folder does.
+ */
+function throughLink(path: string, configDir: string, home: string): boolean {
+  const base = [configDir, home].find((b) => !relative(b, path).startsWith('..') && existsSync(b));
+  if (base === undefined) return false;
+  let dir = dirname(path);
+  while (!existsSync(dir) && dir !== base) dir = dirname(dir);
+  try { return realpathSync(dir) !== join(realpathSync(base), relative(base, dir)); } catch { return false; }
+}
+
 /** A skill file that is itself a link is written through, so the link stays; anything else is replaced atomically. */
 function writeSkillFile(path: string, text: string): void {
   if (isLink(path)) writeFileSync(path, text);
@@ -170,7 +194,7 @@ export function installSkill(rt: Runtime, harnessName: string, agentName: string
   if (existing === text) return result({ status: 'unchanged', path, text });
   if (mode === 'auto') {
     const keep = (why: string): SkillResult => result({ status: 'kept', path, text, reason: `${why}; pass --skill write to replace it` });
-    if (isLink(path) || isLink(dirname(path))) return keep(`${path} is reached through a symlink, so it may be shared with another harness`);
+    if (isLink(path) || throughLink(path, harness.configDir(home, rt.env), home)) return keep(`${path} is reached through a symlink, so it may be shared with another harness`);
     if (existing !== null) {
       const mark = MARKER.exec(existing);
       if (mark === null) return keep(`${path} exists but was not written by acrm setup (it has no acrm marker)`);
@@ -318,14 +342,25 @@ function detectedHarness(rt: Runtime): Harness | null {
 function skillCheck(rt: Runtime): Check {
   const template = (() => { try { return readTemplate(rt); } catch { return null; } })();
   const current = template === null ? null : templateTag(template);
-  const found: { path: string; tag: string | null }[] = [];
+  const found: { path: string; harness: string; tag: string | null; owner: string | null }[] = [];
   for (const h of Object.values(HARNESSES)) {
     const path = h.skillPath(userHome(rt), rt.env);
-    try { found.push({ path, tag: MARKER.exec(readFileSync(path, 'utf8'))?.[1] ?? null }); } catch { /* not installed there */ }
+    try {
+      const mark = MARKER.exec(readFileSync(path, 'utf8'));
+      found.push({ path, harness: h.name, tag: mark?.[1] ?? null, owner: mark?.[2] ?? null });
+    } catch { /* not installed there */ }
   }
-  const setup = `run ${cmd(rt, 'setup --agent-name <your-name> --harness <your-harness> --skill write')} (harness: ${Object.keys(HARNESSES).join(', ')}); for another harness, store the skill.text it returns in your own instructions`;
-  if (found.length === 0) return fail('skill', 'warn', 'no harness has the acrm skill, so a new session will not know about the CRM', setup);
-  if (!found.some((f) => f.tag === current)) return fail('skill', 'warn', `the skill at ${found[0]!.path} is out of date`, setup);
+  if (found.length === 0) {
+    // No file exists at any known location, so --skill write replaces nobody's skill here.
+    return fail('skill', 'warn', 'no harness has the acrm skill, so a new session will not know about the CRM',
+      `run ${cmd(rt, 'setup --agent-name <your-name> --harness <your-harness> --skill write')} (harness: ${Object.keys(HARNESSES).join(', ')}); for another harness, store the skill.text it returns in your own instructions`);
+  }
+  const stale = found.filter((f) => f.tag !== current);
+  if (stale.length > 0) {
+    // Setup again with the arguments that wrote each file refreshes it; --skill write would replace a skill written for another agent.
+    const again = stale.map((f) => `${cmd(rt, `setup --agent-name ${f.owner === null || f.owner === SHARED_MARK ? '<your-name>' : shellWord(f.owner)} --harness ${f.harness}`)}`);
+    return fail('skill', 'warn', `out of date: ${stale.map((f) => f.path).join(', ')}`, `run setup again with the same arguments as before: ${again.join('; ')}`);
+  }
   return pass('skill', 'warn', found.map((f) => f.path).join(', '));
 }
 
@@ -404,7 +439,7 @@ function devEndpointsCheck(rt: Runtime): Check {
 
 function mcpCheck(rt: Runtime): Check {
   const harness = detectedHarness(rt);
-  const snippet = (harness?.mcpSnippet ?? genericMcpSnippet)(launcherPath(rt), SHARED_AGENT_NAME);
+  const snippet = (harness?.mcpSnippet ?? genericMcpSnippet)(mcpServer(rt), SHARED_AGENT_NAME);
   return pass('mcp', 'warn', `optional, to use the CRM as MCP tools (${harness?.name ?? 'generic'}): ${snippet}`);
 }
 

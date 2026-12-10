@@ -1,4 +1,4 @@
-import { lstatSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
+import { chmodSync, lstatSync, mkdirSync, realpathSync, statSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AcrmError } from '../core/errors.ts';
@@ -11,7 +11,7 @@ import type { Runtime } from '../core/types.ts';
 import type { Schema } from '../core/validate.ts';
 import { VERSION } from '../version.ts';
 import { AGENT_NAME_PATTERN } from './agents.ts';
-import { genericMcpSnippet, HARNESSES, installSkill, launcherPath, shellWord } from './install.ts';
+import { genericMcpSnippet, HARNESSES, installSkill, launcherPath, mcpServer, shellWord } from './install.ts';
 import type { SkillResult } from './install.ts';
 
 type LinkStatus = 'created' | 'exists' | 'skipped' | 'foreign';
@@ -23,6 +23,15 @@ function isLauncherLink(path: string, target: string): boolean {
 
 function exists(path: string): boolean {
   try { lstatSync(path); return true; } catch { return false; }
+}
+
+/**
+ * The home holds the database, the tokens and the backups. A home that `git clone` created (the app folder lives in it) is 755: close it to
+ * 0700 when it is wider than that and belongs to this user. Someone else's folder is left alone.
+ */
+function closeHome(home: string): void {
+  const st = statSync(home);
+  if ((st.mode & 0o077) !== 0 && st.uid === process.getuid?.()) chmodSync(home, 0o700);
 }
 
 interface LinkReport { path: string; status: LinkStatus; blocker?: string }
@@ -75,10 +84,11 @@ const setup: CommandDef = {
         .run(ctx.newId('agt'), args.agent_name, args.harness, role, ctx.now, ctx.now);
       agent = { name: args.agent_name, role };
     }
+    closeHome(ctx.rt.paths.home);
     const { blocker, ...link } = linkLauncher(ctx.rt, args.no_link === true);
     const launcher = shellWord(launcherPath(ctx.rt));
     const skill = installSkill(ctx.rt, args.harness ?? 'generic', agent.name, args.skill ?? 'auto');
-    const mcp = { snippet: (HARNESSES[args.harness ?? 'generic']?.mcpSnippet ?? genericMcpSnippet)(launcherPath(ctx.rt), agent.name) };
+    const mcp = { snippet: (HARNESSES[args.harness ?? 'generic']?.mcpSnippet ?? genericMcpSnippet)(mcpServer(ctx.rt), agent.name) };
     const nextSteps = [
       `Check it works: ${launcher} agent whoami --as ${agent.name}`,
       `Check the install: ${launcher} doctor`,

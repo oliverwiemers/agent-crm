@@ -79,6 +79,31 @@ test('doctor warns about a missing skill and a skill from an older template', as
   assert.match(stale.by.skill!.detail, /out of date/);
 });
 
+test('doctor reports every stale skill, even when another is current, and its fix is setup again with the same arguments, never --skill write', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const home = env.rt.env.HOME!;
+  mkdirSync(join(home, '.claude'));
+  mkdirSync(join(home, '.hermes'));
+  mkdirSync(join(home, '.codex'));
+  const claude = await env.ok('setup', { agent_name: 'tester', harness: 'claude-code', no_link: true });
+  const hermes = await env.ok('setup', { agent_name: 'herm', harness: 'hermes', no_link: true });
+  const codex = await env.ok('setup', { agent_name: 'cody', harness: 'codex', no_link: true });
+  assert.equal((await doctor(env)).by.skill!.ok, true);
+  const age = (path: string, text: string): void => writeFileSync(path, text.replace(/<!-- acrm skill [0-9a-f]{12} /, '<!-- acrm skill 000000000000 '));
+  age(hermes.skill.path, hermes.skill.text);
+  const one = (await doctor(env)).by.skill!;
+  assert.equal(one.ok, false, 'a current claude-code skill does not hide a stale hermes one');
+  assert.ok(one.detail.includes(hermes.skill.path) && !one.detail.includes(claude.skill.path), one.detail);
+  assert.match(one.fix!, /setup --agent-name herm --harness hermes/);
+  assert.doesNotMatch(one.fix!, /--skill write/);
+  age(codex.skill.path, codex.skill.text);
+  const two = (await doctor(env)).by.skill!;
+  assert.ok(two.detail.includes(hermes.skill.path) && two.detail.includes(codex.skill.path), two.detail);
+  assert.match(two.fix!, /--harness codex/);
+  assert.doesNotMatch(two.fix!, /--skill write/);
+});
+
 test('doctor never writes: no file or directory is created or changed, and --online may change only the refreshed account\'s secret file', async (t) => {
   const { env, id } = await withAccount(t, (url) => (url === GOOGLE_TOKEN ? { json: { access_token: 'ya29.rotated-access', refresh_token: '1//rotated-refresh', expires_in: 3599 } } : { status: 404 }));
   const before = snapshot(env);

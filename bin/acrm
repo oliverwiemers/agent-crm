@@ -1,12 +1,29 @@
 #!/bin/sh
 # acrm launcher: resolve our real path through symlinks, then run src/cli.ts.
+# Without a usable Node it prints one JSON envelope that says which problem it is and what to do.
 fail() {
-  printf '%s\n' '{"ok":false,"error":{"code":"internal","message":"Node.js 22.18 or newer is required to run acrm.","hint":"Install Node.js 22.18 or newer and make sure `node` is on PATH."}}'
+  printf '{"ok":false,"error":{"code":"internal","message":"%s","hint":"%s"}}\n' "$1" "$2"
   exit 1
 }
 
-if ! command -v node >/dev/null 2>&1; then fail; fi
-node -e 'const [a,b]=process.versions.node.split(".").map(Number);process.exit(a>22||(a===22&&b>=18)?0:1)' || fail
+if ! command -v node >/dev/null 2>&1; then
+  fail 'acrm needs Node.js 22.18 or newer, and no `node` was found on PATH.' \
+    'Install Node.js 22.18 or newer, or put the folder that holds node on PATH. An app that starts the MCP server without a shell sees only a minimal PATH: register the MCP snippet that acrm setup prints, which names Node by its full path.'
+fi
+version=$(node -e 'process.stdout.write(process.versions.node)' 2>/dev/null)
+case "$version" in
+  ''|*[!0-9.]*) version=unknown ;;
+esac
+major=${version%%.*}
+rest=${version#*.}
+minor=${rest%%.*}
+case "$major$minor" in
+  ''|*[!0-9]*) major=0; minor=0 ;;
+esac
+if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 18 ]; }; then
+  fail "The node on PATH is version $version, older than 22.18, which acrm needs." \
+    'Install Node.js 22.18 or newer and put it first on PATH: `node --version` must print v22.18 or newer. Then run acrm setup again (same arguments) so the MCP snippet names the new Node.'
+fi
 
 self=$0
 while [ -L "$self" ]; do

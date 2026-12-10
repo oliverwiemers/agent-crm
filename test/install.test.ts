@@ -124,19 +124,87 @@ for (const shared of [false, true]) {
   });
 }
 
-test('the Claude Code and Codex MCP snippets are exact, and a POSIX shell splits them into the expected arguments (launcher path with a space)', () => {
-  const bin = '/opt/my app/bin/acrm';
+test('the Claude Code and Codex MCP snippets are exact, and a POSIX shell splits them into the expected arguments (Node and app paths with a space)', () => {
+  const server = { node: '/opt/my node/bin/node', script: '/opt/my app/src/cli.ts' };
+  const run = ['/opt/my node/bin/node', '--disable-warning=ExperimentalWarning', '/opt/my app/src/cli.ts', 'mcp'];
+  const tail = "-- '/opt/my node/bin/node' --disable-warning=ExperimentalWarning '/opt/my app/src/cli.ts' mcp";
   const cases: [string, string, string[]][] = [
-    ['claude-code', "claude mcp add --scope user acrm --env ACRM_AGENT=wendy -- '/opt/my app/bin/acrm' mcp", ['claude', 'mcp', 'add', '--scope', 'user', 'acrm', '--env', 'ACRM_AGENT=wendy', '--', bin, 'mcp']],
-    ['codex', "codex mcp add acrm --env ACRM_AGENT=wendy -- '/opt/my app/bin/acrm' mcp", ['codex', 'mcp', 'add', 'acrm', '--env', 'ACRM_AGENT=wendy', '--', bin, 'mcp']],
+    ['claude-code', `claude mcp add --scope user acrm --env ACRM_AGENT=wendy ${tail}`, ['claude', 'mcp', 'add', '--scope', 'user', 'acrm', '--env', 'ACRM_AGENT=wendy', '--', ...run]],
+    ['codex', `codex mcp add acrm --env ACRM_AGENT=wendy ${tail}`, ['codex', 'mcp', 'add', 'acrm', '--env', 'ACRM_AGENT=wendy', '--', ...run]],
   ];
   for (const [name, exact, args] of cases) {
-    const snippet = HARNESSES[name]!.mcpSnippet(bin, 'wendy');
+    const snippet = HARNESSES[name]!.mcpSnippet(server, 'wendy');
     assert.equal(snippet, exact, name);
     const split = spawnSync('sh', ['-c', `printf '%s\\n' ${snippet}`], { encoding: 'utf8' });
     assert.equal(split.status, 0, split.stderr);
     assert.deepEqual(split.stdout.split('\n').slice(0, -1), args, name);
   }
+});
+
+/** The command and arguments a harness would start, read back out of each snippet format. */
+function serverOf(snippet: string): { command: string; args: string[]; agent: string } {
+  if (/^(claude|codex) mcp add /.test(snippet)) {
+    const words = spawnSync('sh', ['-c', `printf '%s\\n' ${snippet}`], { encoding: 'utf8' }).stdout.split('\n').slice(0, -1);
+    const [command, ...args] = words.slice(words.indexOf('--') + 1);
+    return { command: command!, args, agent: words.find((w) => w.startsWith('ACRM_AGENT='))!.slice('ACRM_AGENT='.length) };
+  }
+  if (snippet.includes('mcp_servers:')) {
+    const field = (name: string): string => new RegExp(`^\\s+${name}: (.+)$`, 'm').exec(snippet)![1]!;
+    return { command: JSON.parse(field('command')), args: JSON.parse(field('args')), agent: JSON.parse(field('ACRM_AGENT')) };
+  }
+  const entry = JSON.parse(snippet.slice(snippet.indexOf('{'))).acrm;
+  return { command: entry.command, args: entry.args, agent: entry.env.ACRM_AGENT };
+}
+
+test('every harness\'s MCP snippet starts the server with no shell and a minimal PATH (env -i PATH=/usr/bin:/bin): it answers initialize', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  for (const harness of ['claude-code', 'codex', 'hermes', 'some-new-harness']) {
+    const snippet: string = (await env.ok('setup', setupArgs(harness, { skill: 'skip' }))).mcp.snippet;
+    const server = serverOf(snippet);
+    assert.equal(server.command, process.execPath, `${harness}: the Node that ran setup, by its absolute path`);
+    assert.equal(server.agent, 'alpha');
+    // Exactly what an app launched from the desktop passes: a minimal PATH, and nothing of the shell's environment (HOME and ACRM_HOME keep the run hermetic).
+    const child = spawnSync(server.command, server.args, {
+      env: { PATH: '/usr/bin:/bin', HOME: userHome(env), ACRM_HOME: env.rt.paths.home, ACRM_AGENT: server.agent },
+      input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } } })}\n`,
+      encoding: 'utf8',
+    });
+    assert.equal(child.stderr, '', harness);
+    const reply = JSON.parse(child.stdout.split('\n')[0]!);
+    assert.equal(reply.jsonrpc, '2.0', harness);
+    assert.equal(reply.id, 1);
+    assert.equal(reply.result.serverInfo.name, 'agent-crm', `${harness}: ${child.stdout}`);
+  }
+});
+
+test('the launcher says which: no node on PATH, or a node older than 22.18; each as one JSON envelope with what to do', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'acrm-launcher-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const empty = join(dir, 'empty');
+  const old = join(dir, 'old');
+  mkdirSync(empty);
+  mkdirSync(old);
+  writeFileSync(join(old, 'node'), '#!/bin/sh\nprintf 20.11.0\n');
+  chmodSync(join(old, 'node'), 0o755);
+  const launcher = new URL('../bin/acrm', import.meta.url).pathname;
+  const run = (path: string) => spawnSync(launcher, ['version'], { env: { PATH: path, HOME: join(dir, 'home'), ACRM_HOME: join(dir, 'acrm') }, encoding: 'utf8' });
+
+  const missing = run(empty);
+  assert.equal(missing.status, 1);
+  const none = JSON.parse(missing.stdout);
+  assert.equal(none.ok, false);
+  assert.match(none.error.message, /no `node` was found on PATH/);
+  assert.match(none.error.hint, /PATH/);
+  assert.match(none.error.hint, /setup/, 'it points an app without a shell at the snippet setup prints');
+
+  const older = run(old);
+  assert.equal(older.status, 1);
+  const tooOld = JSON.parse(older.stdout);
+  assert.match(tooOld.error.message, /20\.11\.0/);
+  assert.match(tooOld.error.message, /older than 22\.18/);
+  assert.match(tooOld.error.hint, /node --version/);
+  assert.notEqual(none.error.message, tooOld.error.message);
 });
 
 const setupArgs = (harness: string, extra: Record<string, unknown> = {}) => ({ agent_name: 'alpha', harness, no_link: true, ...extra });
@@ -152,7 +220,7 @@ test('setup writes the skill for claude-code when ~/.claude exists, and only ret
   assert.ok(!/\{\{/.test(absent.skill.text));
   assert.deepEqual(filesUnder(home), [], 'nothing is written without the harness directory');
   assert.ok(absent.next_steps.some((s: string) => /skill\.text/.test(s) && /persistent instructions/.test(s)));
-  assert.match(absent.mcp.snippet, /^claude mcp add --scope user acrm --env ACRM_AGENT=alpha -- \S+ mcp$/);
+  assert.match(absent.mcp.snippet, /^claude mcp add --scope user acrm --env ACRM_AGENT=alpha -- \S+ --disable-warning=ExperimentalWarning \S+ mcp$/);
 
   mkdirSync(join(home, '.claude'));
   const present = await env.ok('setup', setupArgs('claude-code'));
@@ -575,6 +643,24 @@ test('a symlinked skill file or skill directory is kept in auto mode; write goes
   assert.equal(dirForced.skill.status, 'written');
   assert.equal(lstatSync(skillFile(env2, '.claude', 'skills', 'agent-crm')).isSymbolicLink(), true);
   assert.equal(readFileSync(join(realDir, 'SKILL.md'), 'utf8'), dirForced.skill.text);
+});
+
+test('a skills folder linked to the shared folder (~/.claude/skills -> ~/.agents/skills) counts as shared: auto keeps out of it', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  const shared = skillFile(env, '.agents', 'skills');
+  mkdirSync(join(shared, 'agent-crm'), { recursive: true });
+  mkdirSync(skillFile(env, '.claude'));
+  symlinkSync(shared, skillFile(env, '.claude', 'skills'));
+  const out = await env.ok('setup', setupArgs('claude-code'));
+  assert.equal(out.skill.status, 'kept');
+  assert.match(out.skill.reason, /symlink/);
+  assert.deepEqual(readdirSync(join(shared, 'agent-crm')), [], 'no private skill, with this agent\'s name, was written into the shared folder');
+  // A home that is itself reached through a link (the temp folder on macOS is) is not a reason to keep out.
+  const plain = makeEnv({ setup: false });
+  t.after(plain.dispose);
+  mkdirSync(skillFile(plain, '.claude'));
+  assert.equal((await plain.ok('setup', setupArgs('claude-code'))).skill.status, 'written');
 });
 
 test('the same agent running setup again after the template changed gets written; the shared location is unchanged for any agent', async (t) => {
