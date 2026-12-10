@@ -20,4 +20,5 @@ Default demo seed counts are proven by the `init` step in [`init-reset-safety.md
 - [Modes and paths](./modes-and-paths.md): create `real` databases outside the repo with strict permissions and path guards.
 - [Backup](./backup.md): snapshot databases into read-only backups in a separate directory and follow the restore flow.
 - [Migration](./migration.md): upgrade schema v3/v4 files to v5 in place with `crm migrate` after a verified backup, keeping the audit chain and earlier anchors valid.
+- [Anchor publishing](./anchor-publish.md): check an anchor file read-only with `verify-audit --anchor-readonly`, publish anchor lines to a separate git repository with `scripts/anchor-publish.sh`, and re-check the published history from a fresh clone with `scripts/anchor-verify.sh`.
 - [Error envelope](./error-envelope.md): rely on strict flag parsing, deterministic error precedence, exit codes, and plain-text `--help`.

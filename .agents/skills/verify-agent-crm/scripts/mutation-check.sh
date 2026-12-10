@@ -19,7 +19,7 @@ fi
 
 PYTHON_BIN="${VERIFY_PYTHON:-python3}"
 
-"$PYTHON_BIN" - "$SOURCE_DIR" "$VERIFY_SCRIPT" <<'PY'
+"$PYTHON_BIN" - "$SOURCE_DIR" "$VERIFY_SCRIPT" "$DEFAULT_REPO_DIR" <<'PY'
 from __future__ import annotations
 
 import json
@@ -35,6 +35,7 @@ from typing import Callable, List, Optional, Tuple
 
 source_dir = Path(sys.argv[1])
 verify_script = Path(sys.argv[2])
+default_repo_dir = Path(sys.argv[3])
 
 
 def replace_once(src: str, old: str, new: str) -> str:
@@ -1470,6 +1471,105 @@ def mut_migrate_current_reports_migrated(src: str) -> str:
     )
 
 
+# --- Audit hardening P3 mutants: verify-audit --anchor-readonly (crm) and scripts/anchor-publish.sh ---
+
+def mut_anchor_readonly_still_appends(src: str) -> str:
+    return replace_once(
+        src,
+        "    if line_to_append is not None and not anchor_readonly:",
+        "    if line_to_append is not None:",
+    )
+
+
+def mut_anchor_readonly_creates_missing(src: str) -> str:
+    return replace_once(
+        src,
+        '        elif anchor_readonly:\n            raise CrmError(\n                "invalid_args",\n'
+        '                f"Anchor file does not exist (--anchor-readonly never creates it): {anchor_path}",\n            )',
+        "        elif anchor_readonly:\n            anchor_new, anchor_readonly = True, False",
+    )
+
+
+def mut_publish_no_ancestry_check(src: str) -> str:
+    return replace_once(
+        src,
+        'if [ -n "$prev" ] && ! g merge-base --is-ancestor "$prev" "$remote" 2>/dev/null; then',
+        'if false; then',
+    )
+
+
+def mut_publish_no_append_only_check(src: str) -> str:
+    return replace_once(
+        src,
+        'anchor_check_history "$ANCHOR_CLONE" "$range" "$log_rel" "$tmp" || hist_rc=$?',
+        'hist_rc=0',
+    )
+
+
+def mut_publish_no_lineage_pin(src: str) -> str:
+    return replace_once(
+        src,
+        'if [ "$db_id" != "$EXPECT_DB_ID" ]; then',
+        'if [ -z "$db_id" ]; then',
+    )
+
+
+def mut_publish_push_failure_alarm(src: str) -> str:
+    return replace_once(
+        src,
+        '    anchor_retry "push to the anchors remote failed',
+        '    anchor_alarm 2 "push to the anchors remote failed',
+    )
+
+
+def mut_publish_despite_verify_failure(src: str) -> str:
+    return replace_once(
+        src,
+        'if ! "$CRM" "${verify_args[@]}" > "$ANCHOR_STATE/last_verify.json" 2>"$tmp/verify.err"; then',
+        'if ! { "$CRM" "${verify_args[@]}" > "$ANCHOR_STATE/last_verify.json" 2>"$tmp/verify.err" || true; }; then',
+    )
+
+
+def mut_publish_missing_log_not_alarm(src: str) -> str:
+    return replace_once(
+        src,
+        '    if [ "$first" -ne 1 ]; then\n        anchor_alarm 5 "no published log: $log_rel is missing',
+        '    if false; then\n        anchor_alarm 5 "no published log: $log_rel is missing',
+    )
+
+
+def mut_publish_unchanged_not_silent(src: str) -> str:
+    return replace_once(
+        src,
+        'if [ -n "$(g status --porcelain -- "$log_rel")" ]; then',
+        'if true; then',
+    )
+
+
+def mut_verify_no_history_check(src: str) -> str:
+    return replace_once(
+        src,
+        'anchor_check_history "$clone" HEAD "$log_rel" "$tmp" || hist_rc=$?',
+        'hist_rc=0',
+    )
+
+
+# Mutants that patch a file other than crm (path relative to the repo root). The patched file is written
+# into the mutant's source dir next to unchanged copies of the other anchor scripts; verify-loop.sh then
+# takes scripts/ from there instead of from this checkout.
+ANCHOR_SCRIPT_FILES = ("anchor-common.sh", "anchor-publish.sh", "anchor-verify.sh")
+MUTANT_TARGETS = {
+    "publish_no_ancestry_check": "scripts/anchor-publish.sh",
+    "publish_no_append_only_check": "scripts/anchor-publish.sh",
+    "publish_no_lineage_pin": "scripts/anchor-publish.sh",
+    "publish_push_failure_alarm": "scripts/anchor-publish.sh",
+    "publish_despite_verify_failure": "scripts/anchor-publish.sh",
+    "publish_missing_log_not_alarm": "scripts/anchor-publish.sh",
+    "publish_unchanged_not_silent": "scripts/anchor-publish.sh",
+    "verify_no_history_check": "scripts/anchor-verify.sh",
+}
+
+
 # (group, name, expected_failed_step, mutator)
 # --- Cadence tier mutants ---
 
@@ -1894,7 +1994,22 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("audit-p2", "migrate_appends_no_entry", "migrate.v3_to_v5", mut_migrate_appends_no_entry),
     ("audit-p2", "migrate_backup_out_optional", "migrate.requires_backup", mut_migrate_backup_out_optional),
     ("audit-p2", "migrate_current_reports_migrated", "migrate.idempotent", mut_migrate_current_reports_migrated),
+    ("audit-p3", "anchor_readonly_still_appends", "anchor.readonly_verify", mut_anchor_readonly_still_appends),
+    ("audit-p3", "anchor_readonly_creates_missing", "anchor.readonly_verify", mut_anchor_readonly_creates_missing),
+    ("audit-p3", "publish_no_ancestry_check", "anchor.remote_rewrite_detected", mut_publish_no_ancestry_check),
+    ("audit-p3", "publish_no_append_only_check", "anchor.fast_forward_edit_detected", mut_publish_no_append_only_check),
+    ("audit-p3", "publish_no_lineage_pin", "anchor.lineage_pinned", mut_publish_no_lineage_pin),
+    ("audit-p3", "publish_push_failure_alarm", "anchor.push_failure_not_alarm", mut_publish_push_failure_alarm),
+    ("audit-p3", "publish_despite_verify_failure", "anchor.rewrite_detected", mut_publish_despite_verify_failure),
+    ("audit-p3", "publish_missing_log_not_alarm", "anchor.first_publish", mut_publish_missing_log_not_alarm),
+    ("audit-p3", "publish_unchanged_not_silent", "anchor.unchanged_silent", mut_publish_unchanged_not_silent),
+    ("audit-p3", "verify_no_history_check", "anchor.verify_fresh_clone", mut_verify_no_history_check),
 ]
+
+_stale_targets = sorted(set(MUTANT_TARGETS) - {m[1] for m in MUTANTS})
+if _stale_targets:
+    raise RuntimeError(f"MUTANT_TARGETS names mutants not in MUTANTS: {_stale_targets}")
+
 
 def parse_shard(raw: str) -> Optional[Tuple[int, int]]:
     """Parse MUTANT_SHARD=k/n (1-based, 1 <= k <= n). Empty/unset means no sharding."""
@@ -1963,6 +2078,11 @@ if list_only:
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
 orig_demo = (source_dir / "demo.json").read_text(encoding="utf-8")
+# Anchor scripts for script mutants: from SOURCE_DIR/scripts when it has them, else from this checkout
+# (the same fallback verify-loop.sh uses).
+anchor_scripts_dir = source_dir / "scripts"
+if not (anchor_scripts_dir / "anchor-publish.sh").is_file():
+    anchor_scripts_dir = default_repo_dir / "scripts"
 
 
 class VerifyTimeout(Exception):
@@ -2034,16 +2154,25 @@ try:
     for group, name, expected_step, mutator in selected_mutants:
         counts = group_counts.setdefault(group, [0, 0])
         counts[1] += 1
-        patched = mutator(orig_crm)
-        if patched == orig_crm:
+        target = MUTANT_TARGETS.get(name, "crm")
+        orig_target = orig_crm if target == "crm" else (anchor_scripts_dir / Path(target).name).read_text(encoding="utf-8")
+        patched = mutator(orig_target)
+        if patched == orig_target:
             raise RuntimeError(f"Mutator {name} produced no diff")
         m_repo = tmp_root / f"mutant-{name}"
         m_ev = tmp_root / f"ev-{name}"
         m_repo.mkdir()
         m_crm = m_repo / "crm"
-        m_crm.write_text(patched, encoding="utf-8")
+        m_crm.write_text(patched if target == "crm" else orig_crm, encoding="utf-8")
         m_crm.chmod(m_crm.stat().st_mode | stat.S_IXUSR)
         (m_repo / "demo.json").write_text(orig_demo, encoding="utf-8")
+        if target != "crm":
+            (m_repo / "scripts").mkdir()
+            for script_name in ANCHOR_SCRIPT_FILES:
+                body = (anchor_scripts_dir / script_name).read_text(encoding="utf-8")
+                m_script = m_repo / "scripts" / script_name
+                m_script.write_text(patched if script_name == Path(target).name else body, encoding="utf-8")
+                m_script.chmod(0o755)
 
         try:
             rc, failed_step, detail = run_verify_against(m_repo, m_ev)

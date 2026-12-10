@@ -2894,8 +2894,13 @@ def _raise_reconcile_mismatch(result: ReconcileResult, prefix: str = "", suffix:
 def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     anchor_file: Optional[str] = args["anchor_file"]
     anchor_new: bool = bool(args["anchor_new"])
+    anchor_readonly: bool = bool(args.get("anchor_readonly", False))
+    if anchor_new and anchor_readonly:
+        raise CrmError("invalid_args", "--anchor-new and --anchor-readonly are mutually exclusive.")
     if anchor_new and anchor_file is None:
         raise CrmError("invalid_args", "--anchor-new requires --anchor-file.")
+    if anchor_readonly and anchor_file is None:
+        raise CrmError("invalid_args", "--anchor-readonly requires --anchor-file.")
 
     anchor_path: Optional[str] = os.path.abspath(anchor_file) if anchor_file is not None else None
     existing_bytes = b""
@@ -2915,6 +2920,11 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
                     "invalid_args",
                     f"Anchor file is empty (pass --anchor-new to initialize it): {anchor_path}",
                 )
+        elif anchor_readonly:
+            raise CrmError(
+                "invalid_args",
+                f"Anchor file does not exist (--anchor-readonly never creates it): {anchor_path}",
+            )
         elif not anchor_new:
             raise CrmError(
                 "invalid_args",
@@ -2969,7 +2979,7 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
     )
     if reconciled is not None:
         _raise_reconcile_mismatch(reconciled)  # before appending: a mismatching DB is never anchored
-    if line_to_append is not None:
+    if line_to_append is not None and not anchor_readonly:  # --anchor-readonly checks, never appends
         _append_anchor_line(anchor_path, existing_bytes, line_to_append, overwrite=is_fresh_anchor)
 
     return info.mode, {
@@ -3578,8 +3588,9 @@ COMMANDS: Dict[Tuple[str, ...], CommandSpec] = {
         {
             "--anchor-file": FlagSpec("anchor_file", parse_text),
             "--anchor-new": FlagSpec("anchor_new", default=False, takes_value=False),
+            "--anchor-readonly": FlagSpec("anchor_readonly", default=False, takes_value=False),
         },
-        False, "crm verify-audit [--anchor-file <path> [--anchor-new]]", handle_verify_audit,
+        False, "crm verify-audit [--anchor-file <path> [--anchor-new | --anchor-readonly]]", handle_verify_audit,
     ),
     ("backup",): CommandSpec(
         "backup", None,

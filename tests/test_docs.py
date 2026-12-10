@@ -87,6 +87,8 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
     "actor_override_ignored",
     "anchor_empty_rebaselines",
     "anchor_n_by_row_id",
+    "anchor_readonly_creates_missing",
+    "anchor_readonly_still_appends",
     "append_audit_skips_prev_hash",
     "audit_by_substring_match",
     "audit_created_at_hardcoded",
@@ -202,6 +204,13 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
     "outside_repo_lexical_only",
     "outside_repo_no_realpath",
     "plain_note_resets_clock",
+    "publish_despite_verify_failure",
+    "publish_missing_log_not_alarm",
+    "publish_no_ancestry_check",
+    "publish_no_append_only_check",
+    "publish_no_lineage_pin",
+    "publish_push_failure_alarm",
+    "publish_unchanged_not_silent",
     "read_creates_db_before_init",
     "real_anchor_outside_repo_removed",
     "real_case_folding_removed",
@@ -239,6 +248,7 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
     "verify_anchor_ignores_r",
     "verify_anchor_skips_beyond_tail",
     "verify_hashes_parsed_changes",
+    "verify_no_history_check",
     "verify_skips_prev_link",
     "verify_stops_at_first_break",
     "whitespace_env_actor_accepted",
@@ -252,6 +262,13 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
 # earlier or adjacent step, or host-isolation checks). Removing a mutant for any
 # other step or adding a new loop step without a mutant fails the coverage test.
 STEPS_WITHOUT_DEDICATED_MUTANT: FrozenSet[str] = frozenset({
+    # Anchor publishing steps whose regressions fail an earlier step first: a publisher that skips
+    # pushing or saving the sha fails anchor.first_publish; a crm that misses anchor_beyond_tail fails
+    # audit.verify_anchor_truncated (verify_anchor_skips_beyond_tail); a publisher that ignores a failed
+    # verify-audit fails anchor.rewrite_detected (publish_despite_verify_failure).
+    "anchor.advance",
+    "anchor.rollback_detected",
+    "anchor.truncation_detected",
     "audit.append_only.after_reset",
     "audit.by_exact",
     "audit.limit",

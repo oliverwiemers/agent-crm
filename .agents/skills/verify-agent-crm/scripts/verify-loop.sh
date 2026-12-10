@@ -151,6 +151,18 @@ if [ ! -d "$FIXTURES_DIR" ]; then
     FIXTURES_DIR="$DEFAULT_REPO_DIR/tests/fixtures"
 fi
 
+# Anchor publisher scripts for the anchor.* steps, copied next to the work copy's crm (their default CRM).
+# mutation-check.sh passes scripts/ only for script mutants; otherwise fall back to this checkout.
+ANCHOR_SCRIPTS_DIR="$SOURCE_DIR/scripts"
+if [ ! -f "$ANCHOR_SCRIPTS_DIR/anchor-publish.sh" ]; then
+    ANCHOR_SCRIPTS_DIR="$DEFAULT_REPO_DIR/scripts"
+fi
+mkdir -p "$WORK_DIR/scripts" || exit 1
+for anchor_script in anchor-common.sh anchor-publish.sh anchor-verify.sh; do
+    cp "$ANCHOR_SCRIPTS_DIR/$anchor_script" "$WORK_DIR/scripts/$anchor_script" || exit 1
+    chmod +x "$WORK_DIR/scripts/$anchor_script" || exit 1
+done
+
 "$PYTHON_BIN" - "$SOURCE_DIR" "$WORK_DIR" "$EVIDENCE_DIR" "$TRANSCRIPT" "$SUMMARY_JSON" "$FIXTURES_DIR" <<'PY' &
 from __future__ import annotations
 
@@ -4493,6 +4505,367 @@ try:
     rc, res = run_crm(current_step, current_feature, rf_argv, db_env=str(rf_db))
     check(rc == 0 and res["data"]["migrated"] is True and rf_backup.is_file(), f"retry after a rolled-back migrate failed: {res}")
     record_step(current_step, current_feature, current_entry, True, f"injected faults ({', '.join(rf_results)}) made migrate fail with db_error (post_check_failed audit_copy / classify, or the raised error); the file bytes were unchanged and the backup was removed, and a CLI retry with the same --backup-out then migrated")
+
+    # Phase 11: anchor publishing (audit hardening P3). verify-audit --anchor-readonly, then
+    # scripts/anchor-publish.sh and scripts/anchor-verify.sh against local bare repos in the loop's
+    # real-mode temp directory (paths with spaces). No network: the "remote" is a local bare repo.
+    ap_root = Path(real_ext_dir) / "anchor publish"
+    ap_root.mkdir()
+    ap_git_env = base_env.copy()
+    for ap_k in [k for k in ap_git_env if k.startswith(("GIT_", "ANCHOR_")) or k in ("EXPECT_DB_ID", "CRM")]:
+        ap_git_env.pop(ap_k)
+    ap_git_env.update({"GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_TERMINAL_PROMPT": "0"})
+    ap_git_id = ["-c", "user.name=verify-loop", "-c", "user.email=verify-loop@example.invalid", "-c", "commit.gpgsign=false"]
+    ap_counter = [0]
+
+    def ap_git(*args: str, cwd: Optional[Path] = None, ok: bool = True) -> subprocess.CompletedProcess:
+        proc = subprocess.run(
+            ["git", *ap_git_id, *args], cwd=None if cwd is None else str(cwd), env=ap_git_env,
+            capture_output=True, text=True, timeout=60,
+        )
+        if ok:
+            check(proc.returncode == 0, f"git {' '.join(args)} failed: {proc.stdout}{proc.stderr}")
+        return proc
+
+    def ap_world(label: str, deny_non_ff: bool = False) -> Dict[str, Any]:
+        """A real DB with two contacts, a bare anchors repo with one initial commit, a clone, and state."""
+        ap_counter[0] += 1
+        root = ap_root / f"{label} {ap_counter[0]}"
+        (root / "state").mkdir(parents=True)
+        w: Dict[str, Any] = {
+            "root": root, "db": root / "db" / "crm.db", "remote": root / "remote anchors.git",
+            "clone": root / "anchors clone", "state": root / "state",
+        }
+        ap_git("init", "--quiet", "--bare", str(w["remote"]))
+        ap_git("symbolic-ref", "HEAD", "refs/heads/main", cwd=w["remote"])
+        if deny_non_ff:
+            ap_git("config", "receive.denyNonFastForwards", "true", cwd=w["remote"])
+        seed = root / "seed"
+        ap_git("clone", "--quiet", str(w["remote"]), str(seed))
+        ap_git("commit", "--quiet", "--allow-empty", "-m", "init", cwd=seed)
+        ap_git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=seed)
+        shutil.rmtree(str(seed))
+        ap_git("clone", "--quiet", str(w["remote"]), str(w["clone"]))
+        rc_w, res_w = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(w["db"]))
+        check(rc_w == 0, f"{label}: real init failed: {res_w}")
+        for name in ("Ada", "Grace"):
+            rc_w, res_w = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", name, "--actor", "anchor-agent"], db_env=str(w["db"]))
+            check(rc_w == 0, f"{label}: contact add failed: {res_w}")
+        rc_w, res_w = run_crm(current_step, current_feature, ["status"], db_env=str(w["db"]))
+        w["db_id"] = res_w["data"]["db_id"]
+        w["log_rel"] = f"anchors/{w['db_id']}.log"
+        return w
+
+    def ap_run(script: str, w: Dict[str, Any], args: List[str], remote_arg: Optional[str] = None) -> Tuple[int, str, str]:
+        """Run scripts/<script> from the work copy (CRM defaults to the work copy's crm) and record it."""
+        global active_proc
+        env = ap_git_env.copy()
+        shown = {"AGENT_CRM_DB": str(w["db"]), "AGENT_CRM_EXPECT_MODE": "real"}
+        if script == "anchor-publish.sh":
+            shown.update({"ANCHOR_CLONE": str(w["clone"]), "ANCHOR_STATE": str(w["state"]), "EXPECT_DB_ID": w["db_id"]})
+        env.update(shown)
+        argv = [os.path.join(work_dir, "scripts", script), *args]
+        if remote_arg is not None:
+            argv.append(remote_arg)
+        transcript_lines.append(f"## {current_step} [feature={current_feature}] [entry=scripts/{script}]")
+        transcript_lines.append(
+            "$ " + " ".join(f"{k}={shlex.quote(v)}" for k, v in shown.items()) + " " + shlex.join(["scripts/" + script, *argv[1:]])
+        )
+        flush_evidence("INCOMPLETE", False, "run did not complete")
+        proc = subprocess.Popen(argv, cwd=str(w["root"]), env=env, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True)
+        active_proc = proc
+        try:
+            out, err = proc.communicate(timeout=120)
+        except subprocess.TimeoutExpired as exc:
+            proc.kill()
+            proc.communicate()
+            raise AssertionError(f"{current_step}: {script} timed out after 120s") from exc
+        finally:
+            active_proc = None
+        transcript_lines.append(f"exit_code={proc.returncode}")
+        transcript_lines.append(f"stdout={out.rstrip()}")
+        if err.strip():
+            transcript_lines.append(f"stderr={err.rstrip()}")
+        flush_evidence("INCOMPLETE", False, "run did not complete")
+        return proc.returncode, out, err
+
+    def ap_ok(w: Dict[str, Any], args: List[str], prefix: str, label: str) -> str:
+        rc_p, out_p, err_p = ap_run("anchor-publish.sh", w, args)
+        check(rc_p == 0 and out_p.startswith(prefix) and err_p == "", f"{label}: expected exit 0 and {prefix!r}, got {rc_p}: {out_p}{err_p}")
+        return out_p
+
+    def ap_alarm(
+        w: Dict[str, Any], code: int, needle: str, label: str, script: str = "anchor-publish.sh", remote_arg: Optional[str] = None,
+    ) -> None:
+        rc_p, out_p, err_p = ap_run(script, w, [], remote_arg)
+        lines = err_p.splitlines()
+        check(rc_p == code, f"{label}: expected exit {code}, got {rc_p}: {out_p}{err_p}")
+        check(
+            len(lines) == 1 and lines[0].startswith("ALARM: ") and needle in lines[0],
+            f"{label}: expected one ALARM line naming {needle!r}: {err_p!r}",
+        )
+
+    def ap_remote_head(w: Dict[str, Any]) -> str:
+        return ap_git("rev-parse", "refs/heads/main", cwd=w["remote"]).stdout.strip()
+
+    def ap_remote_log(w: Dict[str, Any]) -> List[str]:
+        proc = ap_git("show", f"main:{w['log_rel']}", cwd=w["remote"], ok=False)
+        return proc.stdout.splitlines() if proc.returncode == 0 else []
+
+    def ap_saved(w: Dict[str, Any]) -> Optional[str]:
+        path = w["state"] / "last_remote_sha"
+        return path.read_text(encoding="utf-8").strip() if path.exists() else None
+
+    def ap_unpublished(w: Dict[str, Any], head: str, sha: Optional[str], label: str) -> None:
+        check(ap_remote_head(w) == head, f"{label}: the anchors remote moved")
+        check(ap_saved(w) == sha, f"{label}: the saved sha changed")
+
+    def ap_tamper(db_path: Path, fn: Any, drop_like: str) -> None:
+        """Run fn(conn) with the matching triggers dropped, then recreate them identically (one transaction)."""
+        tconn = sqlite3.connect(str(db_path), isolation_level=None)
+        tconn.row_factory = sqlite3.Row
+        try:
+            tconn.execute("BEGIN IMMEDIATE")
+            saved = tconn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name LIKE ?", (drop_like,),
+            ).fetchall()
+            check(bool(saved), f"no triggers match {drop_like}")
+            for row in saved:
+                tconn.execute(f'DROP TRIGGER "{row["name"]}"')
+            fn(tconn)
+            for row in saved:
+                tconn.execute(row["sql"])
+            tconn.execute("COMMIT")
+        finally:
+            tconn.close()
+
+    def ap_rewrite_from(c: sqlite3.Connection, start_id: int) -> None:
+        """Rewrite the actor of entry start_id and re-link every later entry: plain verify-audit still passes."""
+        prev = c.execute("SELECT genesis_hash FROM crm_meta").fetchone()[0]
+        for row in c.execute("SELECT * FROM audit_entries ORDER BY id").fetchall():
+            d = dict(row)
+            if d["id"] == start_id:
+                d["actor"] = "rewritten"
+            if d["id"] >= start_id:
+                d["hash"] = _va_audit_hash(
+                    prev, d["id"], d["actor"], d["action"], d["entity_type"], d["entity_id"], d["changes_hash"], d["created_at"],
+                )
+                c.execute(
+                    "UPDATE audit_entries SET actor = ?, prev_hash = ?, hash = ? WHERE id = ?", (d["actor"], prev, d["hash"], d["id"]),
+                )
+            prev = d["hash"]
+
+    def ap_edit_line_one(evil: Path, log_rel: str) -> bytes:
+        """A fast-forward commit (no force) that zeroes the hash on line 1 of the published log."""
+        path = evil / log_rel
+        original = path.read_bytes()
+        fields = original.split(b"\n")[0].split(b":")
+        fields[2] = b"0" * 64
+        path.write_bytes(b":".join(fields) + original[original.index(b"\n"):])
+        ap_git("commit", "--quiet", "-am", "tidy", cwd=evil)
+        ap_git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=evil)
+        return original
+
+    current_step, current_feature, current_entry = "anchor.readonly_verify", "anchor-publish", "./crm verify-audit"
+    ro_db = ap_root / "readonly" / "crm.db"
+    ro_anchor = ap_root / "readonly anchors" / "crm.anchor"
+    ro_anchor.parent.mkdir()
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(ro_db))
+    check(rc == 0, f"real init failed: {res}")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(ro_anchor), "--anchor-readonly"], db_env=str(ro_db))
+    check_error(rc, res, 2, "invalid_args", "verify-audit", "--anchor-readonly on a missing file")
+    check(not ro_anchor.exists(), "--anchor-readonly created a missing anchor file")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-readonly"], db_env=str(ro_db))
+    check_error(rc, res, 2, "invalid_args", "verify-audit", "--anchor-readonly without --anchor-file")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(ro_anchor), "--anchor-new", "--anchor-readonly"], db_env=str(ro_db))
+    check_error(rc, res, 2, "invalid_args", "verify-audit", "--anchor-new with --anchor-readonly")
+    check(not ro_anchor.exists(), "--anchor-new with --anchor-readonly created the anchor file")
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Ada", "--actor", "anchor-agent"], db_env=str(ro_db))
+    check(rc == 0, f"contact add failed: {res}")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(ro_anchor), "--anchor-new"], db_env=str(ro_db))
+    check(rc == 0 and ro_anchor.is_file(), f"--anchor-new failed: {res}")
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Grace", "--actor", "anchor-agent"], db_env=str(ro_db))
+    check(rc == 0, f"contact add failed: {res}")
+    ro_bytes = ro_anchor.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(ro_anchor), "--anchor-readonly"], db_env=str(ro_db))
+    check(
+        rc == 0 and res.get("ok") is True and res.get("command") == "verify-audit" and res.get("mode") == "real",
+        f"--anchor-readonly on a matching file failed: {res}",
+    )
+    check(
+        (res["data"]["entries"], res["data"]["known_bad"], res["data"]["new_bad_ids"], res["data"]["reconcile"]["status"]) == (2, 0, [], "ok"),
+        f"unexpected --anchor-readonly data: {res}",
+    )
+    check(ro_anchor.read_bytes() == ro_bytes, "--anchor-readonly appended to the anchor file")
+    ap_tamper(ro_db, lambda c: c.execute("UPDATE contacts SET name = 'edited behind the CLI' WHERE id = 1"), "contacts_%")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(ro_anchor), "--anchor-readonly"], db_env=str(ro_db))
+    check_error(rc, res, 1, "audit_broken", "verify-audit", "--anchor-readonly after a trigger-off edit")
+    check(res["error"]["details"]["reason"] == "reconcile_mismatch", f"expected reconcile_mismatch: {res}")
+    ap_tamper(ro_db, lambda c: ap_rewrite_from(c, 1), "audit_entries_%")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(ro_anchor), "--anchor-readonly"], db_env=str(ro_db))
+    check_error(rc, res, 1, "audit_broken", "verify-audit", "--anchor-readonly after a re-linked rewrite")
+    check(res["error"]["details"]["reason"] == "anchor_mismatch", f"expected anchor_mismatch: {res}")
+    check(ro_anchor.read_bytes() == ro_bytes, "--anchor-readonly changed the anchor file")
+    record_step(current_step, current_feature, current_entry, True, "--anchor-readonly checked a matching anchor file without appending (the chain had advanced past its last line), refused a missing file without creating it and refused a missing --anchor-file or the --anchor-new combination (invalid_args), and failed a trigger-off edit (reconcile_mismatch) and a re-linked chain rewrite (anchor_mismatch); the file never changed")
+
+    current_step, current_feature, current_entry = "anchor.first_publish", "anchor-publish", "scripts/anchor-publish.sh"
+    apw = ap_world("main")
+    ap_head0 = ap_remote_head(apw)
+    ap_alarm(apw, 5, apw["log_rel"], "publish without --first on an empty anchors repo")
+    ap_unpublished(apw, ap_head0, None, "missing log without --first")
+    ap_ok(apw, ["--first"], f"published: {apw['db_id']} n=2 commit ", "first publish")
+    ap_lines1 = ap_remote_log(apw)
+    check(len(ap_lines1) == 1 and ap_lines1[0].split(":")[:2] == [apw["db_id"], "2"], f"first publish: unexpected remote log {ap_lines1}")
+    check(ap_saved(apw) == ap_remote_head(apw) != ap_head0, "first publish: the saved sha is not the new remote head")
+    check(
+        sorted(p.name for p in apw["state"].iterdir()) == ["last_remote_sha", "last_verify.json"],
+        f"publisher left extra files in ANCHOR_STATE: {sorted(p.name for p in apw['state'].iterdir())}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "without --first an anchors repo with no log raised ALARM exit 5 and published nothing; --first pushed anchors/<db_id>.log with one line n=2 and saved the new remote sha")
+
+    current_step, current_feature, current_entry = "anchor.unchanged_silent", "anchor-publish", "scripts/anchor-publish.sh"
+    ap_head1 = ap_remote_head(apw)
+    ap_ok(apw, [], f"unchanged: {apw['db_id']}", "unchanged run")
+    ap_unpublished(apw, ap_head1, ap_head1, "unchanged run")
+    record_step(current_step, current_feature, current_entry, True, "a second run with no new audit entries exited 0 printing only 'unchanged', nothing on stderr, no new commit")
+
+    current_step, current_feature, current_entry = "anchor.advance", "anchor-publish", "scripts/anchor-publish.sh"
+    ap_older = apw["root"] / "older copy.db"
+    shutil.copyfile(str(apw["db"]), str(ap_older))
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Linus", "--actor", "anchor-agent"], db_env=str(apw["db"]))
+    check(rc == 0, f"contact add failed: {res}")
+    ap_ok(apw, [], f"published: {apw['db_id']} n=3 commit ", "advance")
+    ap_lines2 = ap_remote_log(apw)
+    check(
+        len(ap_lines2) == 2 and ap_lines2[0] == ap_lines1[0] and ap_lines2[1].split(":")[1] == "3",
+        f"advance: unexpected remote log {ap_lines2}",
+    )
+    check(ap_saved(apw) == ap_remote_head(apw) != ap_head1, "advance: the saved sha is not the new head")
+    record_step(current_step, current_feature, current_entry, True, "after one more write the publisher appended line n=3 (line 1 unchanged), pushed without force, and saved the new head")
+
+    current_step, current_feature, current_entry = "anchor.rewrite_detected", "anchor-publish", "scripts/anchor-publish.sh"
+    ap_head2, ap_sha2 = ap_remote_head(apw), ap_saved(apw)
+    ap_good = apw["root"] / "good copy.db"
+    shutil.copyfile(str(apw["db"]), str(ap_good))
+    ap_tamper(apw["db"], lambda c: ap_rewrite_from(c, 2), "audit_entries_%")
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(apw["db"]))
+    check(
+        rc == 0 and res["data"]["bad_count"] == 0 and res["data"]["reconcile"]["status"] == "ok",
+        f"the re-linked rewrite must pass plain verify-audit: {res}",
+    )
+    ap_alarm(apw, 2, "anchor_mismatch", "chain rewritten from entry 2")
+    ap_unpublished(apw, ap_head2, ap_sha2, "chain rewritten from entry 2")
+    shutil.copyfile(str(ap_good), str(apw["db"]))
+    ap_tamper(apw["db"], lambda c: c.execute("UPDATE contacts SET name = 'edited behind the CLI' WHERE id = 1"), "contacts_%")
+    ap_alarm(apw, 2, "reconcile_mismatch", "trigger-off edit")
+    ap_unpublished(apw, ap_head2, ap_sha2, "trigger-off edit")
+    shutil.copyfile(str(ap_good), str(apw["db"]))
+    record_step(current_step, current_feature, current_entry, True, "a chain rewritten from entry 2 and re-linked (plain verify-audit passes) raised ALARM exit 2 anchor_mismatch, and a contacts edit with its triggers dropped raised ALARM exit 2 reconcile_mismatch; nothing was pushed and the saved sha was kept")
+
+    current_step, current_feature, current_entry = "anchor.truncation_detected", "anchor-publish", "scripts/anchor-publish.sh"
+    ap_tamper(apw["db"], lambda c: c.execute("DELETE FROM audit_entries WHERE id = (SELECT MAX(id) FROM audit_entries)"), "audit_entries_no_delete")
+    ap_alarm(apw, 2, "anchor_beyond_tail", "newest entry deleted")
+    ap_unpublished(apw, ap_head2, ap_sha2, "newest entry deleted")
+    shutil.copyfile(str(ap_good), str(apw["db"]))
+    record_step(current_step, current_feature, current_entry, True, "deleting the newest audit entry (trigger dropped and recreated) raised ALARM exit 2 anchor_beyond_tail; nothing was pushed")
+
+    current_step, current_feature, current_entry = "anchor.rollback_detected", "anchor-publish", "scripts/anchor-publish.sh"
+    shutil.copyfile(str(ap_older), str(apw["db"]))
+    ap_alarm(apw, 2, "anchor_beyond_tail", "rollback to an older copy")
+    ap_unpublished(apw, ap_head2, ap_sha2, "rollback to an older copy")
+    shutil.copyfile(str(ap_good), str(apw["db"]))
+    record_step(current_step, current_feature, current_entry, True, "restoring an older copy of the database (n=2 after n=3 was published) raised ALARM exit 2 anchor_beyond_tail; nothing was pushed")
+
+    current_step, current_feature, current_entry = "anchor.lineage_pinned", "anchor-publish", "scripts/anchor-publish.sh"
+    apw["db"].unlink()
+    rc, res = run_crm(current_step, current_feature, ["init", "--mode", "real"], db_env=str(apw["db"]))
+    check(rc == 0, f"fresh real init failed: {res}")
+    for name in ("Ada", "Grace", "Linus"):
+        rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", name, "--actor", "anchor-agent"], db_env=str(apw["db"]))
+        check(rc == 0, f"contact add failed: {res}")
+    ap_alarm(apw, 4, "lineage", "fresh database swapped in")
+    ap_unpublished(apw, ap_head2, ap_sha2, "fresh database swapped in")
+    shutil.copyfile(str(ap_good), str(apw["db"]))
+    record_step(current_step, current_feature, current_entry, True, "a fresh real database at the same path (new db_id, same entry count) raised ALARM exit 4 before any check ran; nothing was pushed")
+
+    current_step, current_feature, current_entry = "anchor.push_failure_not_alarm", "anchor-publish", "scripts/anchor-publish.sh"
+    ap_hook = apw["remote"] / "hooks" / "pre-receive"
+    ap_hook.write_text("#!/bin/sh\necho 'remote is read-only' >&2\nexit 1\n", encoding="utf-8")
+    ap_hook.chmod(0o755)
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Ken", "--actor", "anchor-agent"], db_env=str(apw["db"]))
+    check(rc == 0, f"contact add failed: {res}")
+    rc, out, err = ap_run("anchor-publish.sh", apw, [])
+    check(rc == 6 and err.startswith("RETRY: ") and "push" in err and "ALARM" not in err, f"push failure: expected exit 6 RETRY, got {rc}: {out}{err}")
+    ap_unpublished(apw, ap_head2, ap_sha2, "push failure")
+    ap_hook.unlink()
+    ap_url = ap_git("remote", "get-url", "origin", cwd=apw["clone"]).stdout.strip()
+    ap_git("remote", "set-url", "origin", str(apw["root"] / "no such remote.git"), cwd=apw["clone"])
+    rc, out, err = ap_run("anchor-publish.sh", apw, [])
+    check(rc == 6 and err.startswith("RETRY: ") and "ALARM" not in err, f"fetch failure: expected exit 6 RETRY, got {rc}: {out}{err}")
+    ap_unpublished(apw, ap_head2, ap_sha2, "fetch failure")
+    ap_git("remote", "set-url", "origin", ap_url, cwd=apw["clone"])
+    ap_ok(apw, [], f"published: {apw['db_id']} n=4 commit ", "retry after the failures")
+    record_step(current_step, current_feature, current_entry, True, "a remote refusing the push and an unreachable remote each gave exit 6 with one RETRY line and no ALARM, keeping the saved sha; the next run published n=4")
+
+    current_step, current_feature, current_entry = "anchor.remote_rewrite_detected", "anchor-publish", "scripts/anchor-publish.sh"
+    rrw = ap_world("remote rewrite", deny_non_ff=True)
+    ap_ok(rrw, ["--first"], "published:", "first publish")
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Linus", "--actor", "anchor-agent"], db_env=str(rrw["db"]))
+    check(rc == 0, f"contact add failed: {res}")
+    ap_ok(rrw, [], "published:", "advance")
+    rr_sha = ap_saved(rrw)
+    rr_evil = rrw["root"] / "evil clone"
+    ap_git("clone", "--quiet", str(rrw["remote"]), str(rr_evil))
+    ap_git("reset", "--quiet", "--hard", "HEAD~1", cwd=rr_evil)
+    ap_git("commit", "--quiet", "--allow-empty", "-m", "rewritten", cwd=rr_evil)
+    rr_refused = ap_git("push", "--force", "origin", "HEAD:refs/heads/main", cwd=rr_evil, ok=False)
+    check(rr_refused.returncode != 0, "receive.denyNonFastForwards did not refuse a force push")
+    ap_git("config", "receive.denyNonFastForwards", "false", cwd=rrw["remote"])
+    ap_git("push", "--quiet", "--force", "origin", "HEAD:refs/heads/main", cwd=rr_evil)
+    rr_head = ap_remote_head(rrw)
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "After", "--actor", "anchor-agent"], db_env=str(rrw["db"]))
+    check(rc == 0, f"contact add failed: {res}")
+    ap_alarm(rrw, 3, "rewritten", "force-pushed history")
+    ap_unpublished(rrw, rr_head, rr_sha, "force-pushed history")
+    record_step(current_step, current_feature, current_entry, True, "a force push was refused while receive.denyNonFastForwards was on; with it off (as on a free private repo) the force-pushed history raised ALARM exit 3 (last seen sha not an ancestor) and nothing was pushed")
+
+    current_step, current_feature, current_entry = "anchor.fast_forward_edit_detected", "anchor-publish", "scripts/anchor-publish.sh"
+    ffw = ap_world("ff edit", deny_non_ff=True)
+    ap_ok(ffw, ["--first"], "published:", "first publish")
+    ff_sha = ap_saved(ffw)
+    ff_evil = ffw["root"] / "evil clone"
+    ap_git("clone", "--quiet", str(ffw["remote"]), str(ff_evil))
+    ap_edit_line_one(ff_evil, ffw["log_rel"])
+    ff_head = ap_remote_head(ffw)
+    check(ap_git("merge-base", "--is-ancestor", str(ff_sha), ff_head, cwd=ffw["remote"], ok=False).returncode == 0, "the edit must be a fast-forward")
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "After", "--actor", "anchor-agent"], db_env=str(ffw["db"]))
+    check(rc == 0, f"contact add failed: {res}")
+    ap_alarm(ffw, 7, "edited", "fast-forward commit editing line 1")
+    ap_unpublished(ffw, ff_head, ff_sha, "fast-forward commit editing line 1")
+    erw = ap_world("edit restore", deny_non_ff=True)
+    ap_ok(erw, ["--first"], "published:", "first publish")
+    er_sha = ap_saved(erw)
+    er_evil = erw["root"] / "evil clone"
+    ap_git("clone", "--quiet", str(erw["remote"]), str(er_evil))
+    er_original = ap_edit_line_one(er_evil, erw["log_rel"])
+    er_edit = ap_git("rev-parse", "HEAD", cwd=er_evil).stdout.strip()
+    (er_evil / erw["log_rel"]).write_bytes(er_original)
+    ap_git("commit", "--quiet", "-am", "restore", cwd=er_evil)
+    ap_git("push", "--quiet", "origin", "HEAD:refs/heads/main", cwd=er_evil)
+    er_head = ap_remote_head(erw)
+    ap_alarm(erw, 7, er_edit, "edit then restore")
+    ap_unpublished(erw, er_head, er_sha, "edit then restore")
+    record_step(current_step, current_feature, current_entry, True, "a fast-forward commit (accepted even with denyNonFastForwards on) that zeroed line 1 raised ALARM exit 7, and an edit restored in the next commit raised ALARM exit 7 naming the editing commit; nothing was pushed")
+
+    current_step, current_feature, current_entry = "anchor.verify_fresh_clone", "anchor-publish", "scripts/anchor-verify.sh"
+    rc, out, err = ap_run("anchor-verify.sh", apw, [], str(apw["remote"]))
+    check(rc == 0 and err == "" and out.startswith("anchor-verify: ok"), f"anchor-verify on a clean history failed: {rc}: {out}{err}")
+    check(
+        "4 commits checked from the root" in out and "3 lines; newest anchored n=4" in out and "claims, not proof of push time" in out,
+        f"anchor-verify summary: {out}",
+    )
+    ap_alarm(erw, 7, er_edit, "anchor-verify on an edited history", script="anchor-verify.sh", remote_arg=str(erw["remote"]))
+    record_step(current_step, current_feature, current_entry, True, "anchor-verify on a fresh clone of the clean anchors repo exited 0 (history walked from the root, every published line checked read-only); on the edit-then-restore history it raised ALARM exit 7")
 
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"
     source_db_after = stat_file(source_db)
