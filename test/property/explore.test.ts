@@ -5,9 +5,9 @@ import { buildRegistry } from '../../src/commands/index.ts';
 import { makeEnv } from '../helpers.ts';
 import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 
-const SEQUENCES = 60;
+const SEQUENCES = 90;
 const SEED = 42;
-// Measured at this seed with the batch action at weight 7: 65 successful batches, 42 of them with 2+ changes, 10 successful reverts of a batch. The floors leave margin.
+// Measured at this seed, 90 sequences, with the batch action at weight 7: 111 successful batches, 83 of them with 2+ changes, 8 successful reverts of a batch. The floors leave margin.
 const BATCH_FLOOR = 35;
 const MULTI_BATCH_FLOOR = 20;
 const BATCH_REVERT_FLOOR = 4;
@@ -43,8 +43,9 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
       }
     } finally { db.close(); env.dispose(); }
   }
-  // Measured at this seed: 1581 calls, 918 ok (58%), 73 ops with 2+ change rows, 84 successful reverts, 10 of multi-row ops,
-  // 7 force deletes removing more than one row, and every mutating command succeeding at least 4 times. The floors leave margin.
+  // Measured at this seed after the arbitraries gained the remaining columns and the never-email list (90 sequences): 2333 calls, 1337 ok (57%),
+  // 194 ops with 2+ change rows, 87 successful reverts, 12 of multi-row ops, 3 force deletes removing more than one row (at the floor),
+  // and every mutating command succeeding at least 6 times.
   const note = JSON.stringify({ stats, okBy });
   assert.ok(stats.ok / stats.calls > 0.5, `ok rate ${stats.ok}/${stats.calls}: ${note}`);
   assert.ok(stats.multiRowOps >= 40, `ops with 2+ change rows: ${note}`);

@@ -48,32 +48,43 @@ function ref(m: Model, kind: keyof Model, n: number): string | undefined {
   return m[kind].length === 0 ? undefined : pick(m, kind, n);
 }
 
-const text = fc.constantFrom('Ada', 'Bo', 'Cy', 'Di', 'Eve Smith', 'Z');
+// Non-ASCII text in every free-text column: accents, NFD (a combining mark), a non-Latin script, an emoji outside the BMP.
+const text = fc.constantFrom('Ada', 'Bo', 'Cy', 'Di', 'Eve Smith', 'Z', 'Zoë', 'Zoe\u0308 NFD', 'Müller', '日本語', 'party 🎉');
+const longText = fc.constantFrom('Called, wants a quote.', 'Línea dos\nsecond line', '会议记录 🎉', 'tab\tand "quotes"');
+const phone = fc.constantFrom('+44 20 7946 0000', '(555) 010-0199', '+81 3-1234-5678');
+const titles = fc.constantFrom('CTO', 'Head of Sales', 'Geschäftsführerin');
+const custom = fc.constantFrom<Record<string, unknown>>({ source: 'conference' }, { score: 7, vip: true }, { nested: { a: [1, 2] }, note: 'é' }, { source: null }, { 'ключ': 'значение' });
+// Fractional amounts, including ones binary floating point cannot hold exactly.
+const amount = fc.constantFrom(0, 0.1, 12.25, 1999.99, 100000, 0.30000000000000004);
+const currency = fc.constantFrom('USD', 'EUR', 'JPY');
+const DATES = ['2026-06-30', '2027-01-15'];
+// do_not_email true puts the address on the never-email list, which no revert takes off: kept rare so reverts still get exercised.
+const dne = fc.option(fc.constantFrom(false, false, true), { nil: undefined, freq: 8 });
 const tags = fc.array(fc.constantFrom('hot', 'cold', 'vip'), { maxLength: 3 });
 
 const action = (command: string, args: (m: Model) => Record<string, unknown>, globals?: Globals): Action => ({ command, args, ...(globals ? { globals } : {}) });
 
-const personAdd = fc.record({ name: text, email: maybe(fc.constantFrom(...EMAILS)), c: index, withCompany: fc.boolean(), tags: maybe(tags) })
-  .map((r) => action('person add', (m) => strip({ name: r.name, email: r.email, company_id: r.withCompany ? ref(m, 'companies', r.c) : undefined, tags: r.tags })));
-const personUpdate = fc.record({ i: index, name: maybe(text), email: maybe(fc.constantFrom(...EMAILS, null)), c: maybe(index), add: maybe(tags), remove: maybe(tags) })
-  .map((r) => action('person update', (m) => strip({ id: pick(m, 'people', r.i), name: r.name, email: r.email, company_id: r.c === undefined ? undefined : r.c % 4 === 0 ? null : pick(m, 'companies', r.c), add_tags: r.add, remove_tags: r.remove })));
+const personAdd = fc.record({ name: text, email: maybe(fc.constantFrom(...EMAILS)), c: index, withCompany: fc.boolean(), tags: maybe(tags), phone: maybe(phone), title: maybe(titles), custom: maybe(custom), dne })
+  .map((r) => action('person add', (m) => strip({ name: r.name, email: r.email, company_id: r.withCompany ? ref(m, 'companies', r.c) : undefined, tags: r.tags, phone: r.phone, title: r.title, custom: r.custom, do_not_email: r.dne })));
+const personUpdate = fc.record({ i: index, name: maybe(text), email: maybe(fc.constantFrom(...EMAILS, null)), c: maybe(index), add: maybe(tags), remove: maybe(tags), phone: maybe(fc.oneof(phone, fc.constant(null))), title: maybe(fc.oneof(titles, fc.constant(null))), custom: maybe(custom), dne })
+  .map((r) => action('person update', (m) => strip({ id: pick(m, 'people', r.i), name: r.name, email: r.email, company_id: r.c === undefined ? undefined : r.c % 4 === 0 ? null : pick(m, 'companies', r.c), add_tags: r.add, remove_tags: r.remove, phone: r.phone, title: r.title, custom: r.custom, do_not_email: r.dne })));
 const personDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('person delete', (m) => ({ id: pick(m, 'people', r.i), force: r.force })));
 const personUpsert = fc.record({ email: fc.constantFrom(...EMAILS), name: maybe(text), tags: maybe(tags) }).map((r) => action('person upsert', () => strip({ email: r.email, name: r.name, tags: r.tags })));
 
-const companyAdd = fc.record({ name: text, domain: maybe(fc.constantFrom(...DOMAINS)) }).map((r) => action('company add', () => strip({ name: r.name, domain: r.domain })));
-const companyUpdate = fc.record({ i: index, name: maybe(text), domain: maybe(fc.constantFrom(...DOMAINS, null)), add: maybe(tags) })
-  .map((r) => action('company update', (m) => strip({ id: pick(m, 'companies', r.i), name: r.name, domain: r.domain, add_tags: r.add })));
+const companyAdd = fc.record({ name: text, domain: maybe(fc.constantFrom(...DOMAINS)), custom: maybe(custom) }).map((r) => action('company add', () => strip({ name: r.name, domain: r.domain, custom: r.custom })));
+const companyUpdate = fc.record({ i: index, name: maybe(text), domain: maybe(fc.constantFrom(...DOMAINS, null)), add: maybe(tags), custom: maybe(custom) })
+  .map((r) => action('company update', (m) => strip({ id: pick(m, 'companies', r.i), name: r.name, domain: r.domain, add_tags: r.add, custom: r.custom })));
 const companyDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('company delete', (m) => ({ id: pick(m, 'companies', r.i), force: r.force })));
 const companyUpsert = fc.record({ domain: fc.constantFrom(...DOMAINS), name: maybe(text) }).map((r) => action('company upsert', () => strip({ domain: r.domain, name: r.name })));
 
-const dealAdd = fc.record({ title: text, c: maybe(index), p: maybe(index), amount: maybe(fc.integer({ min: 0, max: 100000 })), stage: maybe(fc.constantFrom(...STAGES)) })
-  .map((r) => action('deal add', (m) => strip({ title: r.title, company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c), person_id: r.p === undefined ? undefined : ref(m, 'people', r.p), amount: r.amount, stage: r.stage })));
-const dealUpdate = fc.record({ i: index, title: maybe(text), stage: maybe(fc.constantFrom(...STAGES)), amount: maybe(fc.oneof(fc.integer({ min: 0, max: 9999 }), fc.constant(null))), c: maybe(index) })
-  .map((r) => action('deal update', (m) => strip({ id: pick(m, 'deals', r.i), title: r.title, stage: r.stage, amount: r.amount, company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c) })));
+const dealAdd = fc.record({ title: text, c: maybe(index), p: maybe(index), amount: maybe(fc.oneof(fc.integer({ min: 0, max: 100000 }), amount)), stage: maybe(fc.constantFrom(...STAGES)), currency: maybe(currency), close: maybe(fc.constantFrom(...DATES)), custom: maybe(custom) })
+  .map((r) => action('deal add', (m) => strip({ title: r.title, company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c), person_id: r.p === undefined ? undefined : ref(m, 'people', r.p), amount: r.amount, stage: r.stage, currency: r.currency, expected_close: r.close, custom: r.custom })));
+const dealUpdate = fc.record({ i: index, title: maybe(text), stage: maybe(fc.constantFrom(...STAGES)), amount: maybe(fc.oneof(fc.integer({ min: 0, max: 9999 }), amount, fc.constant(null))), c: maybe(index), currency: maybe(currency), close: maybe(fc.constantFrom(...DATES, null)), custom: maybe(custom) })
+  .map((r) => action('deal update', (m) => strip({ id: pick(m, 'deals', r.i), title: r.title, stage: r.stage, amount: r.amount, company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c), currency: r.currency, expected_close: r.close, custom: r.custom })));
 const dealDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('deal delete', (m) => ({ id: pick(m, 'deals', r.i), force: r.force })));
 const dealMove = fc.record({ i: index, stage: fc.constantFrom(...STAGES) }).map((r) => action('deal move', (m) => ({ id: pick(m, 'deals', r.i), stage: r.stage })));
 
-const activityAdd = fc.record({ body: text, kind: maybe(fc.constantFrom('note', 'call', 'meeting', 'email', 'other')), at: maybe(fc.constantFrom(...TIMES)), p: maybe(index), c: maybe(index), d: maybe(index) })
+const activityAdd = fc.record({ body: fc.oneof(text, longText), kind: maybe(fc.constantFrom('note', 'call', 'meeting', 'email', 'other')), at: maybe(fc.constantFrom(...TIMES)), p: maybe(index), c: maybe(index), d: maybe(index) })
   .map((r) => action('activity add', (m) => {
     const links = { person_id: r.p === undefined ? undefined : ref(m, 'people', r.p), company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c), deal_id: r.d === undefined ? undefined : ref(m, 'deals', r.d) };
     // an activity must link to something; when the draw linked nothing, link a person if one exists
@@ -84,10 +95,17 @@ const activityUpdate = fc.record({ i: index, body: maybe(text), p: maybe(index) 
   .map((r) => action('activity update', (m) => strip({ id: pick(m, 'activities', r.i), body: r.body, person_id: r.p === undefined ? undefined : r.p % 3 === 0 ? null : pick(m, 'people', r.p) })));
 const activityDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('activity delete', (m) => ({ id: pick(m, 'activities', r.i), force: r.force })));
 
-const taskAdd = fc.record({ title: text, due: maybe(fc.constantFrom(...TIMES)), p: maybe(index), d: maybe(index), agent: maybe(fc.constantFrom('tester', 'wrt')) })
-  .map((r) => action('task add', (m) => strip({ title: r.title, due_at: r.due, person_id: r.p === undefined ? undefined : ref(m, 'people', r.p), deal_id: r.d === undefined ? undefined : ref(m, 'deals', r.d), assigned_agent: r.agent })));
-const taskUpdate = fc.record({ i: index, status: maybe(fc.constantFrom('open', 'done', 'cancelled')), title: maybe(text) })
-  .map((r) => action('task update', (m) => strip({ id: pick(m, 'tasks', r.i), status: r.status, title: r.title })));
+const taskAdd = fc.record({ title: text, body: maybe(longText), due: maybe(fc.constantFrom(...TIMES)), p: maybe(index), d: maybe(index), agent: maybe(fc.constantFrom('tester', 'wrt')) })
+  .map((r) => action('task add', (m) => strip({ title: r.title, body: r.body, due_at: r.due, person_id: r.p === undefined ? undefined : ref(m, 'people', r.p), deal_id: r.d === undefined ? undefined : ref(m, 'deals', r.d), assigned_agent: r.agent })));
+const taskUpdate = fc.record({ i: index, status: maybe(fc.constantFrom('open', 'done', 'cancelled')), title: maybe(text), body: maybe(fc.oneof(longText, fc.constant(null))) })
+  .map((r) => action('task update', (m) => strip({ id: pick(m, 'tasks', r.i), status: r.status, title: r.title, body: r.body })));
+
+const ATTESTED = { attestHuman: 'the owner said so' };
+
+// The never-email list: adds (with the operation's reason, stored on the entry) and attested removals, over the same addresses people use.
+const SUPPRESS = [...EMAILS.map((e) => e.toLowerCase()), 'gone@x.example'];
+const suppressionAdd = fc.constantFrom(...SUPPRESS).map((address) => action('suppression add', () => ({ address }), { reason: 'asked to stop' }));
+const suppressionRemove = fc.constantFrom(...SUPPRESS).map((address) => action('suppression remove', () => ({ address }), { reason: 'she asked again', ...ATTESTED }));
 const taskDone = index.map((i) => action('task done', (m) => ({ id: pick(m, 'tasks', i) })));
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
 
@@ -99,7 +117,6 @@ const POLICY_VALUES: [string, unknown][] = [
   ['deals.default_currency', 'EUR'],
 ];
 const BAD_POLICY_VALUES: [string, unknown][] = [['deals.stages', ['new', 'won']], ['deals.stages', 'lead'], ['email.daily_cap', -1], ['no.such.key', 1]];
-const ATTESTED = { attestHuman: 'the owner said so' };
 const policySet = fc.constantFrom(...POLICY_VALUES).map((v) => action('policy set', () => ({ key: v[0], value: v[1] }), { ...ATTESTED, reason: 'tune the pipeline' }));
 
 const agentRegister = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4'), role: fc.constantFrom('reader', 'writer', 'admin') })
@@ -179,6 +196,7 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
+  { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction },
 );
 

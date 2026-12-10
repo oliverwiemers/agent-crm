@@ -274,7 +274,9 @@ test('I10: reverting the last write op restores the exact previous state of all 
           assert.equal(now, after, `a refused revert of ${last.command} changed audited tables: ${JSON.stringify(revert)}`);
           const row = db.prepare('SELECT ok, change_count FROM audit_op WHERE id = ?').get(opId) as { ok: number; change_count: number };
           const def = env.registry.get(last.command);
-          const never = def !== undefined && (def.sensitive === true || def.revertible === false);
+          // An op that put an address on the never-email list is never reverted either (I19: only suppression remove lifts it).
+          const suppresses = db.prepare("SELECT 1 FROM audit_change WHERE op_id = ? AND tbl = 'suppressions' AND kind = 'insert'").get(opId) !== undefined;
+          const never = suppresses || (def !== undefined && (def.sensitive === true || def.revertible === false));
           assert.ok(never || !(row.ok === 1 && row.change_count > 0), `the last op changed rows, nothing came after it, and revert still refused: ${JSON.stringify(revert)}`);
         }
       }
