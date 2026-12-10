@@ -30,7 +30,7 @@ To register, in a terminal (safe to repeat: it changes nothing if the name alrea
 {{ACRM_BIN}} brief --as {{AGENT_NAME}}
 ```
 
-The brief lists overdue tasks, deals by stage and currency, stale deals, emails that need attention and what other agents did lately. A list with `truncated: true` has more than it shows (`total` says how many); narrow the query to see the rest. To find a command or its arguments, never guess:
+The brief lists overdue tasks, deals by stage and currency, stale deals, emails that need attention and what other agents did lately. A list with `truncated: true` has more than it shows (`total` says how many). To see the rest: for `search`, narrow the query; `brief` and `context` take no query, so run the matching `list` command with its filters instead, for example `task list --overdue` or `email list --person-id <id>`. To find a command or its arguments, never guess:
 
 ```
 {{ACRM_BIN}} help

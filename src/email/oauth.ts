@@ -131,10 +131,21 @@ export function describeFailure(e: unknown): string {
 /** True when the request certainly never reached the provider (the name did not resolve, or the connection was refused). */
 export const neverLeft = (e: unknown): boolean => UNREACHABLE.has(systemCode(e) ?? '');
 
-/** The provider's own words about an error, from Google's and Graph's `{error: {message}}` or OAuth's `{error, error_description}`. */
+/**
+ * The provider's own words about an error, from Google's and Graph's `{error: {message}}` or OAuth's `{error, error_description}`.
+ * The provider's error codes come first when it gives them (Google: `error.status` and the first `errors[].reason`, such as
+ * PERMISSION_DENIED accessNotConfigured; Graph: `error.code`, such as MailboxNotEnabledForRESTAPI), so the guides' words can be found.
+ */
 export function providerDetail(body: any): string {
   const error = body?.error;
-  const text = typeof error === 'object' && error !== null ? error.message ?? error.code : typeof body?.error_description === 'string' ? `${error}: ${body.error_description}` : error;
+  if (typeof error === 'object' && error !== null) {
+    const reason = Array.isArray(error.errors) ? error.errors[0]?.reason : undefined;
+    const codes = [error.status, reason, error.code].filter((c): c is string => typeof c === 'string' && c !== '');
+    const code = cutText([...new Set(codes)].join(' '), MAX_DETAIL_CHARS);
+    const message = typeof error.message === 'string' ? cutText(error.message, MAX_DETAIL_CHARS) : '';
+    return code && message ? `${code}: ${message}` : code || message;
+  }
+  const text = typeof body?.error_description === 'string' ? `${error}: ${body.error_description}` : error;
   return typeof text === 'string' ? cutText(text, MAX_DETAIL_CHARS) : '';
 }
 

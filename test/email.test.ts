@@ -905,10 +905,10 @@ test('idempotency key on an ask-mode send: approval_required stores nothing; wit
   assert.equal(stored(), 1);
 });
 
-test('addresses with a control, format or separator character are refused at input; a suppression for the plain address blocks every spelling that gets in', async (t) => {
+test('addresses with a control, format, separator or default-ignorable character are refused at input; a suppression for the plain address blocks every spelling that gets in', async (t) => {
   const r = await rig(t);
   await r.env.ok('suppression add', { address: 'ada@example.com' }, { reason: 'asked to stop' });
-  for (const sneaky of ['ada@example.com\u200b', 'ada@exam\u00adple.com', 'ada@example.com\u00a0', 'ada\u0007@example.com']) {
+  for (const sneaky of ['ada@example.com\u200b', 'ada@exam\u00adple.com', 'ada@example.com\u00a0', 'ada\u0007@example.com', 'ada@example.com\ufe0f', 'a\u034fda@example.com', 'ada@exa\u180bmple.com', 'ada\u3164@example.com']) {
     for (const field of ['to', 'cc', 'bcc']) {
       const e = failure(await r.env.run('email draft', { to: ['ok@x.test'], subject: 's', body_text: 'b', [field]: [sneaky] }));
       assert.equal(e.code, 'validation', `${field} ${JSON.stringify(sneaky)}`);
@@ -917,6 +917,9 @@ test('addresses with a control, format or separator character are refused at inp
     assert.equal(failure(await r.env.run('email record', { to: [sneaky], subject: 's', body_text: 'b' })).code, 'validation');
     assert.equal(failure(await r.env.run('suppression add', { address: sneaky })).code, 'validation');
     assert.equal(failure(await r.env.run('suppression remove', { address: sneaky }, ATTEST)).code, 'validation');
+    assert.equal(failure(await r.env.run('person add', { name: 'Ada', email: sneaky })).code, 'validation', `person email ${JSON.stringify(sneaky)}`);
+    const domain = sneaky.split('@')[1]!;
+    if (domain !== 'example.com') assert.equal(failure(await r.env.run('company add', { name: 'Example', domain })).code, 'validation', `company domain ${JSON.stringify(domain)}`);
   }
   const d = await draft(r, { to: ['ADA@Example.com'] });
   const e = failure(await send(r, d.id));

@@ -164,11 +164,12 @@ export function validate(schema: Schema, value: unknown, opts: { checkInput?: bo
   return errors.length ? { ok: false, errors } : { ok: true, value: result };
 }
 
-const INVISIBLE = /[\p{Cc}\p{Cf}\p{Z}]/u;
+const INVISIBLE = /[\p{Cc}\p{Cf}\p{Z}\p{Default_Ignorable_Code_Point}]/u;
 
 /**
  * The one stored and compared form of an email address or a domain: NFC, then lower case. A value with a control, format (zero-width,
- * soft hyphen, byte-order mark) or separator (space, line or paragraph separator) character is refused, so two spellings that look the same
+ * soft hyphen, byte-order mark), separator (space, line or paragraph separator) or default-ignorable character (variation selectors,
+ * the combining grapheme joiner, the Hangul fillers) is refused, so two spellings that look the same
  * can never be two people, two companies, or slip past a suppression.
  */
 export function addressForm(value: string): { ok: true; value: string } | { ok: false; message: string } {

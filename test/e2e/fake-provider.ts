@@ -6,7 +6,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { idToken } from '../helpers.ts';
 
-export type FailKind = 'http500' | 'http400' | 'drop';
+export type FailKind = 'http500' | 'http400' | 'drop' | 'disabled';
 
 /** One message the fake accepted for delivery. `provider` says which send endpoint took it. */
 export interface SentMessage { provider: 'gmail' | 'outlook'; from: string | null; to: string[]; cc: string[]; bcc: string[]; subject: string; authorization: string }
@@ -36,7 +36,7 @@ export interface FakeProvider {
   requests: ProviderRequest[];
   /** Every credential this server issued or was given: tokens, authorization codes, device codes, client secrets. */
   secrets: string[];
-  /** The next send request fails this way: a 500, a 400, or the connection is cut without an answer. */
+  /** The next send request fails this way: a 500, a 400, the connection is cut without an answer, or the mailbox API is not available (each provider's own answer). */
   failNext(kind: FailKind): void;
   close(): Promise<void>;
 }
@@ -84,10 +84,14 @@ export async function startFakeProvider(options: FakeProviderOptions = {}): Prom
     remember(t.access_token, t.refresh_token);
     return t;
   };
-  const pendingFailure = (res: import('node:http').ServerResponse): boolean => {
+  const pendingFailure = (res: import('node:http').ServerResponse, provider: 'gmail' | 'outlook'): boolean => {
     const kind = failures.shift();
     if (kind === undefined) return false;
     if (kind === 'drop') res.socket?.destroy();
+    else if (kind === 'disabled' && provider === 'gmail') {
+      // Google's answer when the Gmail API is not enabled for the OAuth client's project.
+      json(res, 403, { error: { code: 403, message: 'Gmail API has not been used in project 123 before or it is disabled.', errors: [{ message: 'Gmail API has not been used in project 123 before or it is disabled.', domain: 'usageLimits', reason: 'accessNotConfigured' }], status: 'PERMISSION_DENIED' } });
+    } else if (kind === 'disabled') json(res, 404, { error: { code: 'MailboxNotEnabledForRESTAPI', message: 'The mailbox is either inactive, soft-deleted, or is hosted on-premise.' } });
     else if (kind === 'http500') json(res, 500, { error: { code: 500, message: 'backend error' } });
     else json(res, 400, { error: { code: 400, message: 'invalid request' } });
     return true;
@@ -106,7 +110,7 @@ export async function startFakeProvider(options: FakeProviderOptions = {}): Prom
       options.onGoogleToken?.();
       json(res, 200, tokens(options.googleScope ?? DEFAULT_GOOGLE_SCOPE, { id_token: idToken({ sub: '7', email: options.gmailAddress ?? 'alpha.mailbox@example.com', email_verified: true }) }));
     } else if (path === '/gmail/send') {
-      if (pendingFailure(res)) return;
+      if (pendingFailure(res, 'gmail')) return;
       const raw = Buffer.from(String((JSON.parse(body) as { raw?: string }).raw ?? ''), 'base64url').toString('utf8');
       const h = headerBlock(raw);
       sent.push({ provider: 'gmail', from: addressesIn(h.get('from'))[0] ?? null, to: addressesIn(h.get('to')), cc: addressesIn(h.get('cc')), bcc: addressesIn(h.get('bcc')), subject: decodeSubject(h.get('subject') ?? ''), authorization: authorization ?? '' });
@@ -122,7 +126,7 @@ export async function startFakeProvider(options: FakeProviderOptions = {}): Prom
     } else if (path === '/graph/me') {
       json(res, 200, { mail: options.outlookAddress ?? 'beta.mailbox@example.com', userPrincipalName: 'upn@example.com' });
     } else if (path === '/graph/sendMail') {
-      if (pendingFailure(res)) return;
+      if (pendingFailure(res, 'outlook')) return;
       const m = (JSON.parse(body) as { message: { subject: string; toRecipients: { emailAddress: { address: string } }[]; ccRecipients: { emailAddress: { address: string } }[]; bccRecipients: { emailAddress: { address: string } }[] } }).message;
       const list = (r: { emailAddress: { address: string } }[]): string[] => r.map((x) => x.emailAddress.address.toLowerCase());
       sent.push({ provider: 'outlook', from: null, to: list(m.toRecipients), cc: list(m.ccRecipients), bcc: list(m.bccRecipients), subject: m.subject, authorization: authorization ?? '' });

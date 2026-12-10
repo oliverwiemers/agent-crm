@@ -226,7 +226,7 @@ Each is a named property test. Random command sequences are generated with fast-
 | I9 | No send when suppressed, do_not_email, over a limit, mode `off`, or mode `ask` without the approval code for the exact current content |
 | I10 | `revert` restores the pre-op rows exactly or refuses and changes nothing |
 | I11 | Same idempotency key and args returns the stored result and runs once; same key with different args is a conflict |
-| I12 | CLI and MCP give the same result for the same command and args; every command is reachable from both, except that a send is reachable over MCP only through `acrm_send_email` and a sensitive command only through `acrm_run_sensitive` |
+| I12 | CLI and MCP give the same result for the same command and args; every command is reachable from both, except that `setup` is shell only, a send is reachable over MCP only through `acrm_send_email` and a sensitive command only through `acrm_run_sensitive` |
 | I13 | No two people share an email; no two companies share a domain. Emails and domains (and every recipient and suppressed address) are normalised before they are stored or compared: NFC, then lower case; a control, invisible or space character is refused |
 | I14 | Token and secret values never appear in the database, stdout, the log, or exports |
 | I15 | Running `setup` twice changes nothing the second time |

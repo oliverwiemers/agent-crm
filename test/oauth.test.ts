@@ -12,6 +12,7 @@ import type { TokenSecret } from '../src/email/oauth.ts';
 import { deleteSecret, readSecret, writeSecret } from '../src/email/secrets.ts';
 import { addAccount, fakeFetch, makeEnv, networkError, tempRuntime } from './helpers.ts';
 import type { FetchCall, FetchReply } from './helpers.ts';
+import { startFakeProvider } from './e2e/fake-provider.ts';
 
 const START = '2026-01-01T00:00:00.000Z';
 const at = (secondsFromStart: number): string => new Date(Date.parse(START) + secondsFromStart * 1000).toISOString();
@@ -157,6 +158,23 @@ test('a provider answer of 307 to a send is never followed, and the email is fai
     assert.match(JSON.stringify(after), /307/, `${provider}: the error names the status`);
   }
   assert.deepEqual(reached, [], 'the second server received nothing');
+});
+
+test('a refused send names the provider\'s own error code before its message: Google\'s status and reason, Graph\'s code', async (t) => {
+  const provider = await startFakeProvider();
+  t.after(() => provider.close());
+  const expected = { gmail: /^Gmail answered 403: PERMISSION_DENIED accessNotConfigured: Gmail API has not been used/, outlook: /^Outlook answered 404: MailboxNotEnabledForRESTAPI: The mailbox is either inactive/ };
+  for (const [account, secret] of [[gmailAccount, gmailSecret(3600)], [outlookAccount, outlookSecret(3600)]] as const) {
+    const { rt, dispose } = tempRuntime({ fetch: realFetch });
+    t.after(dispose);
+    rt.env.ACRM_DEV_ENDPOINTS = provider.endpointsFile;
+    writeSecret(rt, `account-${account.id}`, secret);
+    provider.failNext('disabled');
+    const result = await realGateway.deliver(rt, account, SEND_MSG, new AbortController().signal);
+    assert.equal(result.kind, 'failed', account.provider);
+    assert.match((result as { message: string }).message, expected[account.provider], account.provider);
+  }
+  assert.equal(provider.sent.length, 0);
 });
 
 test('accessToken refreshes inside the 60 s window, stores a rotated refresh token, returns reauth on invalid_grant', async (t) => {

@@ -107,6 +107,9 @@ const SUPPRESS = [...EMAILS.map((e) => e.toLowerCase()), 'gone@x.example'];
 const suppressionAdd = fc.constantFrom(...SUPPRESS).map((address) => action('suppression add', () => ({ address }), { reason: 'asked to stop' }));
 const suppressionRemove = fc.constantFrom(...SUPPRESS).map((address) => action('suppression remove', () => ({ address }), { reason: 'she asked again', ...ATTESTED }));
 const taskDone = index.map((i) => action('task done', (m) => ({ id: pick(m, 'tasks', i) })));
+// A forced delete of a record that activities point at: the case where one delete removes more than one row (an activity left with no link).
+const forceDelete = fc.record({ i: index, table: fc.constantFrom('person', 'company', 'deal') })
+  .map((r) => action(`${r.table} delete`, (m) => ({ id: pick(m, r.table === 'person' ? 'people' : r.table === 'company' ? 'companies' : 'deals', r.i), force: true })));
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
 
 const POLICY_VALUES: [string, unknown][] = [
@@ -197,7 +200,7 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
-  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction },
+  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 3, arbitrary: forceDelete },
 );
 
 const ADMIN_ONLY = /^(policy set|agent |audit revert)/;

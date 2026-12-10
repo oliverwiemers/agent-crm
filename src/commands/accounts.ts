@@ -39,7 +39,7 @@ const connectHint = (provider: Provider): string => `start again with \`${line('
  * (where the process list and the transcript would show it).
  */
 const REDIRECT_BY_STDIN = 'ask them to copy that page\'s full address. Write {"redirect_url": "<the address>"} into a file finish.json in a private folder (make it with `mktemp -d`, then `chmod 600` the file), '
-  + `run \`${line('account finish', 'gmail --json -')} < finish.json\` with your --as, then delete the file and the folder. Stdin keeps the single-use code out of the process list and the transcript.`;
+  + `run \`${line('account finish', 'gmail --json -')} < <private-folder>/finish.json\` with your --as, giving the file's full path, then delete the file and the folder. Stdin keeps the single-use code out of the process list and the transcript.`;
 const accountView = (row: Row): Row => present(row);
 
 // ---- connect ----
