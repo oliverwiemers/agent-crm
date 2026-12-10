@@ -19,7 +19,7 @@ import sqlite3
 import stat
 import sys
 import time
-from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Literal, Optional, Sequence, Tuple
+from typing import Any, Callable, Dict, FrozenSet, Iterable, Iterator, List, Literal, Mapping, Optional, Sequence, Tuple
 from urllib.parse import quote
 import uuid
 
@@ -32,7 +32,10 @@ BUSY_TIMEOUT_MS = 5000
 BACKUP_BUSY_SLEEP_S = 0.05
 SQLITE_DONE = getattr(sqlite3, "SQLITE_DONE", 101)
 SQLITE_MAX_INT = (1 << 63) - 1
-SCHEMA_VERSION = 4
+SCHEMA_VERSION = 5
+# Older schemas that read commands open read-only (they carry the hash-chained audit table); writes
+# refuse them until `crm migrate` ships. v2 predates the hash chain and stays refused for every command.
+READ_ONLY_OLDER_VERSIONS: Tuple[int, ...] = (3, 4)
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
 TOMBSTONE_CHANGES = '{"redacted":true}'
 BAD_IDS_CAP = 100
@@ -48,6 +51,18 @@ INTERACTION_CHANNELS = ("call", "email", "meeting")
 UTC_TS_FORMAT = "%Y-%m-%dT%H:%M:%SZ"
 
 Mode = Literal["demo", "real"]
+AuditAction = Literal[
+    "contact.add", "note.add", "followup.add", "followup.close", "reset",
+    "tier.add", "tier.set", "contact.tier", "migrate",
+]
+EntityType = Literal["contact", "note", "followup", "database", "tier"]
+AuditedTable = Literal["contacts", "notes", "followups", "tiers"]
+# Single source for the audit_entries action CHECK. Schema v5 adds 'migrate' for the coming `crm migrate`.
+AUDIT_ACTIONS: Tuple[AuditAction, ...] = (
+    "contact.add", "note.add", "followup.add", "followup.close", "reset",
+    "tier.add", "tier.set", "contact.tier", "migrate",
+)
+AUDITED_TABLES: Tuple[AuditedTable, ...] = ("contacts", "notes", "followups", "tiers")
 FileKind = Literal["absent", "legacy_v1", "current", "older", "newer", "damaged", "foreign"]
 
 V1_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
@@ -89,17 +104,30 @@ V4_TABLE_COLUMNS: Dict[str, FrozenSet[str]] = {
     "tiers": frozenset({"id", "name", "cadence_days"}),
 }
 V4_OBJECTS: FrozenSet[Tuple[str, str]] = V3_OBJECTS | frozenset({("table", "tiers")})
+DATA_TRIGGER_NAMES: Tuple[str, ...] = (
+    "contacts_audited_insert", "contacts_audited_update", "contacts_no_delete",
+    "notes_audited_insert", "notes_no_update", "notes_no_delete",
+    "followups_audited_insert", "followups_audited_update", "followups_no_delete",
+    "tiers_audited_insert", "tiers_audited_update", "tiers_no_delete",
+)
+V5_OBJECTS: FrozenSet[Tuple[str, str]] = (
+    V4_OBJECTS
+    | frozenset({("view", "audit_head")})
+    | frozenset(("trigger", name) for name in DATA_TRIGGER_NAMES)
+)
 SCHEMA_MANIFESTS: Dict[int, FrozenSet[Tuple[str, str]]] = {
     2: V2_OBJECTS,
     3: V3_OBJECTS,
     4: V4_OBJECTS,
+    5: V5_OBJECTS,
 }
 SCHEMA_TABLE_COLUMNS: Dict[int, Dict[str, FrozenSet[str]]] = {
     2: V2_TABLE_COLUMNS,
     3: V3_TABLE_COLUMNS,
     4: V4_TABLE_COLUMNS,
+    5: V4_TABLE_COLUMNS,
 }
-CRM_OBJECT_NAMES: FrozenSet[str] = frozenset(name for _, name in V4_OBJECTS)
+CRM_OBJECT_NAMES: FrozenSet[str] = frozenset(name for _, name in V5_OBJECTS)
 COUNT_TABLES: Tuple[str, ...] = ("contacts", "notes", "followups", "tiers", "audit_entries")
 
 ERROR_EXIT_CODES: Dict[str, int] = {
@@ -148,10 +176,7 @@ SCHEMA_STMTS: Tuple[str, ...] = (
     """CREATE TABLE audit_entries (
         id INTEGER PRIMARY KEY,
         actor TEXT NOT NULL,
-        action TEXT NOT NULL CHECK (action IN (
-            'contact.add', 'note.add', 'followup.add', 'followup.close', 'reset',
-            'tier.add', 'tier.set', 'contact.tier'
-        )),
+        action TEXT NOT NULL CHECK (action IN (""" + ", ".join(f"'{a}'" for a in AUDIT_ACTIONS) + """)),
         entity_type TEXT NOT NULL CHECK (entity_type IN ('contact', 'note', 'followup', 'database', 'tier')),
         entity_id INTEGER,
         changes TEXT NOT NULL,
@@ -214,6 +239,223 @@ SCHEMA_STMTS: Tuple[str, ...] = (
         SELECT RAISE(ABORT, 'audit_entries is append-only');
     END""",
 )
+
+
+# Schema v5 data triggers. Every INSERT/UPDATE on contacts, notes, followups, and tiers is allowed only
+# when the newest audit entry (view audit_head) licenses exactly that write; notes UPDATE and every
+# DELETE are refused. The SQL is generated from the helpers below so each licence rule has one source.
+# Triggers are per connection (a client can switch them off without DDL), so they stop CLI bugs and
+# cooperative writers; reconcile in verify-audit detects writes that went around them (real DBs).
+
+def _sql_field_eq(path: str, expr: str) -> str:
+    """Type-strict equality of an audit JSON field and a SQL value (text "3" never licenses integer 3)."""
+    return f"json_type(h.changes, '{path}') IS typeof({expr}) AND json_extract(h.changes, '{path}') IS {expr}"
+
+
+def _sql_from_eq(path: str, expr: str) -> str:
+    """An update licence's `from` must equal the row's current value, so an old licence cannot be replayed."""
+    return _sql_field_eq(path, expr)
+
+
+def _sql_key_count(path: Optional[str], count: int) -> str:
+    """Pin the number of keys (duplicate JSON keys are counted twice, so they never match)."""
+    source = "json_each(h.changes)" if path is None else f"json_each(h.changes, '{path}')"
+    return f"(SELECT COUNT(*) FROM {source}) = {count}"
+
+
+def _sql_not_dense(table: str) -> str:
+    """Inserts need NEW.id = MAX(id) + 1; an insert that omits id shows NEW.id = -1 and is refused."""
+    return f"NEW.id IS NOT COALESCE((SELECT MAX(id) FROM {table}), 0) + 1"
+
+
+def _sql_unique_taken(table: str, column: str) -> str:
+    """Refuse an insert whose UNIQUE value exists, so INSERT OR REPLACE cannot delete a row silently."""
+    return f"EXISTS (SELECT 1 FROM {table} WHERE {column} = NEW.{column})"
+
+
+def _sql_missing_ref(table: str, expr: str) -> str:
+    """Referenced rows must exist even when foreign keys are off (the SQLite default per connection)."""
+    return f"NOT EXISTS (SELECT 1 FROM {table} WHERE id = {expr})"
+
+
+def _sql_no_licence(
+    action: str,
+    entity_type: str,
+    entity_id_expr: str,
+    key_counts: Sequence[Tuple[Optional[str], int]],
+    conditions: Sequence[str],
+) -> str:
+    parts = [
+        f"h.action = '{action}'",
+        f"h.entity_type = '{entity_type}'",
+        "typeof(h.entity_id) = 'integer'",
+        f"h.entity_id IS {entity_id_expr}",
+        "json_valid(h.changes)",
+        *[_sql_key_count(path, count) for path, count in key_counts],
+        *conditions,
+    ]
+    return "NOT EXISTS (SELECT 1 FROM audit_head h WHERE " + "\n        AND ".join(parts) + ")"
+
+
+def _sql_guard(name: str, event: str, table: str, refuse_when: Sequence[str], message: str) -> str:
+    when = ("\n    WHEN " + "\n        OR ".join(refuse_when)) if refuse_when else ""
+    return (
+        f"CREATE TRIGGER {name}\n    BEFORE {event} ON {table}{when}\n"
+        f"    BEGIN\n        SELECT RAISE(ABORT, '{message}');\n    END"
+    )
+
+
+def build_data_trigger_stmts() -> Tuple[str, ...]:
+    tier_old = "(SELECT name FROM tiers WHERE id = OLD.tier_id)"
+    tier_new = "(SELECT name FROM tiers WHERE id = NEW.tier_id)"
+    return (
+        "CREATE VIEW audit_head AS\n"
+        "    SELECT id, action, entity_type, entity_id, changes FROM audit_entries ORDER BY id DESC LIMIT 1",
+        _sql_guard(
+            "contacts_audited_insert", "INSERT", "contacts",
+            [
+                _sql_not_dense("contacts"),
+                "NEW.tier_id IS NOT NULL",
+                _sql_no_licence("contact.add", "contact", "NEW.id", [(None, 6)], [
+                    _sql_field_eq("$.id", "NEW.id"),
+                    _sql_field_eq("$.kind", "NEW.kind"),
+                    _sql_field_eq("$.name", "NEW.name"),
+                    _sql_field_eq("$.email", "NEW.email"),
+                    _sql_field_eq("$.created_at", "NEW.created_at"),
+                    "json_type(h.changes, '$.tier') IS 'null'",
+                ]),
+            ],
+            "contacts insert requires its audit entry",
+        ),
+        _sql_guard(
+            "contacts_audited_update", "UPDATE", "contacts",
+            [
+                "NEW.id IS NOT OLD.id",
+                "NEW.kind IS NOT OLD.kind",
+                "NEW.name IS NOT OLD.name",
+                "NEW.email IS NOT OLD.email",
+                "NEW.created_at IS NOT OLD.created_at",
+                "NEW.tier_id IS OLD.tier_id",
+                "(NEW.tier_id IS NOT NULL AND " + _sql_missing_ref("tiers", "NEW.tier_id") + ")",
+                _sql_no_licence("contact.tier", "contact", "OLD.id", [(None, 1), ("$.tier", 2)], [
+                    _sql_from_eq("$.tier.from", tier_old),
+                    _sql_field_eq("$.tier.to", tier_new),
+                ]),
+            ],
+            "contacts update requires its audit entry",
+        ),
+        _sql_guard("contacts_no_delete", "DELETE", "contacts", [], "contacts rows are never deleted"),
+        _sql_guard(
+            "notes_audited_insert", "INSERT", "notes",
+            [
+                _sql_not_dense("notes"),
+                _sql_missing_ref("contacts", "NEW.contact_id"),
+                _sql_no_licence("note.add", "note", "NEW.id", [(None, 5)], [
+                    _sql_field_eq("$.id", "NEW.id"),
+                    _sql_field_eq("$.contact_id", "NEW.contact_id"),
+                    _sql_field_eq("$.channel", "NEW.channel"),
+                    _sql_field_eq("$.body", "NEW.body"),
+                    _sql_field_eq("$.created_at", "NEW.created_at"),
+                ]),
+            ],
+            "notes insert requires its audit entry",
+        ),
+        _sql_guard("notes_no_update", "UPDATE", "notes", [], "notes are append-only"),
+        _sql_guard("notes_no_delete", "DELETE", "notes", [], "notes are append-only"),
+        _sql_guard(
+            "followups_audited_insert", "INSERT", "followups",
+            [
+                _sql_not_dense("followups"),
+                "NEW.status IS NOT 'open'",
+                "NEW.closed_at IS NOT NULL",
+                _sql_missing_ref("contacts", "NEW.contact_id"),
+                _sql_no_licence("followup.add", "followup", "NEW.id", [(None, 7)], [
+                    _sql_field_eq("$.id", "NEW.id"),
+                    _sql_field_eq("$.contact_id", "NEW.contact_id"),
+                    _sql_field_eq("$.summary", "NEW.summary"),
+                    _sql_field_eq("$.due_at", "NEW.due_at"),
+                    _sql_field_eq("$.status", "NEW.status"),
+                    _sql_field_eq("$.created_at", "NEW.created_at"),
+                    _sql_field_eq("$.closed_at", "NEW.closed_at"),
+                ]),
+            ],
+            "followups insert requires its audit entry",
+        ),
+        _sql_guard(
+            "followups_audited_update", "UPDATE", "followups",
+            [
+                "NEW.id IS NOT OLD.id",
+                "NEW.contact_id IS NOT OLD.contact_id",
+                "NEW.summary IS NOT OLD.summary",
+                "NEW.due_at IS NOT OLD.due_at",
+                "NEW.created_at IS NOT OLD.created_at",
+                "OLD.status IS NOT 'open'",
+                "NEW.status IS NOT 'closed'",
+                _sql_no_licence(
+                    "followup.close", "followup", "OLD.id", [(None, 2), ("$.status", 2), ("$.closed_at", 2)],
+                    [
+                        _sql_from_eq("$.status.from", "OLD.status"),
+                        _sql_field_eq("$.status.to", "NEW.status"),
+                        _sql_from_eq("$.closed_at.from", "OLD.closed_at"),
+                        _sql_field_eq("$.closed_at.to", "NEW.closed_at"),
+                    ],
+                ),
+            ],
+            "followups update requires its audit entry",
+        ),
+        _sql_guard("followups_no_delete", "DELETE", "followups", [], "followups rows are never deleted"),
+        _sql_guard(
+            "tiers_audited_insert", "INSERT", "tiers",
+            [
+                _sql_not_dense("tiers"),
+                _sql_unique_taken("tiers", "name"),
+                _sql_no_licence("tier.add", "tier", "NEW.id", [(None, 3)], [
+                    _sql_field_eq("$.id", "NEW.id"),
+                    _sql_field_eq("$.name", "NEW.name"),
+                    _sql_field_eq("$.cadence_days", "NEW.cadence_days"),
+                ]),
+            ],
+            "tiers insert requires its audit entry",
+        ),
+        _sql_guard(
+            "tiers_audited_update", "UPDATE", "tiers",
+            [
+                "NEW.id IS NOT OLD.id",
+                "NEW.name IS NOT OLD.name",
+                "NEW.cadence_days IS OLD.cadence_days",
+                _sql_no_licence("tier.set", "tier", "OLD.id", [(None, 1), ("$.cadence_days", 2)], [
+                    _sql_from_eq("$.cadence_days.from", "OLD.cadence_days"),
+                    _sql_field_eq("$.cadence_days.to", "NEW.cadence_days"),
+                ]),
+            ],
+            "tiers update requires its audit entry",
+        ),
+        _sql_guard("tiers_no_delete", "DELETE", "tiers", [], "tiers rows are never deleted"),
+    )
+
+
+DATA_TRIGGER_STMTS: Tuple[str, ...] = build_data_trigger_stmts()
+_SQL_OBJECT_NAME_RE = re.compile(r"^\s*CREATE\s+(?:TABLE|TRIGGER|VIEW)\s+(\w+)", re.IGNORECASE)
+
+
+def _shipped_sql_by_name() -> Dict[str, str]:
+    shipped: Dict[str, str] = {}
+    for stmt in (*SCHEMA_STMTS, *DATA_TRIGGER_STMTS):
+        match = _SQL_OBJECT_NAME_RE.match(stmt)
+        assert match is not None, stmt
+        shipped[match.group(1)] = stmt
+    return shipped
+
+
+def normalize_sql(sql: str) -> str:
+    """Whitespace- and identifier-quote-insensitive form (ALTER TABLE ... RENAME quotes the new name)."""
+    return re.sub(r"\s+", " ", re.sub(r'"(\w+)"', r"\1", sql)).strip()
+
+
+SHIPPED_SQL_BY_NAME: Dict[str, str] = _shipped_sql_by_name()
+SHIPPED_SQL_DIGESTS: Dict[str, str] = {
+    name: hashlib.sha256(normalize_sql(sql).encode("utf-8")).hexdigest() for name, sql in SHIPPED_SQL_BY_NAME.items()
+}
 
 DATE_ONLY_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}$")
 UTC_TS_RE = re.compile(r"^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z$")
@@ -724,8 +966,38 @@ def load_demo_seed(seed_path: Path = DEMO_SEED_PATH) -> Dict[str, List[Dict[str,
     return payload
 
 
+_JSON1_OK: Optional[bool] = None
+
+
+def _sqlite_has_json1() -> bool:
+    # JSON1 is a property of the SQLite library, not of the file: probe an in-memory database once,
+    # so the check never loads a file's schema (and never waits on its locks).
+    global _JSON1_OK
+    if _JSON1_OK is None:
+        probe = sqlite3.connect(":memory:")
+        try:
+            _JSON1_OK = probe.execute("SELECT json_valid('{}')").fetchone()[0] == 1
+        except sqlite3.OperationalError:
+            _JSON1_OK = False
+        finally:
+            probe.close()
+    return _JSON1_OK
+
+
+def _require_json1(conn: sqlite3.Connection) -> None:
+    # The v5 data triggers use json_valid/json_type/json_extract/json_each; without JSON1 every write fails.
+    if not _sqlite_has_json1():
+        conn.close()
+        raise CrmError(
+            "db_error",
+            f"This Python's SQLite ({sqlite3.sqlite_version}) lacks the JSON1 functions agent-crm needs; "
+            "use a Python whose SQLite includes JSON1 (built in by default since SQLite 3.38).",
+        )
+
+
 def connect_sqlite(db_path: str) -> sqlite3.Connection:
     conn = sqlite3.connect(db_path, timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+    _require_json1(conn)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     conn.execute("PRAGMA foreign_keys = ON")
@@ -736,6 +1008,7 @@ def connect_sqlite_uri(db_path: str, mode: str, *, immutable: bool = False) -> s
     suffix = f"?mode={mode}&immutable=1" if immutable else f"?mode={mode}"
     uri = "file://" + quote(os.path.abspath(db_path), safe="/") + suffix
     conn = sqlite3.connect(uri, uri=True, timeout=BUSY_TIMEOUT_MS / 1000.0, isolation_level=None)
+    _require_json1(conn)
     conn.row_factory = sqlite3.Row
     conn.execute(f"PRAGMA busy_timeout = {BUSY_TIMEOUT_MS}")
     return conn
@@ -815,6 +1088,28 @@ def _read_meta_genesis_hash(conn: sqlite3.Connection) -> Optional[str]:
         return None
 
 
+def _schema_sql_matches_shipped(conn: sqlite3.Connection, obj_type: str) -> bool:
+    rows = conn.execute(
+        "SELECT name, sql FROM sqlite_master WHERE type = ? AND substr(name,1,7) <> 'sqlite_'", (obj_type,),
+    ).fetchall()
+    for row in rows:
+        shipped = SHIPPED_SQL_DIGESTS.get(row[0])
+        if shipped is None or not isinstance(row[1], str):
+            return False
+        if hashlib.sha256(normalize_sql(row[1]).encode("utf-8")).hexdigest() != shipped:
+            return False
+    return True
+
+
+def schema_sql_matches_shipped(conn: sqlite3.Connection) -> bool:
+    """Current-version files: every trigger, the view, and every table must carry the shipped SQL."""
+    if not (_schema_sql_matches_shipped(conn, "trigger") and _schema_sql_matches_shipped(conn, "view")):
+        return False
+    if not _schema_sql_matches_shipped(conn, "table"):
+        return False
+    return True
+
+
 def classify(conn: sqlite3.Connection) -> FileKind:
     try:
         rows = conn.execute(
@@ -857,6 +1152,8 @@ def classify(conn: sqlite3.Connection) -> FileKind:
 
     if _read_meta_genesis_hash(conn) != genesis_hash(db_id, mode):
         return "damaged"
+    if not schema_sql_matches_shipped(conn):
+        return "damaged"
     return "current"
 
 
@@ -875,15 +1172,22 @@ def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) ->
         )
     if kind == "older":
         info = read_db_info(conn)
+        reads = (
+            "; read commands (list, show, due, audit, verify-audit, backup) still open it read-only"
+            if info.schema_version in READ_ONLY_OLDER_VERSIONS else ""
+        )
         if info.mode == "demo":
             return CrmError(
                 "db_error",
-                f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION}. "
-                f"Run './crm reset --yes --actor <name>' to rebuild: {db_path}",
+                f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration; "
+                f"writes need 'crm migrate' (ships in the next release), or run "
+                f"'./crm reset --yes --actor <name>' to rebuild this demo database{reads}: {db_path}",
             )
         return CrmError(
             "db_error",
-            f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration: {db_path}",
+            f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration; "
+            f"writes need 'crm migrate', which ships in the next release, and real databases are never reset"
+            f"{reads}: {db_path}",
         )
     if kind == "newer":
         return CrmError(
@@ -899,6 +1203,21 @@ def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) ->
         "db_error",
         f"Target file is not an agent-crm database: {db_path}",
     )
+
+
+def _make_older_read_only(conn: sqlite3.Connection, schema_version: int) -> None:
+    """Read commands on a v3/v4 file: the connection can no longer write any database file.
+
+    v3 predates tiers, so TEMP objects (connection-local, never written to the file) present it as v4
+    with no tiers and every contact untiered; the read queries then run unchanged.
+    """
+    if schema_version == 3:
+        conn.execute("CREATE TEMP TABLE tiers (id INTEGER PRIMARY KEY, name TEXT, cadence_days INTEGER)")
+        conn.execute(
+            "CREATE TEMP VIEW contacts AS "
+            "SELECT id, kind, name, email, created_at, NULL AS tier_id FROM main.contacts"
+        )
+    conn.execute("PRAGMA query_only = ON")
 
 
 @contextmanager
@@ -922,7 +1241,11 @@ def open_db(target: Target, write: bool, read_tx: bool = False) -> Iterator[Tupl
             in_tx = True
         kind = classify(conn)
         if kind != "current":
-            raise db_error_for_kind(kind, conn, target.path)
+            # Writes never open an older file; reads open v3/v4 files read-only.
+            older_version = read_db_info(conn).schema_version if kind == "older" else None
+            if write or older_version is None or older_version not in READ_ONLY_OLDER_VERSIONS:
+                raise db_error_for_kind(kind, conn, target.path)
+            _make_older_read_only(conn, older_version)
         info = read_db_info(conn)
         if info.mode == "real":
             _require_path_ok_for_real(target)
@@ -945,7 +1268,13 @@ def open_db(target: Target, write: bool, read_tx: bool = False) -> Iterator[Tupl
             os.close(held_fd)
 
 
-def create_schema(conn: sqlite3.Connection, mode: Mode, db_id: str) -> None:
+def create_schema(
+    conn: sqlite3.Connection, mode: Mode, db_id: str, seed: Optional[Dict[str, List[Dict[str, Any]]]] = None,
+) -> None:
+    """Tables, crm_meta, seed rows, then the data triggers, all inside the caller's transaction.
+
+    Seed rows have no audit entries, so they load before the data triggers exist.
+    """
     for stmt in SCHEMA_STMTS:
         conn.execute(stmt)
     conn.execute(
@@ -953,9 +1282,14 @@ def create_schema(conn: sqlite3.Connection, mode: Mode, db_id: str) -> None:
         "VALUES (1, ?, ?, ?, ?, ?)",
         (SCHEMA_VERSION, mode, db_id, now_utc(), genesis_hash(db_id, mode)),
     )
+    if seed is not None:
+        insert_seed_rows(conn, seed)
+    for stmt in DATA_TRIGGER_STMTS:
+        conn.execute(stmt)
 
 
 def drop_crm_tables(conn: sqlite3.Connection) -> None:
+    conn.execute("DROP VIEW IF EXISTS audit_head")
     for table in ("followups", "notes", "contacts", "tiers", "audit_entries", "crm_meta"):
         conn.execute(f"DROP TABLE IF EXISTS {table}")
 
@@ -1107,6 +1441,34 @@ def _as_raw_bytes(val: Any) -> Optional[bytes]:
     return None
 
 
+def _reject_duplicate_keys(pairs: List[Tuple[str, Any]]) -> Dict[str, Any]:
+    out: Dict[str, Any] = {}
+    for key, value in pairs:
+        if key in out:
+            raise ValueError(f"Duplicate JSON key: {key!r}")
+        out[key] = value
+    return out
+
+
+def parse_changes_strict(changes_text: str) -> Any:
+    """Parse stored `changes` with duplicate keys, NaN/Infinity, and oversized integers rejected."""
+    return json.loads(
+        changes_text,
+        object_pairs_hook=_reject_duplicate_keys,
+        parse_constant=_reject_json_constant,
+        parse_float=_parse_finite_float,
+        parse_int=_parse_bounded_int,
+    )
+
+
+def is_canonical_changes(changes_text: str) -> bool:
+    """True when the stored text is exactly what _append_audit writes: json.dumps of a duplicate-key-free parse."""
+    try:
+        return json.dumps(parse_changes_strict(changes_text)) == changes_text
+    except (ValueError, RecursionError):
+        return False
+
+
 def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
     entries = 0
     expected_id = 1
@@ -1212,6 +1574,8 @@ def verify_chain(rows: Iterable[Any], genesis: str) -> ChainResult:
                 )
                 if expected_hash != stored_hash:
                     reason = "hash_mismatch"
+                elif not is_tombstone and not is_canonical_changes(changes):
+                    reason = "noncanonical_changes"
 
         if reason is not None:
             record_break(row_id, reason)
@@ -1407,7 +1771,43 @@ def _read_head_hash(conn: sqlite3.Connection, info: DbInfo) -> Optional[str]:
         return None
 
 
-def append_audit(
+@dataclass(frozen=True)
+class AuditDraft:
+    action: AuditAction
+    entity_type: EntityType
+    entity_id: Optional[int]
+    changes: Mapping[str, Any]
+    created_at: str
+
+
+@dataclass(frozen=True)
+class DataStatement:
+    """Exactly one INSERT or UPDATE on one audited table, with an explicit id."""
+    sql: str
+    params: Tuple[Any, ...]
+
+
+def next_id(conn: sqlite3.Connection, table: AuditedTable) -> int:
+    # Dense ids: the data triggers accept only MAX(id) + 1 (inside the caller's BEGIN IMMEDIATE).
+    assert table in AUDITED_TABLES
+    return int(conn.execute(f"SELECT COALESCE(MAX(id), 0) + 1 FROM {table}").fetchone()[0])
+
+
+def audited_write(conn: sqlite3.Connection, actor: str, draft: AuditDraft, stmt: DataStatement) -> int:
+    """Append the audit entry first (it licenses the write), then run the one data statement."""
+    audit_id = _append_audit(
+        conn, actor, draft.action, draft.entity_type, draft.entity_id, dict(draft.changes), draft.created_at,
+    )
+    cursor = conn.execute(stmt.sql, stmt.params)
+    if cursor.rowcount != 1:
+        raise CrmError(
+            "db_error",
+            f"Audited write for {draft.action} changed {cursor.rowcount} rows instead of 1; nothing was written.",
+        )
+    return audit_id
+
+
+def _append_audit(
     conn: sqlite3.Connection,
     actor: str,
     action: str,
@@ -1601,8 +2001,7 @@ def handle_init(args: Dict[str, Any], _actor: Optional[str], target: Target) -> 
             if held_fd is not None:
                 os.close(held_fd)
             return info.mode, {"db_path": db_path, "created": False, **counts}
-        create_schema(conn, "demo", uuid.uuid4().hex)
-        insert_seed_rows(conn, seed)
+        create_schema(conn, "demo", uuid.uuid4().hex, seed=seed)
         counts = query_counts(conn)
         conn.execute("COMMIT")
         in_tx = False
@@ -1662,11 +2061,10 @@ def handle_reset(_args: Dict[str, Any], actor: Optional[str], target: Target) ->
         else:
             check_expect_mode("demo")
 
-        create_schema(conn, "demo", uuid.uuid4().hex)
-        insert_seed_rows(conn, seed)
+        create_schema(conn, "demo", uuid.uuid4().hex, seed=seed)
         changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}
         changes["tiers"] = len(seed.get("tiers", []))
-        audit_id = append_audit(conn, actor, "reset", "database", None, changes, now_utc())
+        audit_id = _append_audit(conn, actor, "reset", "database", None, changes, now_utc())
         counts = query_counts(conn)
         conn.execute("COMMIT")
         in_tx = False
@@ -1757,15 +2155,19 @@ def handle_contact_add(args: Dict[str, Any], actor: Optional[str], target: Targe
     assert actor is not None
     with open_db(target, write=True) as (conn, info):
         created_at = now_utc()
-        cursor = conn.execute(
-            "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-            (args["kind"], args["name"], args["email"], created_at),
-        )
+        contact_id = next_id(conn, "contacts")
         contact = {
-            "id": int(cursor.lastrowid), "kind": args["kind"],
+            "id": contact_id, "kind": args["kind"],
             "name": args["name"], "email": args["email"], "created_at": created_at, "tier": None,
         }
-        audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)
+        audit_id = audited_write(
+            conn, actor,
+            AuditDraft("contact.add", "contact", contact_id, contact, created_at),
+            DataStatement(
+                "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, ?, ?, ?, ?)",
+                (contact_id, args["kind"], args["name"], args["email"], created_at),
+            ),
+        )
     return info.mode, {"contact": contact, "audit_id": audit_id}
 
 
@@ -1809,15 +2211,19 @@ def handle_note_add(args: Dict[str, Any], actor: Optional[str], target: Target) 
     with open_db(target, write=True) as (conn, info):
         fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")
         created_at = now_utc()
-        cursor = conn.execute(
-            "INSERT INTO notes (contact_id, channel, body, created_at) VALUES (?, ?, ?, ?)",
-            (contact_id, args["channel"], args["body"], created_at),
-        )
+        note_id = next_id(conn, "notes")
         note = {
-            "id": int(cursor.lastrowid), "contact_id": contact_id,
+            "id": note_id, "contact_id": contact_id,
             "channel": args["channel"], "body": args["body"], "created_at": created_at,
         }
-        audit_id = append_audit(conn, actor, "note.add", "note", note["id"], note, created_at)
+        audit_id = audited_write(
+            conn, actor,
+            AuditDraft("note.add", "note", note_id, note, created_at),
+            DataStatement(
+                "INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (?, ?, ?, ?, ?)",
+                (note_id, contact_id, args["channel"], args["body"], created_at),
+            ),
+        )
     return info.mode, {"note": note, "audit_id": audit_id}
 
 
@@ -1827,16 +2233,20 @@ def handle_followup_add(args: Dict[str, Any], actor: Optional[str], target: Targ
     with open_db(target, write=True) as (conn, info):
         fetch_by_id(conn, "SELECT 1 FROM contacts WHERE id = ?", contact_id, "Contact")
         created_at = now_utc()
-        cursor = conn.execute(
-            "INSERT INTO followups (contact_id, summary, due_at, status, created_at, closed_at) "
-            "VALUES (?, ?, ?, 'open', ?, NULL)",
-            (contact_id, args["summary"], args["due"], created_at),
-        )
+        followup_id = next_id(conn, "followups")
         followup = {
-            "id": int(cursor.lastrowid), "contact_id": contact_id, "summary": args["summary"],
+            "id": followup_id, "contact_id": contact_id, "summary": args["summary"],
             "due_at": args["due"], "status": "open", "created_at": created_at, "closed_at": None,
         }
-        audit_id = append_audit(conn, actor, "followup.add", "followup", followup["id"], followup, created_at)
+        audit_id = audited_write(
+            conn, actor,
+            AuditDraft("followup.add", "followup", followup_id, followup, created_at),
+            DataStatement(
+                "INSERT INTO followups (id, contact_id, summary, due_at, status, created_at, closed_at) "
+                "VALUES (?, ?, ?, ?, 'open', ?, NULL)",
+                (followup_id, contact_id, args["summary"], args["due"], created_at),
+            ),
+        )
     return info.mode, {"followup": followup, "audit_id": audit_id}
 
 
@@ -1875,10 +2285,15 @@ def handle_followup_close(args: Dict[str, Any], actor: Optional[str], target: Ta
         if row["status"] == "closed":
             raise CrmError("already_closed", f"Follow-up {followup_id} is already closed.")
         closed_at = now_utc()
-        conn.execute("UPDATE followups SET status = 'closed', closed_at = ? WHERE id = ?", (closed_at, followup_id))
         followup = {**dict(row), "status": "closed", "closed_at": closed_at}
         changes = {"status": {"from": "open", "to": "closed"}, "closed_at": {"from": None, "to": closed_at}}
-        audit_id = append_audit(conn, actor, "followup.close", "followup", followup["id"], changes, closed_at)
+        audit_id = audited_write(
+            conn, actor,
+            AuditDraft("followup.close", "followup", followup["id"], changes, closed_at),
+            DataStatement(
+                "UPDATE followups SET status = 'closed', closed_at = ? WHERE id = ?", (closed_at, followup["id"]),
+            ),
+        )
     return info.mode, {"followup": followup, "audit_id": audit_id}
 
 
@@ -2022,11 +2437,16 @@ def handle_tier_add(args: Dict[str, Any], actor: Optional[str], target: Target) 
                 f"Tier '{args['name']}' already exists; use 'crm tier set' to change its cadence.",
                 details={"reason": "tier_exists"},
             )
-        cursor = conn.execute(
-            "INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", (args["name"], args["cadence_days"]),
+        tier_id = next_id(conn, "tiers")
+        tier = {"id": tier_id, "name": args["name"], "cadence_days": args["cadence_days"]}
+        audit_id = audited_write(
+            conn, actor,
+            AuditDraft("tier.add", "tier", tier_id, tier, now_utc()),
+            DataStatement(
+                "INSERT INTO tiers (id, name, cadence_days) VALUES (?, ?, ?)",
+                (tier_id, args["name"], args["cadence_days"]),
+            ),
         )
-        tier = {"id": int(cursor.lastrowid), "name": args["name"], "cadence_days": args["cadence_days"]}
-        audit_id = append_audit(conn, actor, "tier.add", "tier", tier["id"], tier)
     return info.mode, {"tier": tier, "audit_id": audit_id}
 
 
@@ -2040,10 +2460,13 @@ def handle_tier_set(args: Dict[str, Any], actor: Optional[str], target: Target) 
         new_days = args["cadence_days"]
         if old_days == new_days:
             return info.mode, {"tier": current, "changed": False, "audit_id": None}
-        conn.execute("UPDATE tiers SET cadence_days = ? WHERE id = ?", (new_days, current["id"]))
         tier = {**current, "cadence_days": new_days}
         changes = {"cadence_days": {"from": old_days, "to": new_days}}
-        audit_id = append_audit(conn, actor, "tier.set", "tier", tier["id"], changes)
+        audit_id = audited_write(
+            conn, actor,
+            AuditDraft("tier.set", "tier", tier["id"], changes, now_utc()),
+            DataStatement("UPDATE tiers SET cadence_days = ? WHERE id = ?", (new_days, current["id"])),
+        )
     return info.mode, {"tier": tier, "changed": True, "audit_id": audit_id}
 
 
@@ -2071,9 +2494,12 @@ def handle_contact_tier(args: Dict[str, Any], actor: Optional[str], target: Targ
             new_tier_id, new_name = tier["id"], tier["name"]
         if row["tier_id"] == new_tier_id:
             return info.mode, {"contact_id": contact_id, "tier": new_name, "changed": False, "audit_id": None}
-        conn.execute("UPDATE contacts SET tier_id = ? WHERE id = ?", (new_tier_id, contact_id))
         changes = {"tier": {"from": row["tier"], "to": new_name}}
-        audit_id = append_audit(conn, actor, "contact.tier", "contact", contact_id, changes)
+        audit_id = audited_write(
+            conn, actor,
+            AuditDraft("contact.tier", "contact", contact_id, changes, now_utc()),
+            DataStatement("UPDATE contacts SET tier_id = ? WHERE id = ?", (new_tier_id, contact_id)),
+        )
     return info.mode, {"contact_id": contact_id, "tier": new_name, "changed": True, "audit_id": audit_id}
 
 
@@ -2190,6 +2616,247 @@ def _append_anchor_line(anchor_path: str, existing_bytes: bytes, line: str, *, o
         fh.write((prefix + line + "\n").encode("utf-8"))
 
 
+ReconcileKind = Literal["unaudited_row", "audited_but_missing", "fields_differ", "invalid_entry"]
+RECONCILE_COLUMNS: Dict[str, Tuple[str, ...]] = {
+    "contacts": ("id", "kind", "name", "email", "created_at", "tier_id"),
+    "notes": ("id", "contact_id", "channel", "body", "created_at"),
+    "followups": ("id", "contact_id", "summary", "due_at", "status", "created_at", "closed_at"),
+    "tiers": ("id", "name", "cadence_days"),
+}
+ACTION_TABLES: Dict[str, AuditedTable] = {
+    "contact.add": "contacts", "contact.tier": "contacts", "note.add": "notes",
+    "followup.add": "followups", "followup.close": "followups", "tier.add": "tiers", "tier.set": "tiers",
+}
+ADD_ACTION_KEYS: Dict[str, Tuple[str, ...]] = {
+    "contact.add": ("id", "kind", "name", "email", "created_at", "tier"),
+    "note.add": RECONCILE_COLUMNS["notes"],
+    "followup.add": RECONCILE_COLUMNS["followups"],
+    "tier.add": RECONCILE_COLUMNS["tiers"],
+}
+
+
+@dataclass(frozen=True)
+class ReconcileProblem:
+    table: Optional[str]
+    id: Optional[int]
+    kind: ReconcileKind
+    audit_id: Optional[int] = None
+
+    def as_dict(self) -> Dict[str, Any]:
+        out: Dict[str, Any] = {"table": self.table, "id": self.id, "kind": self.kind}
+        if self.audit_id is not None:
+            out["audit_id"] = self.audit_id
+        return out
+
+
+@dataclass(frozen=True)
+class ReconcileResult:
+    checked: int
+    unverifiable: int
+    problems: Tuple[ReconcileProblem, ...]
+
+
+# Expected rows per table: a dict of column values, or None when a tombstoned entry hides the values.
+ExpectedState = Dict[str, Dict[int, Optional[Dict[str, Any]]]]
+
+
+def _same_value(a: Any, b: Any) -> bool:
+    return type(a) is type(b) and a == b
+
+
+def _is_int(value: Any) -> bool:
+    return type(value) is int
+
+
+def _is_from_to(value: Any) -> bool:
+    return isinstance(value, dict) and set(value) == {"from", "to"}
+
+
+def fold_audit(rows: Sequence[RawAuditRow]) -> Tuple[ExpectedState, List[ReconcileProblem]]:
+    """Replay the audit entries into the rows the four audited tables should hold (real mode: no seed)."""
+    state: ExpectedState = {table: {} for table in AUDITED_TABLES}
+    problems: List[ReconcileProblem] = []
+
+    def tier_id_by_name(name: str) -> Optional[int]:
+        for tier_id, tier in state["tiers"].items():
+            if tier is not None and tier["name"] == name:
+                return tier_id
+        return None
+
+    def tier_name_by_id(tier_id: Optional[int]) -> Tuple[bool, Optional[str]]:
+        if tier_id is None:
+            return True, None
+        tier = state["tiers"].get(tier_id)
+        return (tier is not None), (tier["name"] if tier is not None else None)
+
+    for raw in rows:
+        audit_id: Optional[int] = None
+        table: Optional[str] = None
+        try:
+            vals, col_types = _unpack_raw_audit_row(raw)
+            t = col_types if col_types is not None else (None,) * 10
+            audit_id = _decode_strict_int(vals[0], t[0])
+            action = _decode_strict_text(vals[2], t[2])
+            entity_id = _decode_optional_int(vals[4], t[4])
+            changes_text = _decode_strict_text(vals[5], t[5])
+        except Exception:
+            problems.append(ReconcileProblem(None, None, "invalid_entry", audit_id))
+            continue
+        if action == "migrate":
+            continue  # schema-only entry; no data row changes
+        table = ACTION_TABLES.get(action)
+        if table is None or entity_id is None:
+            # Includes 'reset': a real database is never reset, so a reset entry there is not a CLI write.
+            problems.append(ReconcileProblem(table, entity_id, "invalid_entry", audit_id))
+            continue
+        rows_for_table = state[table]
+
+        if changes_text == TOMBSTONE_CHANGES:
+            if action in ADD_ACTION_KEYS and entity_id in rows_for_table:
+                problems.append(ReconcileProblem(table, entity_id, "invalid_entry", audit_id))
+            else:
+                rows_for_table[entity_id] = None  # redacted: the row must exist, its values cannot be checked
+            continue
+
+        try:
+            changes = parse_changes_strict(changes_text)
+        except (ValueError, RecursionError):
+            changes = None
+        ok = isinstance(changes, dict)
+
+        if ok and action in ADD_ACTION_KEYS:
+            keys = ADD_ACTION_KEYS[action]
+            ok = (
+                tuple(sorted(changes)) == tuple(sorted(keys))
+                and _is_int(changes["id"])
+                and changes["id"] == entity_id
+                and entity_id not in rows_for_table
+            )
+            if ok and action == "contact.add":
+                ok = changes["tier"] is None
+                row = {k: changes[k] for k in RECONCILE_COLUMNS["contacts"] if k != "tier_id"}
+                row["tier_id"] = None
+            elif ok:
+                row = {k: changes[k] for k in RECONCILE_COLUMNS[table]}
+            if ok:
+                rows_for_table[entity_id] = row
+        elif ok:
+            ok = entity_id in rows_for_table
+            current = rows_for_table.get(entity_id)
+            if ok and action == "contact.tier":
+                change = changes.get("tier")
+                ok = set(changes) == {"tier"} and _is_from_to(change)
+                if ok and current is not None:
+                    known, current_name = tier_name_by_id(current["tier_id"])
+                    ok = not known or _same_value(change["from"], current_name)
+                if ok:
+                    if change["to"] is None:
+                        new_tier_id: Optional[int] = None
+                    elif isinstance(change["to"], str):
+                        new_tier_id = tier_id_by_name(change["to"])
+                    else:
+                        ok = False
+                    if ok and change["to"] is not None and new_tier_id is None:
+                        # The name may belong to a tier whose tier.add entry was redacted; otherwise it is unknown.
+                        ok = any(tier is None for tier in state["tiers"].values())
+                        if ok:
+                            rows_for_table[entity_id] = None
+                    elif ok and current is not None:
+                        current["tier_id"] = new_tier_id
+            elif ok and action == "followup.close":
+                status, closed_at = changes.get("status"), changes.get("closed_at")
+                ok = (
+                    set(changes) == {"status", "closed_at"}
+                    and status == {"from": "open", "to": "closed"}
+                    and _is_from_to(closed_at)
+                    and closed_at["from"] is None
+                    and isinstance(closed_at["to"], str)
+                )
+                if ok and current is not None:
+                    ok = current["status"] == "open"
+                    current["status"], current["closed_at"] = "closed", closed_at["to"]
+            elif ok and action == "tier.set":
+                change = changes.get("cadence_days")
+                ok = set(changes) == {"cadence_days"} and _is_from_to(change)
+                if ok and current is not None:
+                    ok = _same_value(change["from"], current["cadence_days"])
+                    current["cadence_days"] = change["to"]
+        if not ok:
+            problems.append(ReconcileProblem(table, entity_id, "invalid_entry", audit_id))
+    return state, problems
+
+
+def _fetch_table_rows(conn: sqlite3.Connection, table: str) -> Dict[Any, Dict[str, Any]]:
+    cols = RECONCILE_COLUMNS[table]
+    prev_text_factory = conn.text_factory
+    prev_row_factory = conn.row_factory
+    # Invalid UTF-8 decodes with surrogates, so it can never equal the audited text.
+    conn.text_factory = lambda b: b.decode("utf-8", errors="surrogateescape")
+    conn.row_factory = None
+    try:
+        rows = conn.execute(f"SELECT {', '.join(cols)} FROM {table} ORDER BY id").fetchall()
+    finally:
+        conn.text_factory = prev_text_factory
+        conn.row_factory = prev_row_factory
+    return {row[0]: dict(zip(cols, row)) for row in rows}
+
+
+def reconcile(conn: sqlite3.Connection, rows: Sequence[RawAuditRow]) -> ReconcileResult:
+    """Compare the four audited tables with the state the audit entries describe."""
+    expected, problems = fold_audit(rows)
+    checked = 0
+    unverifiable = 0
+    for table in AUDITED_TABLES:
+        actual = _fetch_table_rows(conn, table)
+        want = expected[table]
+        for row_id in sorted(set(actual) | set(want), key=lambda v: (str(type(v)), v)):
+            if row_id not in want:
+                problems.append(ReconcileProblem(table, row_id, "unaudited_row"))
+            elif row_id not in actual:
+                problems.append(ReconcileProblem(table, row_id, "audited_but_missing"))
+            elif want[row_id] is None:
+                unverifiable += 1
+            else:
+                checked += 1
+                exp_row, act_row = want[row_id], actual[row_id]
+                if any(not _same_value(exp_row[col], act_row[col]) for col in RECONCILE_COLUMNS[table]):
+                    problems.append(ReconcileProblem(table, row_id, "fields_differ"))
+    return ReconcileResult(checked=checked, unverifiable=unverifiable, problems=tuple(problems))
+
+
+def reconcile_report(info: DbInfo, result: Optional[ReconcileResult]) -> Dict[str, Any]:
+    if info.schema_version < SCHEMA_VERSION:
+        # v3/v4 files predate the licence triggers, so their tables were never bound to the audit trail.
+        return {"status": "skipped", "reason": "schema_older", "checked": 0, "unverifiable": 0, "problems": []}
+    if info.mode != "real" or result is None:
+        # Demo seed rows are loaded without audit entries by design, so a demo DB cannot be reconciled.
+        return {"status": "skipped", "checked": 0, "unverifiable": 0, "problems": []}
+    return {
+        "status": "ok" if not result.problems else "mismatch",
+        "checked": result.checked,
+        "unverifiable": result.unverifiable,
+        "problems": [p.as_dict() for p in result.problems[:BAD_IDS_CAP]],
+    }
+
+
+def _raise_reconcile_mismatch(result: ReconcileResult) -> None:
+    if not result.problems:
+        return
+    first = result.problems[0]
+    raise CrmError(
+        "audit_broken",
+        f"Tables differ from the audit trail ({len(result.problems)} problem(s); first: {first.kind} "
+        f"in {first.table} id {first.id}).",
+        details={
+            "reason": "reconcile_mismatch",
+            "problem_count": len(result.problems),
+            "problems": [p.as_dict() for p in result.problems[:BAD_IDS_CAP]],
+            "checked": result.checked,
+            "unverifiable": result.unverifiable,
+        },
+    )
+
+
 def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Target) -> Tuple[Optional[str], Dict[str, Any]]:
     anchor_file: Optional[str] = args["anchor_file"]
     anchor_new: bool = bool(args["anchor_new"])
@@ -2220,8 +2887,13 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
                 f"Anchor file does not exist (pass --anchor-new to create it): {anchor_path}",
             )
 
+    reconciled: Optional[ReconcileResult] = None
     with open_db(target, write=False, read_tx=True) as (conn, info):
         rows = fetch_audit_chain_rows(conn)
+        if info.mode == "real" and info.schema_version == SCHEMA_VERSION:
+            # Mandatory for current real DBs, in the same read transaction as the chain rows.
+            # Older (read-only) files are reported as skipped with reason "schema_older".
+            reconciled = reconcile(conn, rows)
 
     if anchor_path is not None and info.mode == "real" and not outside_repo(anchor_path):
         raise CrmError(
@@ -2244,6 +2916,8 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
                     "bad_ids": list(chain.bad_ids),
                 },
             )
+        if reconciled is not None:
+            _raise_reconcile_mismatch(reconciled)
         return info.mode, {
             "entries": chain.entries,
             "head_hash": chain.head_hash,
@@ -2251,6 +2925,7 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
             "bad_count": chain.bad_count,
             "bad_ids": list(chain.bad_ids),
             "first_bad_id": chain.first_bad_id,
+            "reconcile": reconcile_report(info, reconciled),
         }
 
     is_fresh_anchor = anchor_new and not existing_bytes.strip()
@@ -2258,6 +2933,8 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
     known_bad, new_bad_ids, line_to_append = evaluate_anchors(
         raw_lines, info, gen, chain, anchor_new,
     )
+    if reconciled is not None:
+        _raise_reconcile_mismatch(reconciled)  # before appending: a mismatching DB is never anchored
     if line_to_append is not None:
         _append_anchor_line(anchor_path, existing_bytes, line_to_append, overwrite=is_fresh_anchor)
 
@@ -2270,6 +2947,7 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
         "first_bad_id": chain.first_bad_id,
         "known_bad": known_bad,
         "new_bad_ids": new_bad_ids,
+        "reconcile": reconcile_report(info, reconciled),
     }
 
 
@@ -2331,9 +3009,12 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
 
             verify_conn = connect_sqlite_uri(out_path, "ro", immutable=True)
             dst_kind = classify(verify_conn)
-            if dst_kind != "current":
+            src_kind = "current" if info.schema_version == SCHEMA_VERSION else "older"
+            if dst_kind != src_kind:
                 raise CrmError("db_error", f"Backup destination verification failed ({dst_kind}): {out_path}")
             dst_info = read_db_info(verify_conn)
+            if dst_info != info:
+                raise CrmError("db_error", f"Backup destination verification failed (metadata differs): {out_path}")
             counts = query_counts(verify_conn)
             dst_rows = fetch_audit_chain_rows(verify_conn)
             dst_gen = genesis_hash(dst_info.db_id, dst_info.mode)

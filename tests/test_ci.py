@@ -1,7 +1,10 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 import re
+import subprocess
+import sys
 from typing import Dict, List
 import unittest
 
@@ -9,6 +12,8 @@ import unittest
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WORKFLOW_PATH = REPO_ROOT / ".github" / "workflows" / "verify.yml"
 PR_TEMPLATE_PATH = REPO_ROOT / ".github" / "pull_request_template.md"
+MUTATION_CHECK_PATH = REPO_ROOT / ".agents" / "skills" / "verify-agent-crm" / "scripts" / "mutation-check.sh"
+MUTANT_SHARD_COUNT = 3
 
 
 def _extract_top_level_jobs(workflow_text: str) -> Dict[str, str]:
@@ -103,6 +108,66 @@ class CiConfigTest(unittest.TestCase):
         )
         if problems:
             self.fail("CI config validation failed:\n- " + "\n- ".join(problems))
+
+
+def _list_mutants(shard: str | None) -> "subprocess.CompletedProcess[str]":
+    env = {k: v for k, v in os.environ.items() if k not in ("MUTANT_SHARD", "MUTANT_LIST_ONLY")}
+    env["MUTANT_LIST_ONLY"] = "1"
+    env["VERIFY_PYTHON"] = sys.executable
+    if shard is not None:
+        env["MUTANT_SHARD"] = shard
+    return subprocess.run(
+        ["bash", str(MUTATION_CHECK_PATH)],
+        env=env,
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+
+
+class MutantShardTest(unittest.TestCase):
+    def test_shards_partition_full_mutant_list(self) -> None:
+        full_proc = _list_mutants(None)
+        self.assertEqual(full_proc.returncode, 0, full_proc.stderr)
+        full = full_proc.stdout.splitlines()
+        self.assertTrue(full, "MUTANT_LIST_ONLY=1 printed no mutants")
+        self.assertEqual(len(full), len(set(full)), "duplicate mutant names in full list")
+
+        shards: List[List[str]] = []
+        for k in range(1, MUTANT_SHARD_COUNT + 1):
+            proc = _list_mutants(f"{k}/{MUTANT_SHARD_COUNT}")
+            self.assertEqual(proc.returncode, 0, proc.stderr)
+            names = proc.stdout.splitlines()
+            self.assertIn(f"shard {k}/{MUTANT_SHARD_COUNT}: {len(names)} of {len(full)} mutants", proc.stderr)
+            self.assertEqual(names, full[k - 1 :: MUTANT_SHARD_COUNT])
+            shards.append(names)
+
+        for i in range(len(shards)):
+            for j in range(i + 1, len(shards)):
+                overlap = set(shards[i]) & set(shards[j])
+                self.assertFalse(overlap, f"shards {i + 1} and {j + 1} overlap: {sorted(overlap)}")
+        self.assertEqual(sorted(n for s in shards for n in s), sorted(full))
+
+    def test_invalid_shard_exits_2(self) -> None:
+        for raw in ("0/2", "3/2", "abc", "1/0", "1/3/3", "-1/3"):
+            proc = _list_mutants(raw)
+            self.assertEqual(proc.returncode, 2, f"MUTANT_SHARD={raw!r}: {proc.stderr}")
+            self.assertIn("invalid MUTANT_SHARD", proc.stderr)
+            self.assertEqual(proc.stdout, "")
+
+    def test_workflow_mutants_job_uses_three_shards_for_both_pythons(self) -> None:
+        jobs = _extract_top_level_jobs(WORKFLOW_PATH.read_text(encoding="utf-8"))
+        job = jobs.get("mutants", "")
+        self.assertTrue(job, "Workflow is missing the 'mutants' job.")
+        py = re.search(r"^\s+python-version:\s*\[([^\]]+)\]\s*$", job, re.MULTILINE)
+        self.assertIsNotNone(py, "mutants job must define a python-version matrix")
+        self.assertEqual(re.findall(r'["\']([^"\']+)["\']', py.group(1)), ["3.9", "3.15"])
+        shard = re.search(r"^\s+shard:\s*\[([^\]]+)\]\s*$", job, re.MULTILINE)
+        self.assertIsNotNone(shard, "mutants job must define a shard matrix")
+        self.assertEqual([x.strip() for x in shard.group(1).split(",")], [str(k) for k in range(1, MUTANT_SHARD_COUNT + 1)])
+        self.assertRegex(job, re.compile(r"^\s+MUTANT_SHARD:\s*\$\{\{\s*matrix\.shard\s*\}\}/" + str(MUTANT_SHARD_COUNT) + r"\s*$", re.MULTILINE))
+        self.assertRegex(job, re.compile(r"^\s+name:\s*Mutation check.*\$\{\{\s*matrix\.shard\s*\}\}", re.MULTILINE))
+        self.assertRegex(job, re.compile(r"^\s+timeout-minutes:\s*90\s*$", re.MULTILINE))
 
 
 if __name__ == "__main__":

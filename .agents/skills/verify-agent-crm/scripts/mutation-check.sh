@@ -161,8 +161,8 @@ def mut_date_only_as_of_midnight(src: str) -> str:
 def mut_empty_changes_contact_add(src: str) -> str:
     return replace_once(
         src,
-        'audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)',
-        'audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], {}, created_at)',
+        'AuditDraft("contact.add", "contact", contact_id, contact, created_at)',
+        'AuditDraft("contact.add", "contact", contact_id, {}, created_at)',
     )
 
 
@@ -193,8 +193,14 @@ def mut_default_as_of_hardcoded(src: str) -> str:
 def mut_close_not_persisted(src: str) -> str:
     return replace_once(
         src,
-        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
-        "        pass",
+        '        audit_id = audited_write(\n'
+        '            conn, actor,\n'
+        '            AuditDraft("followup.close", "followup", followup["id"], changes, closed_at),\n'
+        '            DataStatement(\n'
+        '                "UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup["id"]),\n'
+        '            ),\n'
+        '        )',
+        '        audit_id = _append_audit(conn, actor, "followup.close", "followup", followup["id"], changes, closed_at)',
     )
 
 
@@ -225,8 +231,8 @@ def mut_stdout_noise(src: str) -> str:
 def mut_wrong_audit_entity_id(src: str) -> str:
     return replace_once(
         src,
-        'audit_id = append_audit(conn, actor, "contact.add", "contact", contact["id"], contact, created_at)',
-        'audit_id = append_audit(conn, actor, "contact.add", "contact", 999, contact, created_at)',
+        'AuditDraft("contact.add", "contact", contact_id, contact, created_at)',
+        'AuditDraft("contact.add", "contact", 999, contact, created_at)',
     )
 
 
@@ -261,13 +267,11 @@ def mut_name_filter_sql_like(src: str) -> str:
 def mut_reset_alters_seeded_rows(src: str) -> str:
     return replace_once(
         src,
-        '        create_schema(conn, "demo", uuid.uuid4().hex)\n'
-        '        insert_seed_rows(conn, seed)\n'
+        '        create_schema(conn, "demo", uuid.uuid4().hex, seed=seed)\n'
         '        changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}',
         '        if seed["contacts"]:\n'
         '            seed = {**seed, "contacts": [{**seed["contacts"][0], "name": seed["contacts"][0]["name"] + " (altered)"}, *seed["contacts"][1:]]}\n'
-        '        create_schema(conn, "demo", uuid.uuid4().hex)\n'
-        '        insert_seed_rows(conn, seed)\n'
+        '        create_schema(conn, "demo", uuid.uuid4().hex, seed=seed)\n'
         '        changes = {k: len(seed[k]) for k in ("contacts", "notes", "followups")}',
     )
 
@@ -326,25 +330,9 @@ def mut_invalid_calendar_date_accepted(src: str) -> str:
 def mut_full_timestamp_due_mangled(src: str) -> str:
     return replace_once(
         src,
-        '        cursor = conn.execute(\n'
-        '            "INSERT INTO followups (contact_id, summary, due_at, status, created_at, closed_at) "\n'
-        '            "VALUES (?, ?, ?, \'open\', ?, NULL)",\n'
-        '            (contact_id, args["summary"], args["due"], created_at),\n'
-        '        )\n'
-        '        followup = {\n'
-        '            "id": int(cursor.lastrowid), "contact_id": contact_id, "summary": args["summary"],\n'
-        '            "due_at": args["due"], "status": "open", "created_at": created_at, "closed_at": None,\n'
-        '        }',
-        '        due_val = args["due"][:10] + "T00:00:00Z"\n'
-        '        cursor = conn.execute(\n'
-        '            "INSERT INTO followups (contact_id, summary, due_at, status, created_at, closed_at) "\n'
-        '            "VALUES (?, ?, ?, \'open\', ?, NULL)",\n'
-        '            (contact_id, args["summary"], due_val, created_at),\n'
-        '        )\n'
-        '        followup = {\n'
-        '            "id": int(cursor.lastrowid), "contact_id": contact_id, "summary": args["summary"],\n'
-        '            "due_at": due_val, "status": "open", "created_at": created_at, "closed_at": None,\n'
-        '        }',
+        '        followup_id = next_id(conn, "followups")\n',
+        '        followup_id = next_id(conn, "followups")\n'
+        '        args = {**args, "due": args["due"][:10] + "T00:00:00Z"}\n',
     )
 
 
@@ -550,9 +538,9 @@ def mut_followup_close_closed_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
         '        closed_at = now_utc()\n'
-        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+        '        followup = {**dict(row), "status": "closed", "closed_at": closed_at}',
         '        closed_at = "2020-01-01T00:00:00Z"\n'
-        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+        '        followup = {**dict(row), "status": "closed", "closed_at": closed_at}',
     )
 
 
@@ -560,10 +548,10 @@ def mut_followup_close_before_created_at(src: str) -> str:
     return replace_once(
         src,
         '        closed_at = now_utc()\n'
-        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+        '        followup = {**dict(row), "status": "closed", "closed_at": closed_at}',
         '        from datetime import timedelta\n'
         '        closed_at = (datetime.strptime(row["created_at"], "%Y-%m-%dT%H:%M:%SZ") - timedelta(seconds=1)).strftime("%Y-%m-%dT%H:%M:%SZ")\n'
-        '        conn.execute("UPDATE followups SET status = \'closed\', closed_at = ? WHERE id = ?", (closed_at, followup_id))',
+        '        followup = {**dict(row), "status": "closed", "closed_at": closed_at}',
     )
 
 
@@ -578,8 +566,8 @@ def mut_audit_created_at_hardcoded(src: str) -> str:
 def mut_reset_audit_created_at_hardcoded(src: str) -> str:
     return replace_once(
         src,
-        '        audit_id = append_audit(conn, actor, "reset", "database", None, changes, now_utc())',
-        '        audit_id = append_audit(conn, actor, "reset", "database", None, changes, "2020-01-01T00:00:00Z")',
+        '        audit_id = _append_audit(conn, actor, "reset", "database", None, changes, now_utc())',
+        '        audit_id = _append_audit(conn, actor, "reset", "database", None, changes, "2020-01-01T00:00:00Z")',
     )
 
 
@@ -716,14 +704,21 @@ def mut_legacy_check_skipped(src: str) -> str:
         src,
         '        kind = classify(conn)\n'
         '        if kind != "current":\n'
-        '            raise db_error_for_kind(kind, conn, target.path)\n'
+        '            # Writes never open an older file; reads open v3/v4 files read-only.\n'
+        '            older_version = read_db_info(conn).schema_version if kind == "older" else None\n'
+        '            if write or older_version is None or older_version not in READ_ONLY_OLDER_VERSIONS:\n'
+        '                raise db_error_for_kind(kind, conn, target.path)\n'
+        '            _make_older_read_only(conn, older_version)\n'
         '        info = read_db_info(conn)',
         '        kind = classify(conn)\n'
         '        if kind == "legacy_v1":\n'
         '            info = DbInfo(mode="demo", schema_version=1, db_id="")\n'
         '        else:\n'
         '            if kind != "current":\n'
-        '                raise db_error_for_kind(kind, conn, target.path)\n'
+        '                older_version = read_db_info(conn).schema_version if kind == "older" else None\n'
+        '                if write or older_version is None or older_version not in READ_ONLY_OLDER_VERSIONS:\n'
+        '                    raise db_error_for_kind(kind, conn, target.path)\n'
+        '                _make_older_read_only(conn, older_version)\n'
         '            info = read_db_info(conn)',
     )
 
@@ -767,10 +762,16 @@ def mut_expect_mode_ignored(src: str) -> str:
 
 
 def mut_manifest_like_wildcard(src: str) -> str:
-    return replace_once(
+    # Both sqlite_master scans in classify (manifest and v5 SQL check) use the wildcard filter.
+    src = replace_once(
         src,
         '"SELECT type, name FROM sqlite_master WHERE substr(name,1,7) <> \'sqlite_\'"',
         '"SELECT type, name FROM sqlite_master WHERE name NOT LIKE \'sqlite_%\'"',
+    )
+    return replace_once(
+        src,
+        '"SELECT name, sql FROM sqlite_master WHERE type = ? AND substr(name,1,7) <> \'sqlite_\'"',
+        '"SELECT name, sql FROM sqlite_master WHERE type = ? AND name NOT LIKE \'sqlite_%\'"',
     )
 
 
@@ -1074,8 +1075,7 @@ def mut_real_init_seeds_demo(src: str) -> str:
         src,
         '            create_schema(conn, "real", uuid.uuid4().hex)\n'
         '            counts = query_counts(conn)',
-        '            create_schema(conn, "real", uuid.uuid4().hex)\n'
-        '            insert_seed_rows(conn, load_demo_seed())\n'
+        '            create_schema(conn, "real", uuid.uuid4().hex, seed=load_demo_seed())\n'
         '            counts = query_counts(conn)',
     )
 
@@ -1178,13 +1178,209 @@ def mut_backup_raw_file_copy(src: str) -> str:
     )
 
 
+# --- Audit hardening P1 mutants (schema v5 licence triggers, SQL digests, reconcile, canonical changes) ---
+
+def mut_audit_head_ascending(src: str) -> str:
+    return replace_once(
+        src,
+        '"    SELECT id, action, entity_type, entity_id, changes FROM audit_entries ORDER BY id DESC LIMIT 1",',
+        '"    SELECT id, action, entity_type, entity_id, changes FROM audit_entries ORDER BY id ASC LIMIT 1",',
+    )
+
+
+def mut_licence_no_dense_id(src: str) -> str:
+    return replace_once(
+        src,
+        '    return f"NEW.id IS NOT COALESCE((SELECT MAX(id) FROM {table}), 0) + 1"',
+        '    return "0"',
+    )
+
+
+def mut_licence_no_unique_check(src: str) -> str:
+    return replace_once(
+        src,
+        '    return f"EXISTS (SELECT 1 FROM {table} WHERE {column} = NEW.{column})"',
+        '    return "0"',
+    )
+
+
+def mut_licence_no_ref_exists(src: str) -> str:
+    return replace_once(
+        src,
+        '    return f"NOT EXISTS (SELECT 1 FROM {table} WHERE id = {expr})"',
+        '    return "0"',
+    )
+
+
+def mut_licence_no_json_type(src: str) -> str:
+    return replace_once(
+        src,
+        """    return f"json_type(h.changes, '{path}') IS typeof({expr}) AND json_extract(h.changes, '{path}') IS {expr}\"""",
+        """    return f"json_extract(h.changes, '{path}') IS {expr}\"""",
+    )
+
+
+def mut_licence_no_key_count(src: str) -> str:
+    return replace_once(
+        src,
+        '    return f"(SELECT COUNT(*) FROM {source}) = {count}"',
+        '    return "1"',
+    )
+
+
+def mut_licence_no_from_match(src: str) -> str:
+    return replace_once(
+        src,
+        '    """An update licence\'s `from` must equal the row\'s current value, so an old licence cannot be replayed."""\n'
+        '    return _sql_field_eq(path, expr)',
+        '    """An update licence\'s `from` must equal the row\'s current value, so an old licence cannot be replayed."""\n'
+        '    return "1"',
+    )
+
+
+def mut_followups_no_delete_removed(src: str) -> str:
+    return replace_once(
+        src,
+        '_sql_guard("followups_no_delete", "DELETE", "followups", [], "followups rows are never deleted")',
+        '_sql_guard("followups_no_delete", "DELETE", "followups", ["0"], "followups rows are never deleted")',
+    )
+
+
+def mut_contacts_insert_unlicensed(src: str) -> str:
+    return replace_once(
+        src,
+        '                _sql_no_licence("contact.add", "contact", "NEW.id", [(None, 6)], [',
+        '                "0" if True else _sql_no_licence("contact.add", "contact", "NEW.id", [(None, 6)], [',
+    )
+
+
+def mut_notes_update_allowed(src: str) -> str:
+    return replace_once(
+        src,
+        '_sql_guard("notes_no_update", "UPDATE", "notes", [], "notes are append-only")',
+        '_sql_guard("notes_no_update", "UPDATE", "notes", ["0"], "notes are append-only")',
+    )
+
+
+def mut_contact_add_data_before_audit(src: str) -> str:
+    return replace_once(
+        src,
+        '        audit_id = audited_write(\n'
+        '            conn, actor,\n'
+        '            AuditDraft("contact.add", "contact", contact_id, contact, created_at),\n'
+        '            DataStatement(\n'
+        '                "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, ?, ?, ?, ?)",\n'
+        '                (contact_id, args["kind"], args["name"], args["email"], created_at),\n'
+        '            ),\n'
+        '        )',
+        '        conn.execute(\n'
+        '            "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, ?, ?, ?, ?)",\n'
+        '            (contact_id, args["kind"], args["name"], args["email"], created_at),\n'
+        '        )\n'
+        '        audit_id = _append_audit(conn, actor, "contact.add", "contact", contact_id, contact, created_at)',
+    )
+
+
+def mut_audited_write_skips_rowcount(src: str) -> str:
+    return replace_once(src, "    if cursor.rowcount != 1:", "    if False:")
+
+
+def mut_classify_skips_trigger_sql(src: str) -> str:
+    return replace_once(
+        src,
+        '    if not (_schema_sql_matches_shipped(conn, "trigger") and _schema_sql_matches_shipped(conn, "view")):',
+        '    if not _schema_sql_matches_shipped(conn, "view"):',
+    )
+
+
+def mut_classify_skips_table_sql(src: str) -> str:
+    return replace_once(
+        src,
+        '    if not _schema_sql_matches_shipped(conn, "table"):\n        return False',
+        '    if False:\n        return False',
+    )
+
+
+def mut_reconcile_ignores_unaudited(src: str) -> str:
+    return replace_once(
+        src,
+        '                problems.append(ReconcileProblem(table, row_id, "unaudited_row"))',
+        '                pass',
+    )
+
+
+def mut_reconcile_ignores_fields_differ(src: str) -> str:
+    return replace_once(
+        src,
+        '                    problems.append(ReconcileProblem(table, row_id, "fields_differ"))',
+        '                    pass',
+    )
+
+
+def mut_reconcile_ignores_missing(src: str) -> str:
+    return replace_once(
+        src,
+        '                problems.append(ReconcileProblem(table, row_id, "audited_but_missing"))',
+        '                pass',
+    )
+
+
+def mut_reconcile_tombstone_matches(src: str) -> str:
+    return replace_once(
+        src,
+        '            elif want[row_id] is None:\n                unverifiable += 1',
+        '            elif want[row_id] is None:\n                checked += 1',
+    )
+
+
+def mut_reconcile_skipped_for_real(src: str) -> str:
+    return replace_once(
+        src,
+        '        if info.mode == "real" and info.schema_version == SCHEMA_VERSION:\n            # Mandatory for current real DBs',
+        '        if False:\n            # Mandatory for current real DBs',
+    )
+
+
+def mut_demo_reconcile_reported_ok(src: str) -> str:
+    return replace_once(
+        src,
+        '        return {"status": "skipped", "checked": 0, "unverifiable": 0, "problems": []}',
+        '        return {"status": "ok", "checked": 0, "unverifiable": 0, "problems": []}',
+    )
+
+
+def mut_canonical_check_skipped(src: str) -> str:
+    return replace_once(
+        src,
+        "                elif not is_tombstone and not is_canonical_changes(changes):",
+        "                elif False:",
+    )
+
+
+def mut_backup_refuses_older(src: str) -> str:
+    return replace_once(
+        src,
+        '    with open_db(target, write=False) as (conn, info):\n'
+        '        if info.mode == "real" and not outside_repo(out_path):',
+        '    with open_db(target, write=False) as (conn, info):\n'
+        '        if info.schema_version != SCHEMA_VERSION:\n'
+        '            raise CrmError("db_error", f"Database schema v{info.schema_version} needs migration: {target.path}")\n'
+        '        if info.mode == "real" and not outside_repo(out_path):',
+    )
+
+
 # (group, name, expected_failed_step, mutator)
 # --- Cadence tier mutants ---
 
 def mut_contact_tier_unaudited(src: str) -> str:
     return replace_once(
         src,
-        '        audit_id = append_audit(conn, actor, "contact.tier", "contact", contact_id, changes)',
+        '        audit_id = audited_write(\n'
+        '            conn, actor,\n'
+        '            AuditDraft("contact.tier", "contact", contact_id, changes, now_utc()),\n'
+        '            DataStatement("UPDATE contacts SET tier_id = ? WHERE id = ?", (new_tier_id, contact_id)),\n'
+        '        )',
+        '        conn.execute("UPDATE contacts SET tier_id = ? WHERE id = ?", (new_tier_id, contact_id))\n'
         '        audit_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM audit_entries").fetchone()[0]',
     )
 
@@ -1192,7 +1388,12 @@ def mut_contact_tier_unaudited(src: str) -> str:
 def mut_tier_set_unaudited(src: str) -> str:
     return replace_once(
         src,
-        '        audit_id = append_audit(conn, actor, "tier.set", "tier", tier["id"], changes)',
+        '        audit_id = audited_write(\n'
+        '            conn, actor,\n'
+        '            AuditDraft("tier.set", "tier", tier["id"], changes, now_utc()),\n'
+        '            DataStatement("UPDATE tiers SET cadence_days = ? WHERE id = ?", (new_days, current["id"])),\n'
+        '        )',
+        '        conn.execute("UPDATE tiers SET cadence_days = ? WHERE id = ?", (new_days, current["id"]))\n'
         '        audit_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM audit_entries").fetchone()[0]',
     )
 
@@ -1200,7 +1401,15 @@ def mut_tier_set_unaudited(src: str) -> str:
 def mut_tier_add_unaudited(src: str) -> str:
     return replace_once(
         src,
-        '        audit_id = append_audit(conn, actor, "tier.add", "tier", tier["id"], tier)',
+        '        audit_id = audited_write(\n'
+        '            conn, actor,\n'
+        '            AuditDraft("tier.add", "tier", tier_id, tier, now_utc()),\n'
+        '            DataStatement(\n'
+        '                "INSERT INTO tiers (id, name, cadence_days) VALUES (?, ?, ?)",\n'
+        '                (tier_id, args["name"], args["cadence_days"]),\n'
+        '            ),\n'
+        '        )',
+        '        conn.execute("INSERT INTO tiers (id, name, cadence_days) VALUES (?, ?, ?)", (tier_id, args["name"], args["cadence_days"]))\n'
         '        audit_id = conn.execute("SELECT COALESCE(MAX(id), 0) + 1 FROM audit_entries").fetchone()[0]',
     )
 
@@ -1419,7 +1628,7 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("round1-missed", "invalid_channel_accepted", "guard.invalid_channel", mut_invalid_channel_accepted),
     ("round1-missed", "limit_cap_removed", "guard.limit_bounds", mut_limit_cap_removed),
     ("round1-missed", "date_only_as_of_midnight", "followup.due.date_only_as_of", mut_date_only_as_of_midnight),
-    ("round1-missed", "empty_changes_on_contact_add", "audit.all", mut_empty_changes_contact_add),
+    ("round1-missed", "empty_changes_on_contact_add", "contact.add", mut_empty_changes_contact_add),
     ("round1-missed", "notes_ordered_descending", "contact.show.before_close", mut_notes_ordered_desc),
     ("round1-missed", "blank_lines_on_stdout", "init", mut_blank_lines_stdout),
     ("round1-missed", "default_as_of_hardcoded", "followup.due.before_close", mut_default_as_of_hardcoded),
@@ -1428,7 +1637,7 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("round1-caught", "actor_override_ignored", "guard.blank_actor_override", mut_actor_override_ignored),
     ("round1-caught", "followup_due_ignores_status", "followup.due.before_close", mut_followup_due_ignores_status),
     ("round1-caught", "stdout_noise", "init", mut_stdout_noise),
-    ("round1-caught", "wrong_audit_entity_id", "audit.all", mut_wrong_audit_entity_id),
+    ("round1-caught", "wrong_audit_entity_id", "contact.add", mut_wrong_audit_entity_id),
     # 21 round-2 mutants from review-verify-2.txt
     ("round2-new", "init_wipes_existing_db", "init.idempotent", mut_init_wipes_existing_db),
     ("round2-new", "name_filter_sql_like", "contact.list.filter", mut_name_filter_sql_like),
@@ -1549,7 +1758,79 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("cadence-due", "cadence_order_cadence_desc", "cadence.due_order", mut_cadence_order_cadence_desc),
     ("cadence-due", "cadence_order_id_desc", "cadence.due_order", mut_cadence_order_id_desc),
     ("cadence-due", "cadence_truncated_false", "cadence.due_order", mut_cadence_truncated_false),
+    # Audit hardening P1 mutants
+    ("audit-p1", "audit_head_ascending", "contact.add.duplicates", mut_audit_head_ascending),
+    ("audit-p1", "licence_no_dense_id", "audit.dense_id_required", mut_licence_no_dense_id),
+    ("audit-p1", "licence_no_unique_check", "audit.licence_replace_refused", mut_licence_no_unique_check),
+    ("audit-p1", "licence_no_ref_exists", "audit.licence_mismatch_refused", mut_licence_no_ref_exists),
+    ("audit-p1", "licence_no_json_type", "audit.licence_mismatch_refused", mut_licence_no_json_type),
+    ("audit-p1", "licence_no_key_count", "audit.licence_mismatch_refused", mut_licence_no_key_count),
+    ("audit-p1", "licence_no_from_match", "audit.licence_replay_refused", mut_licence_no_from_match),
+    ("audit-p1", "followups_no_delete_removed", "audit.direct_delete_refused", mut_followups_no_delete_removed),
+    ("audit-p1", "contacts_insert_unlicensed", "audit.direct_insert_refused", mut_contacts_insert_unlicensed),
+    ("audit-p1", "notes_update_allowed", "audit.direct_update_refused", mut_notes_update_allowed),
+    ("audit-p1", "contact_add_data_before_audit", "contact.add", mut_contact_add_data_before_audit),
+    ("audit-p1", "audited_write_skips_rowcount", "audit.audited_write_one_row", mut_audited_write_skips_rowcount),
+    ("audit-p1", "classify_skips_trigger_sql", "audit.trigger_sql_damaged", mut_classify_skips_trigger_sql),
+    ("audit-p1", "classify_skips_table_sql", "audit.trigger_sql_damaged", mut_classify_skips_table_sql),
+    ("audit-p1", "reconcile_ignores_unaudited", "audit.reconcile_unaudited", mut_reconcile_ignores_unaudited),
+    ("audit-p1", "reconcile_ignores_fields_differ", "audit.reconcile_modified", mut_reconcile_ignores_fields_differ),
+    ("audit-p1", "reconcile_ignores_missing", "audit.trigger_off_gap", mut_reconcile_ignores_missing),
+    ("audit-p1", "reconcile_tombstone_matches", "audit.reconcile_clean", mut_reconcile_tombstone_matches),
+    ("audit-p1", "reconcile_skipped_for_real", "audit.reconcile_clean", mut_reconcile_skipped_for_real),
+    ("audit-p1", "demo_reconcile_reported_ok", "audit.reconcile_demo_skipped", mut_demo_reconcile_reported_ok),
+    ("audit-p1", "canonical_check_skipped", "audit.noncanonical_changes", mut_canonical_check_skipped),
+    ("audit-p1", "backup_refuses_older", "audit.older_db_readonly", mut_backup_refuses_older),
 ]
+
+def parse_shard(raw: str) -> Optional[Tuple[int, int]]:
+    """Parse MUTANT_SHARD=k/n (1-based, 1 <= k <= n). Empty/unset means no sharding."""
+    if raw == "":
+        return None
+    parts = raw.split("/")
+    if (
+        len(parts) != 2
+        or not all(p.isascii() and p.isdigit() for p in parts)
+        or any(p.startswith("0") for p in parts)
+    ):
+        print(
+            f"FAIL: invalid MUTANT_SHARD={raw!r}: expected k/n with integers 1 <= k <= n (e.g. 1/3)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    k, n = int(parts[0]), int(parts[1])
+    if not 1 <= k <= n:
+        print(
+            f"FAIL: invalid MUTANT_SHARD={raw!r}: expected k/n with integers 1 <= k <= n (e.g. 1/3)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return k, n
+
+
+shard = parse_shard(os.environ.get("MUTANT_SHARD", ""))
+list_only_raw = os.environ.get("MUTANT_LIST_ONLY", "")
+if list_only_raw not in ("", "0", "1"):
+    print(f"FAIL: invalid MUTANT_LIST_ONLY={list_only_raw!r}: expected 0 or 1", file=sys.stderr)
+    sys.exit(2)
+list_only = list_only_raw == "1"
+
+# Select by index in the fixed MUTANTS order; skipped mutants never enter the run loop,
+# so they cannot be counted as caught, missed, or wrong-step.
+if shard is None:
+    selected_mutants = list(MUTANTS)
+else:
+    selected_mutants = [m for i, m in enumerate(MUTANTS) if i % shard[1] == shard[0] - 1]
+    print(
+        f"shard {shard[0]}/{shard[1]}: {len(selected_mutants)} of {len(MUTANTS)} mutants",
+        file=sys.stderr if list_only else sys.stdout,
+        flush=True,
+    )
+
+if list_only:
+    for _group, name, _expected_step, _mutator in selected_mutants:
+        print(name)
+    sys.exit(0)
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
 orig_demo = (source_dir / "demo.json").read_text(encoding="utf-8")
@@ -1596,7 +1877,7 @@ try:
     wrong_step: List[str] = []
     group_counts: dict[str, List[int]] = {}
 
-    for group, name, expected_step, mutator in MUTANTS:
+    for group, name, expected_step, mutator in selected_mutants:
         counts = group_counts.setdefault(group, [0, 0])
         counts[1] += 1
         patched = mutator(orig_crm)
@@ -1624,7 +1905,7 @@ try:
 
     print("")
     breakdown = ", ".join(f"{c[0]}/{c[1]} {g}" for g, c in group_counts.items())
-    print(f"Mutation check summary: {caught}/{len(MUTANTS)} caught on expected step ({breakdown})")
+    print(f"Mutation check summary: {caught}/{len(selected_mutants)} caught on expected step ({breakdown})")
     if missed:
         print(f"Uncaught mutants: {', '.join(missed)}", file=sys.stderr)
     if wrong_step:

@@ -54,7 +54,7 @@ Honest cost of Shape A: callers learn `status`, `verify-audit`, `backup`, `--mod
 ## Does not guarantee (this stage)
 
 - Detecting a full chain rewrite or a truncated tail without an anchor recorded outside the DB.
-- Integrity of `contacts`, `notes`, `followups`, or `crm_meta` rows. The hash chain covers audit entries only.
+- Integrity of `contacts`, `notes`, `followups`, or `crm_meta` rows. The hash chain covers audit entries only. (Superseded in part by schema v5: data triggers refuse un-audited writes by the CLI and cooperative clients, and `verify-audit` reconciles `contacts`, `notes`, `followups`, and `tiers` against the audit entries on `real` databases. This still holds for `demo` databases and for `crm_meta`; see the README Limits.)
 - Identity. `actor` stays self-declared.
 - Prevention of tampering by a writer with filesystem access. Anyone who can write the file can drop triggers; dropping a trigger without recreating it marks the file `damaged` so every command except `status` (including `verify-audit`) returns `db_error` (recovery for a real DB is restoring from backup).
 - Isolation between clones. "Inside the repo" means inside the checkout that runs `crm`, so another clone or worktree counts as outside.
@@ -65,5 +65,5 @@ Honest cost of Shape A: callers learn `status`, `verify-audit`, `backup`, `--mod
 - `B`-set identity: `B` is a count of bad entries within the first `N` entries, not the set; tampering a known-bad row, or moving a break while keeping the count, is not detected by the prefix check.
 - Case-variant path checks on case-sensitive volumes (recorded as skipped), and macOS `/.vol` volfs path checks where `/.vol` is unavailable (recorded as skipped).
 - Defending the real-mode path check or `backup --out` against a concurrent same-user process racing the check-to-open window (TOCTOU) or SQLite's by-name open: post-open re-checks and `fchmod`/`lstat` inode checks narrow the window (and `backup` reports `db_error`, never false success), but a concurrent same-user process can still win; the guards target mistakes, not an adversary with write access.
-- Migrating real databases: no migration command ships yet, so older `real` databases return `db_error` and cannot be reset.
+- Migrating real databases: no migration command ships yet, so older `real` databases (schema v3/v4) are read-only (read commands, `verify-audit` with reconcile skipped as `schema_older`, and `backup` work; writes return `db_error`) and cannot be reset.
 - Encryption at rest.
