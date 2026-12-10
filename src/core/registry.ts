@@ -40,7 +40,7 @@ export interface CommandDef {
   examples?: string[];
   // What an op logs for this command's args, in place of the default (the declared non-secret args). `batch` uses it to redact its entries' secret args.
   // It must tolerate arguments that failed validation.
-  redactArgs?(args: Record<string, unknown>, registry: Registry): Record<string, unknown>;
+  redactArgs?(args: Record<string, unknown>, registry: Registry, failed: boolean): Record<string, unknown>;
   meta?(m: MetaCtx, args: any): unknown | Promise<unknown>;
   handler?(ctx: HandlerCtx, args: any): unknown;
   // Staged contract: `effect` must catch provider errors and return them as a value for `end` to turn into a StageOutcome.

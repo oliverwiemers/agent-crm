@@ -1,5 +1,5 @@
 import { AcrmError } from '../core/errors.ts';
-import { toAcrmError, validationError } from '../core/pipeline.ts';
+import { loggableArgs, toAcrmError, validationError } from '../core/pipeline.ts';
 import { ROLE_RANK, isBatchable } from '../core/registry.ts';
 import type { CommandDef, Registry } from '../core/registry.ts';
 import { nearest } from '../core/suggest.ts';
@@ -51,15 +51,14 @@ const batch: CommandDef = {
     `echo '{"command":"person upsert","args":{"email":"ada@example.com","name":"Ada"}}' | acrm batch --as me`,
     `echo '{"commands":[{"command":"person add","args":{"name":"Ada"}}]}' | acrm batch --json - --as me`,
   ],
-  redactArgs(args, registry) {
+  // Each entry is logged by the same rule as a command run on its own (`loggableArgs`): declared non-secret args kept, secret and undeclared ones
+  // redacted, an unknown command's arg names only, and on a failure oversize values bounded.
+  redactArgs(args, registry, failed) {
     if (!Array.isArray(args.commands)) return args;
     const commands = args.commands.map((entry: unknown): unknown => {
       if (!isObject(entry)) return '[invalid entry]';
       const def = typeof entry.command === 'string' ? registry.get(entry.command) : undefined;
-      const given = isObject(entry.args) ? entry.args : {};
-      // An unknown command has no declared secrets, so none of its values can be trusted to be free of them.
-      const shown = Object.fromEntries(Object.entries(given).map(([name, value]) => [name, def === undefined || def.secretArgs?.includes(name) ? '[redacted]' : value]));
-      return { command: entry.command, args: shown };
+      return { command: typeof entry.command === 'string' ? entry.command.slice(0, 100) : '[invalid]', args: loggableArgs(isObject(entry.args) ? entry.args : {}, def, true, failed, registry) };
     });
     return { ...args, commands };
   },

@@ -16,9 +16,10 @@
  * as the older initialize-based revisions (2024-11-05 to 2025-11-25) do. `ping` is kept for the older clients and answered for every client.
  */
 import { StringDecoder } from 'node:string_decoder';
-import { execute } from './core/pipeline.ts';
+import { AcrmError } from './core/errors.ts';
+import { execute, refuse } from './core/pipeline.ts';
 import type { Registry } from './core/registry.ts';
-import type { Envelope, Globals, Runtime } from './core/types.ts';
+import type { Envelope, Globals, Invocation, Runtime } from './core/types.ts';
 import { validate } from './core/validate.ts';
 import type { Schema } from './core/validate.ts';
 import { VERSION } from './version.ts';
@@ -134,8 +135,6 @@ function modernMeta(params: Json | undefined): Modern | null | Outcome {
 
 const isOutcome = (v: Modern | null | Outcome): v is Outcome => v !== null && ('error' in v || 'result' in v);
 
-const usageEnvelope = (message: string, hint: string, details?: unknown): Envelope => ({ ok: false, error: { code: 'usage', message, hint, ...(details === undefined ? {} : { details }) } });
-
 function toolResult(envelope: Envelope): Json {
   let text: string;
   try { text = JSON.stringify(envelope); } catch {
@@ -145,14 +144,14 @@ function toolResult(envelope: Envelope): Json {
   return { content: [{ type: 'text', text }], structuredContent: envelope, isError: !envelope.ok };
 }
 
-/** What a call to the tool must look like; a misfit is a usage envelope the model can read and correct. */
-function checkArguments(tool: Tool, raw: unknown): { ok: true; value: Json } | { ok: false; envelope: Envelope } {
+/** What a call to the tool must look like; a misfit is a `usage` refusal the model can read and correct. */
+function checkArguments(tool: Tool, raw: unknown): { ok: true; value: Json } | { ok: false; error: AcrmError } {
   const checked = validate(tool.inputSchema, raw === undefined ? {} : raw);
   if (checked.ok) return { ok: true, value: checked.value as Json };
   const first = checked.errors[0]!;
   const where = first.path === '' ? 'arguments' : first.path;
   const need = Object.keys(tool.inputSchema.properties ?? {}).join(', ');
-  return { ok: false, envelope: usageEnvelope(`${tool.name}: ${where} ${first.message}${checked.errors.length > 1 ? ` (and ${checked.errors.length - 1} more)` : ''}`, `${tool.name} takes {${need}}; required: ${(tool.inputSchema.required ?? []).join(', ') || 'none'}`, checked.errors) };
+  return { ok: false, error: new AcrmError('usage', `${tool.name}: ${where} ${first.message}${checked.errors.length > 1 ? ` (and ${checked.errors.length - 1} more)` : ''}`, `${tool.name} takes {${need}}; required: ${(tool.inputSchema.required ?? []).join(', ') || 'none'}`, checked.errors) };
 }
 
 function globalsFrom(a: Json): Globals {
@@ -166,12 +165,14 @@ function globalsFrom(a: Json): Globals {
 }
 
 /** Runs one tool call through the pipeline, exactly as the CLI would run the same command. */
-async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: unknown, client: ClientInfo | undefined): Promise<Envelope> {
-  const checked = checkArguments(tool, raw);
-  if (!checked.ok) return checked.envelope;
-  const a = checked.value;
+async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: Json | undefined, client: ClientInfo | undefined): Promise<Envelope> {
   const evidence = client === undefined ? undefined : { mcp_client: client };
-  const run = (command: string, args: Json, globals: Globals): Promise<Envelope> => execute(rt, registry, { command, args, globals, interface: 'mcp', ...(evidence ? { evidence } : {}) });
+  const invocation = (command: string, args: Json, globals: Globals): Invocation => ({ command, args, globals, interface: 'mcp', ...(evidence ? { evidence } : {}) });
+  const checked = checkArguments(tool, raw);
+  // A refusal that never reaches a command is logged like the CLI logs its own (names only), and its envelope carries the op.
+  if (!checked.ok) return refuse(rt, registry, invocation(tool.name, raw ?? {}, globalsFrom(raw ?? {})), checked.error);
+  const a = checked.value;
+  const run = (command: string, args: Json, globals: Globals): Promise<Envelope> => execute(rt, registry, invocation(command, args, globals));
 
   if (tool.name === 'acrm_help') {
     const words = typeof a.command === 'string' ? a.command.trim().split(/\s+/) : [];
@@ -182,10 +183,11 @@ async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: unknown
     return run('email send', { id: a.email_id, ...(a.approval_code === undefined ? {} : { approval_code: a.approval_code }) }, globalsFrom(a));
   }
   const command = (a.command as string).trim().split(/\s+/).join(' ');
+  const args = isObject(a.args) ? a.args : {};
   if (registry.get(command)?.sends) {
-    return usageEnvelope(`"${command}" sends email and cannot be run with acrm_run`, 'send a drafted email with the acrm_send_email tool (email_id and reason); draft it first with acrm_run, command "email draft"');
+    return refuse(rt, registry, invocation(command, args, globalsFrom(a)), new AcrmError('usage', `"${command}" sends email and cannot be run with acrm_run`, 'send a drafted email with the acrm_send_email tool (email_id and reason); draft it first with acrm_run, command "email draft"'));
   }
-  return run(command, isObject(a.args) ? a.args : {}, globalsFrom(a));
+  return run(command, args, globalsFrom(a));
 }
 
 const withModern = (result: Json, modern: Modern | null, extra: Json = {}): Json =>
@@ -221,6 +223,8 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
     if (params === undefined || typeof params.name !== 'string') return rpcError(INVALID_PARAMS, 'tools/call needs params.name (a string)');
     const tool = TOOLS.find((t) => t.name === params.name);
     if (tool === undefined) return rpcError(INVALID_PARAMS, `Unknown tool: ${params.name.slice(0, 100)}`);
+    // `arguments` must be an object when present (the schema says so), so anything else is a malformed request, not a tool misfit.
+    if (params.arguments !== undefined && !isObject(params.arguments)) return rpcError(INVALID_PARAMS, 'arguments must be an object');
     const envelope = await runTool(rt, registry, tool, params.arguments, modern === null ? client : modern.clientInfo);
     return { result: withModern(toolResult(envelope), modern) };
   };
@@ -270,7 +274,10 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
     if (state) state.cancelled = true;
   };
 
+  // The id of the line being handled, once it has been read, so an internal error is answered with it.
+  let handling: string | number | null = null;
   const handleLine = (line: string): void => {
+    handling = null;
     if (line.length > MAX_LINE_CHARS) { answer(null, rpcError(INVALID_REQUEST, `the line is longer than ${MAX_LINE_CHARS} characters`)); return; }
     if (line.trim() === '') return;
     let message: unknown;
@@ -283,6 +290,7 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
     }
     const id = message.id;
     const idOk = typeof id === 'string' || (typeof id === 'number' && Number.isSafeInteger(id));
+    if (idOk) handling = id;
     if (typeof message.method !== 'string') {
       // A response from the client (there is nothing to ask it) is ignored; anything else without a method is malformed.
       if (Object.hasOwn(message, 'result') || Object.hasOwn(message, 'error')) return;
@@ -296,7 +304,7 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
 
   try {
     for await (const line of io.lines) {
-      try { handleLine(line); } catch { answer(null, rpcError(INTERNAL_ERROR, 'internal error')); }
+      try { handleLine(line); } catch { answer(handling, rpcError(INTERNAL_ERROR, 'internal error')); }
     }
   } catch { /* the input failed; what was accepted still finishes */ }
   await tail;

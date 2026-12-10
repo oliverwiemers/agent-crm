@@ -1,3 +1,6 @@
+import { AcrmError } from './errors.ts';
+import type { Registry } from './registry.ts';
+
 /** Levenshtein distance between two strings. */
 export function editDistance(a: string, b: string): number {
   let prev = Array.from({ length: b.length + 1 }, (_, j) => j);
@@ -26,4 +29,34 @@ export function nearest(word: string, candidates: string[]): string | null {
     }
   }
   return best;
+}
+
+/** One command word: the shape every token of a command name must have, before any registry lookup. */
+export const COMMAND_WORD = /^[a-z][a-z0-9-]*$/;
+const clip = (text: string): string => (text.length > 60 ? `${text.slice(0, 60)}...` : text);
+
+/** The command-line hint for an unknown command: the nearest name, or the verbs of a group. */
+function commandHint(registry: Registry, first: string, second: string | undefined): string {
+  const names = registry.list().map((d) => d.name);
+  const groups = [...new Set(names.filter((n) => n.includes(' ')).map((n) => n.split(' ')[0]!))];
+  const verbsOf = (group: string): string => `\`${group}\` needs a verb: ${names.filter((n) => n.startsWith(`${group} `)).map((n) => `acrm ${n}`).join(', ')}`;
+  const general = 'run `acrm help` to list the commands';
+  if (second !== undefined && !second.startsWith('-')) {
+    const full = nearest(`${first} ${second}`, names);
+    if (full) return `did you mean \`acrm ${full}\`? ${general}`;
+  }
+  if (groups.includes(first)) return `${verbsOf(first)}; ${general}`;
+  const close = nearest(first, [...names, ...groups]);
+  if (close === null) return general;
+  return groups.includes(close) && !names.includes(close) ? `did you mean \`${close}\`? ${verbsOf(close)}; ${general}` : `did you mean \`acrm ${close}\`? ${general}`;
+}
+
+/**
+ * The refusal for a command name the registry does not have. The command line, the MCP server and the pipeline all produce it here,
+ * so the three give the same message and the same "did you mean" for the same name. `name` is the command as given: one or two words.
+ */
+export function unknownCommand(registry: Registry, name: string): AcrmError {
+  const words = name.split(' ');
+  const second = words[1] !== undefined && COMMAND_WORD.test(words[1]) ? words[1] : undefined;
+  return new AcrmError('usage', `unknown command: ${clip(name)}`, commandHint(registry, words[0]!, second));
 }

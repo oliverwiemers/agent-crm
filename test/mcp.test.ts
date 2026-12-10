@@ -239,7 +239,12 @@ test('errors: unknown method -32601, bad JSON -32700, tool error has isError tru
   const unknownCommand = envelopeOf(await callTool(mcp, 'acrm_run', { command: 'frobnicate' }));
   assert.equal(unknownCommand.error.code, 'usage');
   // schema misfits are tool results holding a usage envelope
-  for (const args of [{}, { command: 5 }, { command: 'person list', args: [] }, { command: 'person list', fields: [] }, { command: 'person list', bogus: 1 }, 'text', null, [1]]) {
+  for (const args of ['text', null, [1], 5]) {
+    const r = await callTool(mcp, 'acrm_run', args);
+    assert.equal(r.error.code, -32602, JSON.stringify(args));
+    assert.equal(r.result, undefined);
+  }
+  for (const args of [{}, { command: 5 }, { command: 'person list', args: [] }, { command: 'person list', fields: [] }, { command: 'person list', bogus: 1 }]) {
     const r = await callTool(mcp, 'acrm_run', args);
     assert.equal(r.result.isError, true, JSON.stringify(args));
     const e = envelopeOf(r);
@@ -424,4 +429,52 @@ test('acrm mcp refuses extra words with a JSON usage envelope', async (t) => {
   const code = await new Promise<number | null>((resolve) => { server.on('exit', resolve); server.stdin.end(); });
   assert.equal(code, 2);
   assert.equal(JSON.parse(stdout).error.code, 'usage');
+});
+
+test('refusals made by the front end are logged like the CLI logs its own, and carry the op', async (t) => {
+  const { env, mcp } = await started(t);
+  const attempts: [string, unknown, string][] = [
+    ['acrm_run', { command: 'email send', args: { id: 'eml_x' }, reason: 'try' }, 'usage: email send'],
+    ['acrm_run', { command: 'email send', args: { id: 'eml_x', apiKey: 'SECRET-1' } }, 'usage: email send'],
+    ['acrm_run', {}, 'acrm_run'],
+    ['acrm_run', { command: 5, reason: 'r' }, 'acrm_run'],
+    ['acrm_send_email', { email_id: 'eml_x' }, 'acrm_send_email'],
+  ];
+  const seen: any[] = [];
+  for (const [tool, args, command] of attempts) {
+    const e = envelopeOf(await callTool(mcp, tool, args));
+    assert.equal(e.ok, false);
+    assert.equal(e.error.code, 'usage');
+    assert.match(e.op, /^op_/);
+    const op = await env.ok('audit show', { op: e.op });
+    assert.equal(op.interface, 'mcp');
+    assert.equal(op.command, command);
+    assert.equal(op.ok, false);
+    assert.equal(op.error_code, 'usage');
+    assert.equal(op.agent, 'tester');
+    assert.equal(op.change_count, 0);
+    assert.ok(Object.keys(op.args).every((k) => k === '_arg_names'), JSON.stringify(op.args));
+    seen.push(op);
+  }
+  assert.deepEqual(seen[1].args, { _arg_names: ['apiKey', 'id'] });
+  assert.equal(seen[0].reason, 'try');
+  // the CLI's refusal of the same kind has the same shape
+  const cli = JSON.parse((await env.cli(['frobnicate', '--as', 'tester'])).stdout);
+  const cliOp = await env.ok('audit show', { op: cli.op });
+  assert.deepEqual(Object.keys(cliOp.args), ['_arg_names']);
+  // the log lists them
+  const log = await env.ok('audit log', { limit: 50 });
+  assert.ok(log.items.filter((i: any) => i.command === 'usage: email send').length >= 2, JSON.stringify(log.items.map((i: any) => i.command)));
+});
+
+test('an unknown command is refused by the same code as the CLI: same message, hint and suggestion', async (t) => {
+  const { env, mcp } = await started(t);
+  for (const [command, argv] of [['frobnicate', ['frobnicate']], ['person addd', ['person', 'addd']], ['persn', ['persn']], ['person', ['person']], ['deal', ['deal']]] as const) {
+    const viaMcp = envelopeOf(await callTool(mcp, 'acrm_run', { command }));
+    const viaCli = JSON.parse((await env.cli([...argv, '--as', 'tester'])).stdout);
+    assert.equal(viaMcp.ok, false);
+    assert.deepEqual({ ...viaMcp, op: undefined }, { ...viaCli, op: undefined }, command);
+    assert.match(viaMcp.op, /^op_/);
+  }
+  assert.match(envelopeOf(await callTool(mcp, 'acrm_run', { command: 'person addd' })).error.hint, /did you mean `acrm person add`/);
 });

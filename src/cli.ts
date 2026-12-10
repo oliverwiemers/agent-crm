@@ -1,13 +1,13 @@
-import { readFileSync, realpathSync } from 'node:fs';
+import { readFileSync, realpathSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { parseBatchLines } from './commands/batch.ts';
 import { buildRegistry } from './commands/index.ts';
 import { AcrmError, exitCodeFor } from './core/errors.ts';
 import { serveMcp, streamLines } from './mcp.ts';
-import { execute } from './core/pipeline.ts';
+import { errorEnvelope, execute, refuse } from './core/pipeline.ts';
 import type { CommandDef, Registry } from './core/registry.ts';
 import { createRuntime } from './core/runtime.ts';
-import { nearest } from './core/suggest.ts';
+import { COMMAND_WORD, nearest, unknownCommand } from './core/suggest.ts';
 import type { Envelope, Globals, Runtime } from './core/types.ts';
 import type { Schema } from './core/validate.ts';
 
@@ -16,8 +16,6 @@ export interface Io { stdout(s: string): void; stderr(s: string): void; readStdi
 const GLOBAL_FLAGS = ['as', 'reason', 'session', 'idempotency-key', 'attest-human', 'fields', 'pretty'];
 const MAX_STDIN_CHARS = 16 * 1024 * 1024;
 const NOT_A_COMMAND = '(none)';
-// One command word: the shape every token of a command name must have, before any registry lookup.
-const COMMAND_WORD = /^[a-z][a-z0-9-]*$/;
 const NUMBER = /^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 
 const usage = (message: string, hint: string): AcrmError => new AcrmError('usage', message, hint);
@@ -83,22 +81,6 @@ function coerce(raw: string, schema: Schema, label: string, helpHint: string): u
   }
 }
 
-/** The command-line hint for an unknown command: the nearest name, or the verbs of a group. */
-function commandHint(registry: Registry, first: string, second: string | undefined): string {
-  const names = registry.list().map((d) => d.name);
-  const groups = [...new Set(names.filter((n) => n.includes(' ')).map((n) => n.split(' ')[0]!))];
-  const verbsOf = (group: string): string => `\`${group}\` needs a verb: ${names.filter((n) => n.startsWith(`${group} `)).map((n) => `acrm ${n}`).join(', ')}`;
-  const general = 'run `acrm help` to list the commands';
-  if (second !== undefined && !second.startsWith('-')) {
-    const full = nearest(`${first} ${second}`, names);
-    if (full) return `did you mean \`acrm ${full}\`? ${general}`;
-  }
-  if (groups.includes(first)) return `${verbsOf(first)}; ${general}`;
-  const close = nearest(first, [...names, ...groups]);
-  if (close === null) return general;
-  return groups.includes(close) && !names.includes(close) ? `did you mean \`${close}\`? ${verbsOf(close)}; ${general}` : `did you mean \`acrm ${close}\`? ${general}`;
-}
-
 /**
  * argv is `<command> [positionals and flags]`. The command is the longest registered name among the first two tokens.
  * A flag takes the next token as its value even when that token starts with `--`; a bare `--` ends the flags.
@@ -112,7 +94,7 @@ export function parseArgv(argv: string[], registry: Registry): { def: CommandDef
   const second = argv[1] !== undefined && COMMAND_WORD.test(argv[1]) ? argv[1] : undefined;
   const twoWords = second === undefined ? undefined : registry.get(`${first} ${second}`);
   const def = twoWords ?? registry.get(first);
-  if (!def) throw usage(`unknown command: ${clip(second === undefined ? first : `${first} ${second}`)}`, commandHint(registry, first, second));
+  if (!def) throw unknownCommand(registry, second === undefined ? first : `${first} ${second}`);
   const rest = argv.slice(twoWords ? 2 : 1);
 
   const props = def.args.properties ?? {};
@@ -239,20 +221,10 @@ function looseParse(argv: string[]): { command: string; args: Record<string, unk
 
 interface Outcome { envelope: Envelope; pretty: boolean }
 
-const errorEnvelope = (err: AcrmError, op?: string): Envelope => {
-  const error: { code: AcrmError['code']; message: string; hint: string; details?: unknown } = { code: err.code, message: err.message, hint: err.hint };
-  if (err.details !== undefined) error.details = err.details;
-  return op === undefined ? { ok: false, error } : { ok: false, error, op };
-};
-
-/** A command line that never reached a command. It is logged through the pipeline's unknown-command path (names only), and the op id is reported. */
-async function refuse(rt: Runtime, registry: Registry, argv: string[], err: AcrmError): Promise<Outcome> {
+/** A command line that never reached a command. It is logged through the pipeline's refusal path (names only), and the op id is reported. */
+async function refuseLine(rt: Runtime, registry: Registry, argv: string[], err: AcrmError): Promise<Outcome> {
   const loose = looseParse(argv);
-  // A real command name would run the command, so a known name is logged under a different one.
-  const command = registry.get(loose.command) ? `usage: ${loose.command}` : loose.command;
-  let op: string | undefined;
-  try { op = (await execute(rt, registry, { command, args: loose.args, globals: loose.globals, interface: 'cli' })).op; } catch { /* logging is best effort */ }
-  return { envelope: errorEnvelope(err, op), pretty: loose.globals.pretty === true };
+  return { envelope: await refuse(rt, registry, { command: loose.command, args: loose.args, globals: loose.globals, interface: 'cli' }, err), pretty: loose.globals.pretty === true };
 }
 
 /**
@@ -265,8 +237,10 @@ async function batchEntries(args: Record<string, unknown>, stdinJson: boolean, i
   if (file !== undefined && (rest.commands !== undefined || stdinJson)) throw usage('--file cannot be combined with --commands or --json', 'give the entries one way: --file <path>, lines on stdin, or --json with {"commands":[...]}');
   let text: string;
   try {
+    if (file !== undefined && statSync(String(file)).size > MAX_STDIN_CHARS) throw usage('the batch input is too large', `keep it under ${MAX_STDIN_CHARS} characters, or split it into several batches`);
     text = file !== undefined ? readFileSync(String(file), 'utf8') : await io.readStdin();
-  } catch {
+  } catch (e) {
+    if (e instanceof AcrmError) throw e;
     throw usage(file !== undefined ? `could not read the file ${clip(String(file))}` : 'could not read stdin', 'check the path, or pipe one JSON object per line into `acrm batch`');
   }
   if (text.length > MAX_STDIN_CHARS) throw usage('the batch input is too large', `keep it under ${MAX_STDIN_CHARS} characters, or split it into several batches`);
@@ -276,13 +250,13 @@ async function batchEntries(args: Record<string, unknown>, stdinJson: boolean, i
 async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registry): Promise<Outcome> {
   let parsed: ReturnType<typeof parseArgv>;
   try { parsed = parseArgv(argv, registry); } catch (e) {
-    if (e instanceof AcrmError) return refuse(rt, registry, argv, e);
+    if (e instanceof AcrmError) return refuseLine(rt, registry, argv, e);
     throw e;
   }
   let args = parsed.args;
   if (parsed.def.name === 'batch') {
     try { args = await batchEntries(args, parsed.stdinJson, io); } catch (e) {
-      if (e instanceof AcrmError) return refuse(rt, registry, argv, e);
+      if (e instanceof AcrmError) return refuseLine(rt, registry, argv, e);
       throw e;
     }
   }
@@ -293,7 +267,7 @@ async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registr
       if (text.length > MAX_STDIN_CHARS) throw usage('the JSON on stdin is too large', `keep it under ${MAX_STDIN_CHARS} characters`);
       args = { ...parseJsonObject(text, '--json -'), ...args };
     } catch (e) {
-      if (e instanceof AcrmError) return refuse(rt, registry, argv, e);
+      if (e instanceof AcrmError) return refuseLine(rt, registry, argv, e);
       throw e;
     }
   }

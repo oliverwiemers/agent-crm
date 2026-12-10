@@ -1,10 +1,10 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { buildRegistry } from '../src/commands/index.ts';
-import { isBatchable } from '../src/core/registry.ts';
+import { Registry, isBatchable } from '../src/core/registry.ts';
 import type { Envelope } from '../src/core/types.ts';
 import { addAccount, makeEnv } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
@@ -120,14 +120,11 @@ test('batch validates its own arguments: empty, too long, wrong shape', async (t
 test('the batch reason serves every entry; an entry that needs one fails the batch without it', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);
-  const first = await env.ok('person add', { name: 'A' });
-  const e = await env.ok('person delete', { id: first.id });
-  assert.ok(e);
   // no listed write command today needs a reason except audit revert and suppression remove, neither of which is batchable;
   // prove the rule with a registry that has one
   const registry = buildRegistry();
   const plain = registry.get('person add')!;
-  const needy = makeEnv({ registry: new (registry.constructor as any)([...registry.list(), { ...plain, name: 'person add-needy', requiresReason: true, handler: plain.handler }]) });
+  const needy = makeEnv({ registry: new Registry([...registry.list(), { ...plain, name: 'person add-needy', requiresReason: true, handler: plain.handler }]) });
   t.after(needy.dispose);
   const noReason = failure(await batch(needy, [person('A'), { command: 'person add-needy', args: { name: 'B' } }]));
   assert.equal(noReason.code, 'reason_required');
@@ -215,10 +212,9 @@ test('batch respects roles per entry', async (t) => {
   assert.ok((await batch(mixed, [person('B')], { as: 'wendy' })).ok);
 });
 
-function registryWithAdminWrite(): InstanceType<typeof import('../src/core/registry.ts').Registry> {
+function registryWithAdminWrite(): Registry {
   const registry = buildRegistry();
-  const Ctor = registry.constructor as typeof import('../src/core/registry.ts').Registry;
-  return new Ctor([...registry.list(), {
+  return new Registry([...registry.list(), {
     name: 't admin-note', summary: 'admin only write', kind: 'write', role: 'admin', args: { type: 'object', additionalProperties: false },
     handler: (ctx: any) => { ctx.db.prepare('INSERT INTO companies(id, name, created_at, updated_at) VALUES (?, ?, ?, ?)').run(ctx.newId('com'), 'Admin note', ctx.now, ctx.now); return { noted: true }; },
   }]);
@@ -226,9 +222,8 @@ function registryWithAdminWrite(): InstanceType<typeof import('../src/core/regis
 
 test('batch logs the full command list, redacting secret args of the entries', async (t) => {
   const registry = buildRegistry();
-  const Ctor = registry.constructor as typeof import('../src/core/registry.ts').Registry;
   const plain = registry.get('person add')!;
-  const env = makeEnv({ registry: new Ctor([...registry.list(), { ...plain, name: 'person add-secret', secretArgs: ['name'] }]) });
+  const env = makeEnv({ registry: new Registry([...registry.list(), { ...plain, name: 'person add-secret', secretArgs: ['name'] }]) });
   t.after(env.dispose);
   const e = await batch(env, [person('Visible'), { command: 'person add-secret', args: { name: 'Hidden' } }]);
   assert.ok(e.ok, JSON.stringify(e));
@@ -320,7 +315,7 @@ test('batch lines that are not valid JSON are usage errors naming the line', asy
   assert.equal(count(env, 'people'), 0);
   for (const [text, line] of [['[1]', 1], ['"x"', 1], ['{"command":"person add"}\n42', 2]] as const) {
     const shaped = await env.cli(['batch', '--as', 'tester'], text);
-    assert.equal(JSON.parse(shaped.stdout).error.code, line === 2 ? 'usage' : 'usage', text);
+    assert.equal(JSON.parse(shaped.stdout).error.code, 'usage', text);
     assert.match(JSON.parse(shaped.stdout).error.message, new RegExp(`line ${line}`), text);
   }
   const missing = await env.cli(['batch', '--file', join(dir, 'absent.jsonl'), '--as', 'tester']);
@@ -330,4 +325,80 @@ test('batch lines that are not valid JSON are usage errors naming the line', asy
   assert.equal(JSON.parse(both.stdout).error.code, 'usage');
   const empty = await env.cli(['batch', '--as', 'tester'], '\n\n');
   assert.equal(JSON.parse(empty.stdout).error.code, 'validation');
+});
+
+/** Every byte of the database and its write-ahead log, as text. */
+function databaseBytes(env: TestEnv): string {
+  const path = env.rt.paths.dbPath;
+  return [path, `${path}-wal`].filter(existsSync).map((p) => readFileSync(p).toString('latin1')).join('\n');
+}
+
+test('I14: a misnamed secret in a refused or failed batch entry is never stored', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const secret = 'S3CR3T-VALUE-9f2a';
+  const attempts: unknown[][] = [
+    [person('A'), { command: 'account connect', args: { provider: 'gmail', clientSecret: secret } }],
+    [{ command: 'person add', args: { name: 5, clientSecret: secret, token: secret } }],
+    [person('B'), { command: 'person add', args: { name: 'x', client_secret: secret } }],
+    [{ command: 'no such command', args: { client_secret: secret } }],
+    [person('C'), { command: 'person update', args: { id: 'per_nope', name: 'x', password: secret } }],
+  ];
+  const ops: string[] = [];
+  for (const commands of attempts) {
+    const e = await batch(env, commands, { reason: 'try' });
+    assert.equal(e.ok, false, JSON.stringify(commands));
+    ops.push(e.op!);
+  }
+  const db = env.openRaw();
+  try {
+    for (const op of ops) {
+      const args = (db.raw.prepare('SELECT args FROM audit_op WHERE id = ?').get(op) as any).args as string;
+      assert.ok(!args.includes(secret), args);
+    }
+    const entry = JSON.parse((db.raw.prepare('SELECT args FROM audit_op WHERE id = ?').get(ops[0]!) as any).args).commands[1];
+    assert.deepEqual(entry, { command: 'account connect', args: { clientSecret: '[redacted]', provider: 'gmail' } });
+    const unknown = JSON.parse((db.raw.prepare('SELECT args FROM audit_op WHERE id = ?').get(ops[3]!) as any).args).commands[0];
+    assert.deepEqual(unknown, { command: 'no such command', args: { _arg_names: ['client_secret'] } });
+  } finally { db.close(); }
+  assert.ok(!databaseBytes(env).includes(secret));
+  // the same mistake on the command line is redacted the same way
+  const cli = await env.cli(['account', 'connect', 'gmail', '--json', JSON.stringify({ clientSecret: secret }), '--as', 'tester']);
+  assert.equal(JSON.parse(cli.stdout).ok, false);
+  assert.ok(!databaseBytes(env).includes(secret));
+});
+
+test('a batch op logs {count, ids}; audit history of a row points at the batch op, audit show lists its changes', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const existing = await env.ok('person add', { name: 'Old', email: 'old@x.example' });
+  const e = await batch(env, [person('A', 'a@x.example'), { command: 'person update', args: { id: existing.id, name: 'Older' } }, { command: 'person upsert', args: { email: 'z@x.example', name: 'Z' } }]);
+  assert.ok(e.ok, JSON.stringify(e));
+  const results = (e.data as { results: any[] }).results;
+  const shown = await env.ok('audit show', { op: e.op });
+  assert.deepEqual(shown.result_summary, { count: 3, ids: results.map((r) => r.id) });
+  assert.equal(shown.change_count, 3);
+  assert.equal(shown.changes.length, 3);
+  assert.deepEqual(shown.changes.map((c: any) => c.row_id), results.map((r) => r.id));
+  const history = await env.ok('audit history', { id: existing.id });
+  assert.deepEqual(history.items.map((i: any) => [i.command, i.kind]), [['person add', 'insert'], ['batch', 'update']]);
+  assert.equal(history.items[1].op, e.op);
+  // a one-entry batch
+  const noId = await batch(env, [{ command: 'task done', args: { id: (await env.ok('task add', { title: 'T' })).id } }]);
+  assert.ok(noId.ok);
+  assert.equal(((await env.ok('audit show', { op: noId.op })).result_summary as any).count, 1);
+});
+
+test('batch --file checks the size before reading it', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = mkdtempSync(join(tmpdir(), 'acrm-batch-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const big = join(dir, 'big.jsonl');
+  writeFileSync(big, Buffer.alloc(17 * 1024 * 1024, 0x20));
+  const r = await env.cli(['batch', '--file', big, '--as', 'tester']);
+  assert.equal(r.code, 2);
+  assert.match(JSON.parse(r.stdout).error.message, /too large/);
+  const dirAsFile = await env.cli(['batch', '--file', dir, '--as', 'tester']);
+  assert.equal(JSON.parse(dirAsFile.stdout).error.code, 'usage');
 });

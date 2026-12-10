@@ -5,6 +5,7 @@ import type { Db } from './db.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
 import { canonicalJson, sha256Hex } from './json.ts';
+import { unknownCommand } from './suggest.ts';
 import { ROLE_RANK } from './registry.ts';
 import type { CommandDef, HandlerCtx, Registry } from './registry.ts';
 import type { Actor, Envelope, Invocation, Role, Runtime, SendMode } from './types.ts';
@@ -44,7 +45,7 @@ export function toAcrmError(rt: Runtime, e: unknown): AcrmError {
   return new AcrmError('internal', message, 're-run with ACRM_DEBUG=1 to see the stack, then report it');
 }
 
-function errorEnvelope(err: AcrmError, op?: string): Envelope {
+export function errorEnvelope(err: AcrmError, op?: string): Envelope {
   const error: { code: typeof err.code; message: string; hint: string; details?: unknown } = { code: err.code, message: err.message, hint: err.hint };
   if (err.details !== undefined) error.details = err.details;
   return op === undefined ? { ok: false, error } : { ok: false, error, op };
@@ -52,8 +53,10 @@ function errorEnvelope(err: AcrmError, op?: string): Envelope {
 
 function summarize(data: unknown): unknown {
   if (typeof data === 'object' && data !== null) {
-    const d = data as { id?: unknown; items?: unknown };
+    const d = data as { id?: unknown; items?: unknown; results?: unknown };
     if (typeof d.id === 'string') return { id: d.id };
+    // A batch: how many entries, and the id each one's result carries (null when it has none), in entry order.
+    if (Array.isArray(d.results)) return { count: d.results.length, ids: d.results.map((r: unknown) => (typeof r === 'object' && r !== null && typeof (r as { id?: unknown }).id === 'string' ? (r as { id: string }).id : null)) };
     if (Array.isArray(d.items)) return { count: d.items.length };
   }
   return null;
@@ -63,7 +66,7 @@ function summarize(data: unknown): unknown {
  * What may be stored about the arguments. Before the caller is an identified, enabled agent on a known command, only the names
  * (nothing there has been validated, so values could be anything). Afterwards, declared non-secret values are kept and everything else is redacted.
  */
-function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined, identified: boolean, failed: boolean, registry: Registry): Record<string, unknown> {
+export function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined, identified: boolean, failed: boolean, registry: Registry): Record<string, unknown> {
   const input = typeof args === 'object' && args !== null && !Array.isArray(args) ? args : {};
   if (!def || !identified) {
     return { _arg_names: Object.keys(input).sort().slice(0, MAX_LOGGED_ARG_NAMES).map(cut) };
@@ -71,7 +74,7 @@ function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined
   const declared = def.args.properties ?? {};
   const out: Record<string, unknown> = {};
   let undeclared = 0;
-  for (const [name, value] of Object.entries(def.redactArgs ? def.redactArgs(input, registry) : input)) {
+  for (const [name, value] of Object.entries(def.redactArgs ? def.redactArgs(input, registry, failed) : input)) {
     if (Object.hasOwn(declared, name)) {
       out[name] = def.secretArgs?.includes(name) ? '[redacted]' : failed ? boundValue(value) : value;
     } else if (failed && undeclared++ >= MAX_LOGGED_ARG_NAMES) {
@@ -113,6 +116,18 @@ function finish(env: Envelope, fields: string[] | undefined): Envelope {
 }
 
 interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number }
+
+/**
+ * A call that was refused before it reached a command (a command line that did not parse, an MCP call that did not fit its tool).
+ * It is logged through the unknown-command path, so only the argument names are stored, and the envelope carries the op id. A name that is
+ * a real command is logged as `usage: <name>`, so the log never shows a command that did not run.
+ */
+export async function refuse(rt: Runtime, registry: Registry, inv: Invocation, err: AcrmError): Promise<Envelope> {
+  const command = registry.get(inv.command) ? `usage: ${inv.command}` : inv.command;
+  let op: string | undefined;
+  try { op = (await execute(rt, registry, { ...inv, command })).op; } catch { /* logging is best effort */ }
+  return errorEnvelope(err, op);
+}
 
 export async function execute(rt: Runtime, registry: Registry, inv: Invocation): Promise<Envelope> {
   const { globals } = inv;
@@ -179,7 +194,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   try {
     if (!def) {
       try { db = openDb(rt); } catch { db = null; }
-      throw new AcrmError('usage', `unknown command: ${cut(inv.command)}`, 'run `acrm help` to list the commands');
+      throw unknownCommand(registry, cut(inv.command));
     }
 
     if (def.kind === 'meta') {
