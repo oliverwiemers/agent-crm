@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawn } from 'node:child_process';
+import { randomBytes } from 'node:crypto';
 import type { ChildProcessWithoutNullStreams } from 'node:child_process';
 import { copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -9,6 +10,8 @@ import { fileURLToPath } from 'node:url';
 import { DatabaseSync } from 'node:sqlite';
 import { startFakeProvider } from './fake-provider.ts';
 import type { FakeProvider } from './fake-provider.ts';
+import { endpoints } from '../../src/email/oauth.ts';
+import type { Runtime } from '../../src/core/types.ts';
 
 const LAUNCHER = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'acrm');
 
@@ -17,6 +20,8 @@ const CLIENT_SECRET = 'GOCSPX-e2e-client-secret-7f3a';
 const GMAIL_CODE = '4/e2e-authorization-code-9c1d';
 const OUTLOOK_CLIENT_ID = 'e2e00000-0000-0000-0000-000000000001';
 const WORDS = 'Yes, I approve that';
+/** A wrong approval code that cannot occur by chance in other bytes: 128 random bits. Every code the test supplies, right or wrong, is looked for in step 13. */
+const WRONG_CODE = randomBytes(16).toString('hex').toUpperCase();
 
 interface Envelope { ok: boolean; data?: any; error?: { code: string; message: string; hint: string; details?: any }; op?: string }
 
@@ -25,7 +30,7 @@ interface Captured { label: string; stdout: string; stderr: string; status: numb
 
 const sleep = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
-test('end to end: two agents and an MCP agent through the real launcher, a fake Gmail and Outlook, and a verified audit log', { timeout: 300_000 }, async (t) => {
+test('end to end: two agents and an MCP agent through the real launcher, a fake Gmail and Outlook, and a verified audit log', { timeout: 120_000 }, async (t) => {
   const started = Date.now();
   const root = realpathSync(mkdtempSync(join(tmpdir(), 'acrm-scenario-')));
   const home = join(root, 'home');
@@ -44,14 +49,14 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
   const approvalCodes: string[] = [];
 
   /** Runs `acrm <words...> [--flag value]... --as <agent>` as its own process. `flags` values: string, or true for a bare flag; an array repeats the flag. */
-  async function raw(agent: string | null, command: string, flags: Record<string, string | string[] | true | number> = {}, stdin?: string, homeDir = acrmHome): Promise<Captured> {
+  async function raw(agent: string | null, command: string, flags: Record<string, string | string[] | true | number> = {}, stdin?: string, homeDir = acrmHome, extraEnv: Record<string, string> = {}): Promise<Captured> {
     const argv = [...command.split(' ')];
     for (const [name, value] of Object.entries(flags)) {
       if (value === true) argv.push(`--${name}`);
       else for (const v of Array.isArray(value) ? value : [String(value)]) argv.push(`--${name}`, v);
     }
     if (agent !== null) argv.push('--as', agent);
-    const child = spawn(LAUNCHER, argv, { env: envFor({}, homeDir), stdio: ['pipe', 'pipe', 'pipe'] });
+    const child = spawn(LAUNCHER, argv, { env: envFor(extraEnv, homeDir), stdio: ['pipe', 'pipe', 'pipe'] });
     let stdout = '';
     let stderr = '';
     child.stdout.on('data', (c) => { stdout += c; });
@@ -176,11 +181,16 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     const brief = await ok('beta', 'brief');
     assert.ok(brief.tasks.overdue.some((x: any) => x.id === ids.task), 'the brief lists the overdue task the context shows');
     const deals = (await ok('beta', 'deal list')).items as { stage: string; amount: number }[];
-    for (const group of brief.deals.by_stage as { stage: string; count: number; total: number }[]) {
+    // The values the scenario created, stated outright; then the brief is compared with the deal list, stage by stage, over the same set of stages.
+    assert.deepEqual(brief.deals.by_stage, [{ stage: 'proposal', count: 1, total: 12000 }, { stage: 'won', count: 1, total: 5000 }]);
+    const byStage = brief.deals.by_stage as { stage: string; count: number; total: number }[];
+    assert.deepEqual(byStage.map((g) => g.stage).sort(), [...new Set(deals.map((d) => d.stage))].sort(), 'the brief covers every stage the deal list has');
+    for (const group of byStage) {
       const same = deals.filter((d) => d.stage === group.stage);
       assert.equal(group.count, same.length, `brief count for ${group.stage}`);
       assert.equal(group.total, same.reduce((sum, d) => sum + d.amount, 0), `brief total for ${group.stage}`);
     }
+    assert.equal(brief.tasks.overdue.length, 1);
     assert.equal(deals.length, 2);
     assert.equal(won.stage, 'won');
     assert.ok(brief.agents_last_24h.some((a: any) => a.agent === 'beta' && a.writes >= 6));
@@ -194,7 +204,8 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     assert.equal(draft.account_id, ids.gmailAccount);
     const code = await approvalFor('beta', ids.email1, 'quote for the pilot');
     assert.equal(provider.sent.length, 0, 'nothing is sent before the person approves');
-    const wrong = await run('beta', `email send ${ids.email1}`, { 'approval-code': 'DEADBEEF', reason: 'x', ...ATTEST });
+    approvalCodes.push(WRONG_CODE);
+    const wrong = await run('beta', `email send ${ids.email1}`, { 'approval-code': WRONG_CODE, reason: 'x', ...ATTEST });
     assert.equal(wrong.error!.code, 'approval_required', 'a wrong code approves nothing');
     const sent = await sendWith('beta', ids.email1, code, 'quote for the pilot');
     assert.ok(sent.ok, JSON.stringify(sent));
@@ -237,14 +248,17 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
   });
 
   // ---------------------------------------------------------------- 7
-  await t.test('7  a daily cap of 2 blocks the third send', async () => {
-    await ok('alpha', 'policy set email.daily_cap 2', { reason: 'cap for the scenario', ...ATTEST });
+  await t.test('7  a daily cap of 2 blocks the third send, with or without the approval code', async () => {
     const draft = await ok('beta', 'email draft', { to: 'person4@company4.example', subject: 'Third', 'body-text': 'Third body.' });
     ids.email3 = draft.id;
-    const blocked = await refused('beta', `email send ${ids.email3}`, 'policy_blocked', { reason: 'third' });
-    assert.equal(blocked.details.reason, 'daily_cap');
-    assert.equal(blocked.details.cap, 2);
-    assert.equal(provider.sent.length, 2);
+    const code = await approvalFor('beta', ids.email3, 'third'); // the person approves it while the cap still allows it
+    await ok('alpha', 'policy set email.daily_cap 2', { reason: 'cap for the scenario', ...ATTEST });
+    const bare = await refused('beta', `email send ${ids.email3}`, 'policy_blocked', { reason: 'third' });
+    assert.deepEqual([bare.details.reason, bare.details.cap], ['daily_cap', 2]);
+    const approved = await refused('beta', `email send ${ids.email3}`, 'policy_blocked', { 'approval-code': code, reason: 'third, approved', ...ATTEST });
+    assert.deepEqual([approved.details.reason, approved.details.cap, approved.details.sent_in_last_24h], ['daily_cap', 2, 2]);
+    assert.equal(provider.sent.length, 2, 'the approved third send did not reach the provider');
+    assert.equal((await ok('beta', `email get ${ids.email3}`)).status, 'draft');
     await ok('alpha', 'policy set email.daily_cap 25', { reason: 'cap back to the default', ...ATTEST });
   });
 
@@ -271,30 +285,40 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
   });
 
   // ---------------------------------------------------------------- 8
-  await t.test('8  alpha sets beta email_send to off; beta send is policy_blocked', async () => {
-    await ok('alpha', 'agent update beta', { 'email-send': 'off', ...ATTEST });
+  await t.test('8  alpha sets beta email_send to off; beta send is policy_blocked, with or without the approval code', async () => {
     const draft = await ok('beta', 'email draft', { to: 'person6@company6.example', subject: 'Blocked', 'body-text': 'Never leaves.', 'account-id': ids.gmailAccount });
+    const code = await approvalFor('beta', draft.id, 'try'); // approved while sending was still on
+    await ok('alpha', 'agent update beta', { 'email-send': 'off', ...ATTEST });
     const before = provider.sent.length;
-    const blocked = await refused('beta', `email send ${draft.id}`, 'policy_blocked', { reason: 'try' });
-    assert.equal(blocked.details.reason, 'mode_off');
-    assert.equal(provider.sent.length, before);
+    const bare = await refused('beta', `email send ${draft.id}`, 'policy_blocked', { reason: 'try' });
+    assert.equal(bare.details.reason, 'mode_off');
+    const approved = await refused('beta', `email send ${draft.id}`, 'policy_blocked', { 'approval-code': code, reason: 'try, approved', ...ATTEST });
+    assert.equal(approved.details.reason, 'mode_off');
+    assert.equal(provider.sent.length, before, 'the approved send did not reach the provider');
     await ok('alpha', 'agent update beta', { 'email-send': 'inherit', ...ATTEST });
   });
 
   // ---------------------------------------------------------------- C
   await t.test('C  do-not-email: a marked address cannot be sent to; a revert does not lift it; suppression remove does', async () => {
     const person = await ok('beta', 'person add', { name: 'Dana Optout', email: 'dana.optout@example.com', reason: 'new contact' });
+    const draft = await ok('beta', 'email draft', { to: 'dana.optout@example.com', subject: 'Hello Dana', 'body-text': 'Hello.', 'person-id': person.id });
+    const code = await approvalFor('beta', draft.id, 'follow up'); // approved before she asked to stop
     const marked = await run('beta', `person update ${person.id}`, { 'do-not-email': true, reason: 'she asked to stop' });
     assert.ok(marked.ok, JSON.stringify(marked));
-    const draft = await ok('beta', 'email draft', { to: 'dana.optout@example.com', subject: 'Hello Dana', 'body-text': 'Hello.', 'person-id': person.id });
-    const blocked = await refused('beta', `email send ${draft.id}`, 'policy_blocked', { reason: 'follow up' });
-    assert.match(blocked.message, /dana\.optout@example\.com/);
+    const before = provider.sent.length;
+    const blockedAfter = async (why: string): Promise<void> => {
+      const bare = await refused('beta', `email send ${draft.id}`, 'policy_blocked', { reason: why });
+      assert.match(bare.message, /dana\.optout@example\.com/);
+      const approved = await refused('beta', `email send ${draft.id}`, 'policy_blocked', { 'approval-code': code, reason: `${why}, approved`, ...ATTEST });
+      assert.match(approved.message, /dana\.optout@example\.com/);
+      assert.equal(approved.details.reason, 'suppressed');
+      assert.equal(provider.sent.length, before, 'nothing reached the provider');
+    };
+    await blockedAfter('follow up');
     const reverted = await refused('alpha', `audit revert ${marked.op}`, 'not_revertible', { reason: 'undo the marking' });
     assert.match(reverted.hint, /suppression remove dana\.optout@example\.com/, 'an operation that put an address on the never-email list is not revertible; the hint names the way');
-    await refused('beta', `email send ${draft.id}`, 'policy_blocked', { reason: 'follow up again' });
-    const before = provider.sent.length;
+    await blockedAfter('follow up again');
     await ok('alpha', 'suppression remove dana.optout@example.com', { reason: 'she asked to hear from us again', ...ATTEST });
-    const code = await approvalFor('beta', draft.id, 'follow up, now allowed');
     const sent = await sendWith('beta', draft.id, code, 'follow up, now allowed');
     assert.ok(sent.ok, JSON.stringify(sent));
     assert.equal(provider.sent.length, before + 1);
@@ -388,19 +412,37 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
   });
 
   // ---------------------------------------------------------------- F
-  await t.test('F  beta and gamma each run 20 writes at once as separate processes; all 40 land and the chain still verifies', async () => {
+  await t.test('F  a busy database is a busy conflict that succeeds on retry; beta and gamma each run 20 writes at once, overlapping; all 40 land', async () => {
+    // On purpose: another connection holds a write transaction while a launcher write runs with a short busy wait (ACRM_BUSY_TIMEOUT_MS, an existing setting).
+    const blocker = new DatabaseSync(join(acrmHome, 'crm.db'));
+    let heldOut: Envelope;
+    try {
+      blocker.exec('BEGIN IMMEDIATE');
+      heldOut = parse(await raw('beta', 'person add', { name: 'Held Up', email: 'held.up@race.example', reason: 'busy check' }, undefined, acrmHome, { ACRM_BUSY_TIMEOUT_MS: '300' }));
+    } finally { blocker.exec('ROLLBACK'); blocker.close(); }
+    assert.equal(heldOut.ok, false);
+    assert.equal(heldOut.error!.code, 'conflict');
+    assert.equal(heldOut.error!.details?.busy, true, JSON.stringify(heldOut.error));
+    assert.ok(await ok('beta', 'person add', { name: 'Held Up', email: 'held.up@race.example', reason: 'busy check' }), 'the same command succeeds once the lock is gone');
+
+    // Then the race: each write is timed, and a retry is allowed only for the busy conflict.
+    const spans: { agent: string; start: number; end: number }[] = [];
     let busy = 0;
     const write = async (agent: string, n: number): Promise<void> => {
       for (let attempt = 0; attempt < 30; attempt++) {
+        const start = Date.now();
         const env = await run(agent, 'person add', { name: `Concurrent ${agent} ${n}`, email: `concurrent.${agent}.${n}@race.example`, reason: 'concurrency check' });
+        spans.push({ agent, start, end: Date.now() });
         if (env.ok) return;
-        assert.equal(env.error!.code, 'conflict', JSON.stringify(env));
+        assert.ok(env.error!.code === 'conflict' && env.error!.details?.busy === true, `only a busy database may be retried: ${JSON.stringify(env)}`);
         busy += 1;
         await sleep(50 + attempt * 20);
       }
       assert.fail(`${agent} write ${n} stayed busy`);
     };
     await Promise.all([...Array(20).keys()].flatMap((n) => [write('beta', n), write('gamma', n)]));
+    const overlapping = spans.some((a) => a.agent === 'beta' && spans.some((b) => b.agent === 'gamma' && a.start < b.end && b.start < a.end));
+    assert.ok(overlapping, 'at least one beta write and one gamma write were running at the same moment');
     const list = (await ok('alpha', 'person list', { q: 'Concurrent', limit: 100 })).items;
     assert.equal(list.length, 40);
     t.diagnostic(`${busy} writes met a busy database and succeeded on retry`);
@@ -415,6 +457,10 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     const anchored = await ok('alpha', 'audit verify', { 'anchor-seq': anchor!.seq, 'anchor-hash': anchor!.hash });
     assert.equal(anchored.anchor.ok, true);
     assert.equal(anchored.ok, true);
+    // The right seq with a wrong hash is refused, and so is the whole answer.
+    const wrongHash = await ok('alpha', 'audit verify', { 'anchor-seq': anchor!.seq, 'anchor-hash': `${anchor!.hash.slice(0, -4)}0000` });
+    assert.equal(wrongHash.anchor.ok, false);
+    assert.equal(wrongHash.ok, false, 'a wrong anchor makes the verify not ok');
 
     // A copy of the database, never the live file: the home of the copy holds only crm.db (and what its write-ahead log carried).
     const copyHome = join(root, 'tampered-home');
@@ -436,6 +482,10 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     assert.equal(bad.data.ok, false, 'a changed row is detected');
     assert.equal(bad.data.chain_ok, false);
     assert.ok(bad.data.problems.length > 0);
+    // The altered row is before the anchor, so the anchored verify on the copy fails too.
+    const badAnchored = parse(await raw('alpha', 'audit verify', { 'anchor-seq': anchor!.seq, 'anchor-hash': anchor!.hash }, undefined, copyHome));
+    assert.equal(badAnchored.data.anchor.ok, false, 'the anchor does not hold on the doctored copy');
+    assert.equal(badAnchored.data.ok, false);
     assert.equal((await ok('alpha', 'audit verify')).ok, true, 'the live database is untouched');
   });
 
@@ -445,6 +495,7 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     await ok('alpha', 'export', { out: exportPath });
     const exported = readFileSync(exportPath);
     const secrets = [...new Set([...provider.secrets, CLIENT_SECRET, GMAIL_CODE])];
+    assert.ok(approvalCodes.length >= 9 && approvalCodes.includes(WRONG_CODE), `every approval code the test saw or supplied is searched for (${approvalCodes.length})`);
     assert.ok(secrets.length >= 7, `the provider issued credentials to look for (${secrets.length})`);
     const find = (haystack: Buffer | string, label: string, needles: string[]): void => {
       const text = typeof haystack === 'string' ? haystack : haystack.toString('latin1');
@@ -469,6 +520,7 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
       // An approval code is shown to the agent exactly once, in the approval_required answer; nowhere else in the output.
       if (!/"code":"approval_required"/.test(c.stdout)) find(c.stdout, `stdout of ${c.label}`, approvalCodes);
     }
+    assert.ok(mcpLines.length > 10 && captured.length > 100);
     for (const line of mcpLines) find(line, 'an MCP line', secrets);
     assert.ok(readFileSync(join(acrmHome, 'crm.db')).length > 0);
     assert.deepEqual(captured.filter((c) => c.stderr !== ''), [], 'nothing was written to stderr');
@@ -535,6 +587,9 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
   // ---------------------------------------------------------------- final
   await t.test('every provider request came from the endpoints file, on 127.0.0.1, and matches what the run did', async () => {
     const file = JSON.parse(readFileSync(provider.endpointsFile, 'utf8')) as Record<string, string>;
+    // Every endpoint the product knows is overridden: a key missing from the file would fall back to a real URL.
+    assert.deepEqual(Object.keys(file).sort(), Object.keys(endpoints({ env: {} } as unknown as Runtime)).sort());
+    assert.equal(Object.keys(file).length, 7);
     for (const url of Object.values(file)) assert.match(url, /^http:\/\/127\.0\.0\.1:\d+\//);
     const count = (path: string): number => provider.requests.filter((r) => r.path === path).length;
     assert.equal(count('/google/token'), 1);
@@ -542,6 +597,7 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     assert.equal(count('/graph/sendMail'), 1);
     assert.deepEqual(provider.requests.map((r) => r.path).filter((p) => !['/google/token', '/gmail/send', '/graph/sendMail', '/graph/me'].includes(p) && !/^\/ms\/common\/(token|devicecode)$/.test(p)), []);
     assert.equal(provider.sent.filter((s) => s.provider === 'gmail').length, 4);
+    assert.ok(Date.now() - started < 60_000, `the scenario took ${Date.now() - started} ms`);
     t.diagnostic(`scenario took ${((Date.now() - started) / 1000).toFixed(1)} s with ${captured.length} launcher calls`);
   });
 
@@ -563,9 +619,18 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     });
     child.stderr.on('data', (chunk) => { stderr += chunk; });
     let next = 1;
-    const request = (method: string, params?: unknown): Promise<any> => new Promise((done) => {
+    // A dead server or a silent one fails the step at once instead of hanging it; the child is killed whatever happens.
+    let dead: Error | null = null;
+    const failAll = (e: Error): void => { dead = e; for (const reject of rejecters.splice(0)) reject(e); };
+    const rejecters: ((e: Error) => void)[] = [];
+    child.on('exit', (code, signal) => failAll(new Error(`the MCP server exited (${code ?? signal}) with requests pending; stderr: ${stderr}`)));
+    t.after(() => { child.kill('SIGKILL'); });
+    const request = (method: string, params?: unknown): Promise<any> => new Promise((done, fail) => {
+      if (dead) { fail(dead); return; }
       const id = next++;
-      waiting.set(id, done);
+      const timer = setTimeout(() => { child.kill('SIGKILL'); fail(new Error(`no answer to ${method} within 10 s`)); }, 10_000);
+      rejecters.push(fail);
+      waiting.set(id, (message) => { clearTimeout(timer); done(message); });
       child.stdin.write(`${JSON.stringify({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) })}\n`);
     });
     return {
@@ -578,7 +643,7 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
       },
       async end() {
         child.stdin.end();
-        await new Promise((done) => child.on('close', done));
+        if (child.exitCode === null && child.signalCode === null) await new Promise((done) => child.on('close', done));
         assert.equal(stderr, '', 'the MCP server wrote nothing to stderr');
         assert.equal(buffer, '', 'every protocol line ended with a newline');
       },

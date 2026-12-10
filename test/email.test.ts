@@ -863,3 +863,27 @@ test('ask mode: the approval code is never stored in the audit log, whether it w
   }
   assert.ok(stored.some((row) => JSON.parse(row.args).approval_code === '[redacted]'), 'the argument is kept as a redacted placeholder');
 });
+
+test('idempotency key on an ask-mode send: approval_required stores nothing; with the code it delivers once; any later code or none replays the sent answer', async (t) => {
+  const r = await rig(t, { mode: 'ask' });
+  const d = await draft(r);
+  const key = { idempotencyKey: 'send-key-1' };
+  const stored = (): number => rows(r.env, 'SELECT COUNT(*) AS n FROM idempotency')[0].n;
+
+  const first = failure(await send(r, d.id, {}, key));
+  assert.equal(first.code, 'approval_required');
+  assert.equal(stored(), 0, 'a refused call leaves no idempotency row');
+  const code = (first.details as { approval_code: string }).approval_code;
+
+  const delivered = await send(r, d.id, { approval_code: code }, { ...ATTEST, ...key });
+  assert.ok(delivered.ok, JSON.stringify(delivered));
+  assert.equal(r.mail.calls.length, 1);
+  assert.equal(stored(), 1);
+
+  const wrong = await send(r, d.id, { approval_code: 'DEADBEEF' }, { ...ATTEST, ...key });
+  assert.deepEqual(wrong, delivered, 'the same key with a wrong code replays the stored sent answer');
+  const none = await send(r, d.id, {}, key);
+  assert.deepEqual(none, delivered, 'the same key with no code replays the stored sent answer');
+  assert.equal(r.mail.calls.length, 1, 'no second delivery');
+  assert.equal(stored(), 1);
+});

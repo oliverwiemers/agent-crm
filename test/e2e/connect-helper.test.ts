@@ -12,13 +12,13 @@ import type { TestEnv } from '../helpers.ts';
 const ATTEST = { attestHuman: 'Yes, connect my Gmail' };
 const delay = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
-/** The shared fake provider, used here for its Google token endpoint. `requests` is what reached that endpoint so far. */
+/** The shared fake provider, used here for its Google token endpoint. `requests` is every request that reached it so far, on any path. */
 async function fakeGoogle(t: { after(fn: () => void): void }, scope?: string, onToken?: () => void): Promise<{ base: string; tokenUrl: string; readonly requests: { path: string; form: Record<string, string> }[] }> {
   const provider = await startFakeProvider({ googleScope: scope, onGoogleToken: onToken, gmailAddress: 'Person@Example.com' });
   t.after(() => provider.close());
   return {
     base: provider.base, tokenUrl: `${provider.base}/google/token`,
-    get requests() { return provider.requests.filter((r) => r.path === '/google/token').map((r) => ({ path: r.path, form: r.form! })); },
+    get requests() { return provider.requests.map((r) => ({ path: r.path, form: r.form! })); },
   };
 }
 
