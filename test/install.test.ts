@@ -3,9 +3,9 @@ import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { delimiter, join } from 'node:path';
 import { buildRegistry } from '../src/commands/index.ts';
-import { HARNESSES, renderSkill, SHARED_AGENT_NAME } from '../src/commands/install.ts';
+import { genericMcpSnippet, HARNESSES, mcpServer, renderSkill, SHARED_AGENT_NAME, snippetNode } from '../src/commands/install.ts';
 import { shellWord } from '../src/core/shell.ts';
 import { realGateway } from '../src/email/gateway.ts';
 import { readSecret, writeSecret } from '../src/email/secrets.ts';
@@ -176,6 +176,43 @@ test('every harness\'s MCP snippet starts the server with no shell and a minimal
     assert.equal(reply.jsonrpc, '2.0', harness);
     assert.equal(reply.id, 1);
     assert.equal(reply.result.serverInfo.name, 'agent-crm', `${harness}: ${child.stdout}`);
+  }
+});
+
+test('the MCP snippet names the Node on PATH that is the same file as the one running setup (a Homebrew link outlives an upgrade), never a per-shell link', (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'acrm-node-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const link = (folder: string): string => { mkdirSync(folder, { recursive: true }); symlinkSync(process.execPath, join(folder, 'node')); return folder; };
+  const ephemeralRoot = join(dir, 'T'); // stands in for the system temp folder, which this whole test lives under
+  const stable = link(join(dir, 'my bin'));
+  const shortLived = link(join(ephemeralRoot, 'xfs-1', 'bin'));
+  const fnm = link(join(dir, 'state', 'fnm_multishells', '123_456', 'bin'));
+  const other = join(dir, 'other');
+  mkdirSync(other);
+  writeFileSync(join(other, 'node'), '#!/bin/sh\n');
+  chmodSync(join(other, 'node'), 0o755);
+  const choose = (folders: (string | undefined)[]): string => snippetNode(folders.filter((f) => f !== undefined).join(delimiter), process.execPath, [ephemeralRoot]);
+
+  assert.equal(choose([other, shortLived, fnm, 'relative/bin', stable]), join(stable, 'node'), 'the first stable link, as written, not its target');
+  assert.equal(choose([shortLived, fnm]), process.execPath, 'only per-shell links: the Node that ran setup');
+  assert.equal(choose([other]), process.execPath, 'a different node on PATH is not used');
+  assert.equal(choose([]), process.execPath);
+  assert.equal(snippetNode(undefined, process.execPath, [ephemeralRoot]), process.execPath);
+  assert.equal(snippetNode(stable, process.execPath), process.execPath, 'by default anything under the system temp folder is skipped');
+
+  // The chosen path has a space; every snippet format still starts exactly it.
+  const env = makeEnv();
+  t.after(env.dispose);
+  const server = { ...mcpServer(env.rt), node: choose([stable]) };
+  for (const snippet of [...Object.values(HARNESSES).map((h) => h.mcpSnippet(server, 'wendy')), genericMcpSnippet(server, 'wendy')]) {
+    const started = serverOf(snippet);
+    assert.equal(started.command, join(stable, 'node'), snippet);
+    const child = spawnSync(started.command, started.args, {
+      env: { PATH: '/usr/bin:/bin', HOME: userHome(env), ACRM_HOME: env.rt.paths.home, ACRM_AGENT: started.agent },
+      input: `${JSON.stringify({ jsonrpc: '2.0', id: 1, method: 'initialize', params: { protocolVersion: '2025-11-25', capabilities: {}, clientInfo: { name: 't', version: '1' } } })}\n`,
+      encoding: 'utf8',
+    });
+    assert.equal(JSON.parse(child.stdout.split('\n')[0]!).result.serverInfo.name, 'agent-crm', `${snippet}: ${child.stderr}`);
   }
 });
 

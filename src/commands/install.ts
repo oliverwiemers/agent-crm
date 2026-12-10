@@ -2,8 +2,8 @@
 import { execFile } from 'node:child_process';
 import { createHash, randomBytes } from 'node:crypto';
 import { accessSync, chmodSync, closeSync, constants, existsSync, lstatSync, mkdirSync, openSync, readdirSync, readFileSync, realpathSync, renameSync, rmSync, statSync, writeFileSync, writeSync } from 'node:fs';
-import { homedir } from 'node:os';
-import { delimiter, dirname, isAbsolute, join, relative } from 'node:path';
+import { homedir, tmpdir } from 'node:os';
+import { delimiter, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { verifyChain } from '../core/audit.ts';
@@ -31,13 +31,36 @@ export interface Harness {
 }
 
 /**
- * How a harness starts the MCP server: the Node binary that ran `setup`, by its absolute path, and acrm's entry point. An app launched from
- * the desktop gets a minimal PATH without Homebrew, nvm or fnm, so the launcher (which looks `node` up on PATH) would not start there.
+ * How a harness starts the MCP server: the Node binary that ran `setup`, by an absolute path (see `snippetNode`), and acrm's entry point.
+ * An app launched from the desktop gets a minimal PATH without Homebrew, nvm or fnm, so the launcher (which looks `node` up on PATH) would
+ * not start there.
  */
 export interface McpServer { node: string; script: string }
 /** The flags the launcher (bin/acrm) passes to Node; the snippet passes the same. */
 export const NODE_FLAGS = ['--disable-warning=ExperimentalWarning'];
-export const mcpServer = (rt: Runtime): McpServer => ({ node: process.execPath, script: join(rt.paths.appDir, 'src', 'cli.ts') });
+export const mcpServer = (rt: Runtime): McpServer => ({ node: snippetNode(rt.env.PATH, process.execPath), script: join(rt.paths.appDir, 'src', 'cli.ts') });
+
+const realOrNull = (path: string): string | null => { try { return realpathSync(path); } catch { return null; } };
+
+/**
+ * The Node path the snippet names: the first `node` on PATH that is the same file as `execPath`, written as found, so a link such as
+ * Homebrew's /opt/homebrew/bin/node keeps working after an upgrade deletes the versioned folder it points into. A link under a
+ * temporary folder (`ephemeral`, by default the system's) or in fnm's per-shell folders lasts only as long as one shell, so it is
+ * skipped. With no such link, `execPath` itself.
+ */
+export function snippetNode(pathValue: string | undefined, execPath: string, ephemeral: string[] = [tmpdir()]): string {
+  const target = realOrNull(execPath);
+  if (target === null) return execPath;
+  const roots = ephemeral.flatMap((root) => [root, realOrNull(root)]).filter((root): root is string => root !== null).map((root) => resolve(root));
+  const under = (path: string): boolean => roots.some((root) => { const rel = relative(root, path); return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel)); });
+  for (const dir of (pathValue ?? '').split(delimiter)) {
+    if (!isAbsolute(dir)) continue;
+    const candidate = join(dir, 'node');
+    if (candidate.includes('fnm_multishells') || under(candidate)) continue;
+    if (realOrNull(candidate) === target) return candidate;
+  }
+  return execPath;
+}
 const serverArgs = (server: McpServer): string[] => [...NODE_FLAGS, server.script, 'mcp'];
 const shellCommand = (server: McpServer): string => [server.node, ...serverArgs(server)].map(shellWord).join(' ');
 
