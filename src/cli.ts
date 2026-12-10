@@ -327,6 +327,8 @@ if (isEntryPoint()) {
   if (argv[0] === 'mcp') {
     process.exitCode = await runMcp(argv.slice(1));
   } else {
+    // A reader that went away (`acrm ... | head`) is not a failure of the command: the write is dropped and the exit code stays the command's own.
+    process.stdout.on('error', () => {});
     const io: Io = { stdout: (s) => { process.stdout.write(s); }, stderr: (s) => { process.stderr.write(s); }, readStdin: readProcessStdin };
     process.exitCode = await main(argv, createRuntime(process.env), io);
   }

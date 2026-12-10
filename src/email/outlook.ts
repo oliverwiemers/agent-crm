@@ -63,11 +63,21 @@ export async function requestDeviceCode(rt: Runtime, clientId: string, tenant: s
   };
 }
 
+/**
+ * `ended.status` is Microsoft's own error for the documented ends (authorization_declined, expired_token, bad_verification_code),
+ * send_not_granted when the person did not accept Mail.Send, and refused for anything else.
+ */
 export type DevicePoll =
   | { kind: 'tokens'; tokens: Tokens }
   | { kind: 'wait'; interval: number }
-  | { kind: 'ended'; reason: 'denied' | 'expired' | 'refused'; message: string }
+  | { kind: 'ended'; status: string; message: string }
   | { kind: 'unreachable'; message: string };
+
+/** Whether a token answer's space-separated `scope` grants Mail.Send, as the bare name or as a resource URL ending in /Mail.Send, in any case. */
+export function grantsMailSend(scope: unknown): boolean {
+  if (typeof scope !== 'string') return false;
+  return scope.split(/\s+/).some((s) => s.toLowerCase() === 'mail.send' || s.toLowerCase().endsWith('/mail.send'));
+}
 
 /** One poll of the token endpoint. `wait` carries the interval to use next (5 s longer after slow_down). */
 export async function pollDeviceCode(rt: Runtime, p: PendingOutlook): Promise<DevicePoll> {
@@ -79,16 +89,21 @@ export async function pollDeviceCode(rt: Runtime, p: PendingOutlook): Promise<De
   }
   if (answer.status >= 200 && answer.status < 300) {
     const tokens = tokensFrom(answer.body, rt.deps.clock.now());
-    if (tokens) return { kind: 'tokens', tokens };
-    return { kind: 'ended', reason: 'refused', message: 'Microsoft answered without an access token and a refresh token (was offline_access granted?)' };
+    if (!tokens) return { kind: 'ended', status: 'refused', message: 'Microsoft answered without an access token and a refresh token (was offline_access granted?)' };
+    // With partial consent the answer's scope lacks Mail.Send. Microsoft is not documented to always send scope, so an answer without it is accepted.
+    if (answer.body.scope !== undefined && !grantsMailSend(answer.body.scope)) {
+      return { kind: 'ended', status: 'send_not_granted', message: 'the person signed in but did not allow sending (the Mail.Send permission was not accepted)' };
+    }
+    return { kind: 'tokens', tokens };
   }
   const error = typeof answer.body?.error === 'string' ? answer.body.error : '';
   if (error === 'authorization_pending') return { kind: 'wait', interval: p.interval };
   if (error === 'slow_down') return { kind: 'wait', interval: p.interval + SLOW_DOWN_S };
-  if (error === 'authorization_declined') return { kind: 'ended', reason: 'denied', message: 'the person declined the sign-in' };
-  if (error === 'expired_token') return { kind: 'ended', reason: 'expired', message: 'the sign-in code expired before the person finished' };
+  if (error === 'authorization_declined') return { kind: 'ended', status: error, message: 'the person declined the sign-in' };
+  if (error === 'expired_token') return { kind: 'ended', status: error, message: 'the sign-in code expired before the person finished' };
+  if (error === 'bad_verification_code') return { kind: 'ended', status: error, message: 'Microsoft did not recognise the sign-in code' };
   if (answer.status >= 500) return { kind: 'unreachable', message: `Microsoft answered ${answer.status}` };
-  return { kind: 'ended', reason: 'refused', message: `Microsoft refused the sign-in (${providerDetail(answer.body) || answer.status})` };
+  return { kind: 'ended', status: 'refused', message: `Microsoft refused the sign-in (${providerDetail(answer.body) || answer.status})` };
 }
 
 /** The mailbox address: Graph /me `mail`, else `userPrincipalName`, lower-cased. */

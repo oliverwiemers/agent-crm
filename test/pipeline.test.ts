@@ -97,8 +97,22 @@ function defs(): CommandDef[] {
       handler: (ctx) => ({ id: ctx.actor.id }),
     },
     { name: 't meta', summary: 'needs no database', args: noArgs, kind: 'meta', role: 'none', meta: (m) => ({ commands: m.registry.list().length }) },
+    // Each records what its handler was given as the attestation.
+    { name: 't seen', summary: 'an ordinary write', args: noArgs, kind: 'write', role: 'writer', handler(ctx) { seen.push(['t seen', ctx.globals.attestHuman]); return null; } },
+    { name: 't seenread', summary: 'an ordinary read', args: noArgs, kind: 'read', role: 'reader', handler(ctx) { seen.push(['t seenread', ctx.globals.attestHuman]); return null; } },
+    { name: 't seensensitive', summary: 'a sensitive write', args: noArgs, kind: 'write', role: 'writer', sensitive: true, handler(ctx) { seen.push(['t seensensitive', ctx.globals.attestHuman]); return null; } },
+    {
+      name: 't seensend', summary: 'a send', args: noArgs, kind: 'staged', role: 'writer', sends: true,
+      stages: {
+        begin(ctx) { seen.push(['t seensend', ctx.globals.attestHuman]); return {}; },
+        effect: async () => ({}),
+        end(ctx) { seen.push(['t seensend', ctx.globals.attestHuman]); return { ok: true, data: null }; },
+      },
+    },
   ];
 }
+
+const seen: [string, string | undefined][] = [];
 
 function fixture(t: TestContext, opts: { initialised?: boolean } = {}) {
   const { rt, dispose } = tempRuntime();
@@ -773,4 +787,27 @@ test('database locked by another connection past the busy timeout -> conflict wi
     other.close();
   }
   assert.equal(f.query('SELECT * FROM suppressions').length, 0);
+});
+
+test('an ordinary command given an attestation logs it, but its handler never sees it; a sensitive command and a send do', async (t) => {
+  const f = fixture(t);
+  seen.length = 0;
+  const g: Globals = { as: 'wendy', attestHuman: 'the person said yes' };
+  for (const command of ['t seen', 't seenread', 't seensensitive', 't seensend']) assert.equal((await f.run(command, {}, g)).ok, true, command);
+  assert.deepEqual(seen, [
+    ['t seen', undefined], ['t seenread', undefined],
+    ['t seensensitive', 'the person said yes'], ['t seensend', 'the person said yes'], ['t seensend', 'the person said yes'],
+  ]);
+  const logged = f.query<{ command: string; attest_human: string | null }>("SELECT command, attest_human FROM audit_op WHERE command IN ('t seen', 't seensensitive', 't seensend') ORDER BY seq");
+  assert.deepEqual(logged.map((o) => o.attest_human), ['the person said yes', 'the person said yes', 'the person said yes', 'the person said yes'], 'the attestation is recorded for every command');
+});
+
+test('I11: an idempotency key belongs to the agent that used it: another agent repeating it is a conflict and gets nothing replayed', async (t) => {
+  const f = fixture(t);
+  const first = await f.run('t write', { id: 'a' }, { as: 'wendy', idempotencyKey: 'shared' });
+  assert.equal(first.ok, true);
+  const other = await f.run('t write', { id: 'a' }, { as: 'adam', idempotencyKey: 'shared' });
+  assert.equal(failure(other).code, 'idempotency_conflict');
+  assert.equal(JSON.stringify(other).includes(String(first.op)), false, 'the first agent\'s envelope is not replayed');
+  assert.equal(counters.writeRuns, 1);
 });

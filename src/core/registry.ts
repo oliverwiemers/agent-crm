@@ -22,6 +22,9 @@ export interface CommandDef {
   kind: 'meta' | 'read' | 'write' | 'staged';
   role: Role | 'none';
   bootstrap?: boolean;             // setup only: create the database, run as agt_system, no identity needed
+  // Set: run from a terminal only, and this is the command line a person runs there. Every MCP tool refuses it (it has no MCP tool),
+  // because it writes files a person controls and makes agents.
+  shellOnly?: string;
   sensitive?: boolean;             // requires globals.attestHuman
   requiresReason?: boolean;
   // false: `audit revert` refuses this command's operations (for example agent registration, because agents are never deleted).
@@ -66,10 +69,12 @@ export function isBatchable(def: CommandDef): boolean {
 export type McpTool = 'acrm_run' | 'acrm_run_sensitive' | 'acrm_send_email';
 
 /**
- * Which MCP tool runs a command. Sends and sensitive commands each have their own tool, so an agent harness that can only gate by tool name
- * can ask the person about those and allow the rest. The MCP server routes by this, and `help <command>` reports it.
+ * Which MCP tool runs a command, or null for a shell-only command that no tool runs. Sends and sensitive commands each have their own tool,
+ * so an agent harness that can only gate by tool name can ask the person about those and allow the rest. The MCP server routes by this,
+ * and `help <command>` reports it.
  */
-export function mcpToolFor(def: CommandDef): McpTool {
+export function mcpToolFor(def: CommandDef): McpTool | null {
+  if (def.shellOnly !== undefined) return null;
   return def.sends ? 'acrm_send_email' : def.sensitive ? 'acrm_run_sensitive' : 'acrm_run';
 }
 

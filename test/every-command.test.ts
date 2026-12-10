@@ -15,8 +15,15 @@ import { addAccount, makeEnv } from './helpers.ts';
  */
 
 interface Fixture { person: string; company: string; deal: string; activity: string; task: string; draft: string; draft2: string; revertible: string; dir: string }
-// `sweep`: also run the command once for every value the schema allows for that argument, naming `unique` differently each time (a granted role, say).
-interface Entry { args: Record<string, unknown>; globals?: Globals; fails?: { code: string; why: string }; sweep?: { arg: string; unique: string } }
+/**
+ * Every argument with an `enum` (or an array whose items have one) is swept: the command runs once more for each allowed value, so a handler
+ * that behaves differently for one value cannot hide behind the base arguments. `unique` names an argument made different on each run (a name
+ * that must not repeat); `per` adds arguments for one value (keyed by its JSON); `skip` names values the fixture cannot run, with the reason.
+ */
+interface Entry {
+  args: Record<string, unknown>; globals?: Globals; fails?: { code: string; why: string };
+  unique?: string; per?: Record<string, Record<string, unknown>>; skip?: { values: unknown[]; why: string };
+}
 type Table = Record<string, (f: Fixture) => Entry>;
 
 // Read commands first, then writes, then the commands that remove what the others used; the order is the table's order.
@@ -51,8 +58,8 @@ const TABLE: Table = {
   'audit verify': () => ({ args: {} }),
   'audit head': () => ({ args: {} }),
   export: (f) => ({ args: { out: join(f.dir, 'export.jsonl') } }),
-  setup: () => ({ args: { agent_name: 'wendy', harness: 'generic', no_link: true, skill: 'skip' } }),
-  'agent register': () => ({ args: { name: 'rita', kind: 'x' }, sweep: { arg: 'role', unique: 'name' } }),
+  setup: () => ({ args: { agent_name: 'wendy', harness: 'generic', no_link: true, skill: 'skip' }, unique: 'agent_name', per: { '"write"': { harness: 'claude-code' } } }),
+  'agent register': () => ({ args: { name: 'rita', kind: 'x' }, unique: 'name' }),
   'person add': () => ({ args: { name: 'Grace', email: 'grace@example.com' } }),
   'person update': (f) => ({ args: { id: f.person, name: 'Ada L' } }),
   'person upsert': () => ({ args: { name: 'Ada', email: 'ada@example.com' } }),
@@ -63,9 +70,9 @@ const TABLE: Table = {
   'deal update': (f) => ({ args: { id: f.deal, title: 'Pilot, 25 seats' } }),
   'deal move': (f) => ({ args: { id: f.deal, stage: 'qualified' } }),
   'activity add': (f) => ({ args: { body: 'Called back', person_id: f.person } }),
-  'activity update': (f) => ({ args: { id: f.activity, body: 'Edited note' } }),
+  'activity update': (f) => ({ args: { id: f.activity, body: 'Edited note' }, skip: { values: [null], why: 'kind is required, so null is refused with validation' } }),
   'task add': (f) => ({ args: { title: 'Follow up', person_id: f.person } }),
-  'task update': (f) => ({ args: { id: f.task, title: 'Follow up soon' } }),
+  'task update': (f) => ({ args: { id: f.task, title: 'Follow up soon' }, skip: { values: [null], why: 'status is required, so null is refused with validation' } }),
   'task done': (f) => ({ args: { id: f.task } }),
   'email draft': () => ({ args: { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi Ada' } }),
   'email update': (f) => ({ args: { id: f.draft, subject: 'Hello again' } }),
@@ -81,7 +88,7 @@ const TABLE: Table = {
   'company delete': (f) => ({ args: { id: f.company, force: true }, globals: { reason: 'clean up' } }),
 };
 
-test('every ordinary command (not sensitive, not a send) reaches its handler without an attestation, and none asks for one', async (t) => {
+test('every ordinary command (not sensitive, not a send), with every value of every enum argument, reaches its handler without an attestation, and none asks for one', async (t) => {
   const registry = buildRegistry();
   const ordinary = registry.list().filter((d) => !d.sensitive && !d.sends).map((d) => d.name);
   const missing = ordinary.filter((name) => !(name in TABLE));
@@ -112,9 +119,17 @@ test('every ordinary command (not sensitive, not a send) reaches its handler wit
   for (const [name, entryFor] of Object.entries(TABLE)) {
     const entry = entryFor(fixture);
     if (entry.fails) assert.ok(!['validation', 'usage'].includes(entry.fails.code) && entry.fails.why.length > 0, `${name}: a named failure must not be validation or usage, and needs a reason`);
-    const allowed = entry.sweep === undefined ? [] : (registry.get(name)!.args.properties![entry.sweep.arg]!.enum ?? []);
-    assert.ok(entry.sweep === undefined || allowed.length > 0, `${name}: nothing to sweep`);
-    const calls = [entry.args, ...allowed.map((v) => ({ ...entry.args, [entry.sweep!.arg]: v, [entry.sweep!.unique]: `${String(entry.args[entry.sweep!.unique])}-${String(v)}` }))];
+    const calls = [entry.args];
+    for (const [arg, schema] of Object.entries(registry.get(name)!.args.properties ?? {})) {
+      const values = schema.enum ?? schema.items?.enum;
+      if (values === undefined) continue;
+      for (const v of values) {
+        if (entry.skip?.values.includes(v)) continue;
+        const call: Record<string, unknown> = { ...entry.args, ...entry.per?.[JSON.stringify(v)], [arg]: schema.enum ? v : [v] };
+        if (entry.unique !== undefined) call[entry.unique] = `${String(entry.args[entry.unique])}-${arg.replaceAll('_', '-')}-${String(v)}`;
+        calls.push(call);
+      }
+    }
     for (const args of calls) {
       const answer = await env.run(name, args, entry.globals ?? {});
       const shown = `${name} ${JSON.stringify(args)}: ${JSON.stringify(answer)}`;

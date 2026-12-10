@@ -108,6 +108,36 @@ test('I4: audit rows cannot be updated or deleted, from either connection', () =
   } finally { other.close(); s.done(); }
 });
 
+test('I4: an audit row cannot be replaced or upserted from a plain second connection; a normal append still works', () => {
+  const s = setup();
+  const other = rawConnection(s.rt);
+  try {
+    withOp(s.rt, s.db, () => insertCompany(s.db, 'com_r', 'Replace me'));
+    assert.equal((other.prepare('PRAGMA recursive_triggers').get() as { recursive_triggers: number }).recursive_triggers, 0, 'the second connection has recursive_triggers off');
+    const snapshot = (): string => JSON.stringify([other.prepare('SELECT * FROM audit_op ORDER BY seq').all(), other.prepare('SELECT * FROM audit_change ORDER BY id').all()]);
+    const before = snapshot();
+    const op = other.prepare('SELECT * FROM audit_op ORDER BY seq DESC LIMIT 1').get() as Record<string, unknown>;
+    const change = other.prepare('SELECT * FROM audit_change ORDER BY id DESC LIMIT 1').get() as Record<string, unknown>;
+    const opCols = Object.keys(op);
+    const changeCols = Object.keys(change);
+    const insertSql = (verb: string, table: string, cols: string[], tail = ''): string =>
+      `${verb} INTO ${table}(${cols.map((c) => `"${c}"`).join(', ')}) VALUES (${cols.map(() => '?').join(', ')})${tail}`;
+    const values = (row: Record<string, unknown>, cols: string[], over: Record<string, unknown>): never[] => cols.map((c) => (Object.hasOwn(over, c) ? over[c] : row[c])) as never[];
+    for (const verb of ['INSERT OR REPLACE', 'REPLACE']) {
+      // same seq (the primary key), same id (unique), and both
+      for (const over of [{ agent_name: 'evil', id: 'op_other' }, { agent_name: 'evil', seq: 999 }, { agent_name: 'evil' }]) {
+        assert.throws(() => other.prepare(insertSql(verb, 'audit_op', opCols)).run(...values(op, opCols, over)), /append-only/, `${verb} audit_op ${JSON.stringify(over)}`);
+      }
+      assert.throws(() => other.prepare(insertSql(verb, 'audit_change', changeCols)).run(...values(change, changeCols, { tbl: 'evil' })), /append-only/, `${verb} audit_change`);
+    }
+    assert.throws(() => other.prepare(insertSql('INSERT', 'audit_op', opCols, ' ON CONFLICT(seq) DO UPDATE SET agent_name = excluded.agent_name')).run(...values(op, opCols, { agent_name: 'evil', id: 'op_other' })), /append-only/);
+    assert.throws(() => other.prepare(insertSql('INSERT', 'audit_change', changeCols, ' ON CONFLICT(id) DO UPDATE SET tbl = excluded.tbl')).run(...values(change, changeCols, { tbl: 'evil' })), /append-only/);
+    assert.equal(snapshot(), before, 'every audit row is unchanged');
+    withOp(s.rt, s.db, () => insertCompany(s.db, 'com_s', 'Appended'));
+    assert.equal((other.prepare('SELECT count(*) AS n FROM audit_op').get() as { n: number }).n, JSON.parse(before)[0].length + 1, 'a normal append still works');
+  } finally { other.close(); s.done(); }
+});
+
 test('a write inside an operation records full before and after images', () => {
   const s = setup();
   try {

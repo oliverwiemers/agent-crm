@@ -176,7 +176,8 @@ function toolResult(envelope: Envelope): Json {
 /** What a call to the tool must look like; a misfit is a `usage` refusal the model can read and correct. */
 function checkArguments(tool: Tool, raw: unknown): { ok: true; value: Json } | { ok: false; error: AcrmError } {
   const enforced: Schema = { ...tool.inputSchema, required: (tool.inputSchema.required ?? []).filter((name) => !(tool.optional ?? []).includes(name)) };
-  const checked = validate(enforced, raw === undefined ? {} : raw);
+  // What is inside `args` is the command's to check, in the pipeline, exactly as the command line's arguments are.
+  const checked = validate(enforced, raw === undefined ? {} : raw, { checkInput: false });
   if (checked.ok) return { ok: true, value: checked.value as Json };
   const first = checked.errors[0]!;
   const where = first.path === '' ? 'arguments' : first.path;
@@ -215,6 +216,11 @@ async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: Json | 
   const command = (a.command as string).trim().split(/\s+/).join(' ');
   const args = isObject(a.args) ? a.args : {};
   const def = registry.get(command);
+  // A shell-only command runs through no tool: the refusal is logged and says how a person runs it.
+  if (def?.shellOnly !== undefined) {
+    return refuse(rt, registry, invocation(command, args, globalsFrom(a)), new AcrmError('usage', `"${command}" is run in a terminal, not over MCP`,
+      `ask the person to run it in a terminal: \`${def.shellOnly}\``));
+  }
   // A command runs only through the tool its definition names; the others refuse it, name that tool, and log the refusal.
   if (def !== undefined && mcpToolFor(def) !== tool.name) {
     const right = mcpToolFor(def);

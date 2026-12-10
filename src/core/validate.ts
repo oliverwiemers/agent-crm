@@ -104,9 +104,65 @@ function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): 
   return value;
 }
 
-/** Minimal JSON-Schema validator. Applies defaults; never coerces types. */
-export function validate(schema: Schema, value: unknown): { ok: true; value: unknown } | { ok: false; errors: { path: string; message: string }[] } {
+/** Arguments may nest objects and arrays at most this deep (the arguments object itself is level 1). */
+export const MAX_DEPTH = 32;
+
+/** Node 22 has String.prototype.isWellFormed; the ES2023 type library does not declare it. */
+export const isWellFormed = (s: string): boolean => (s as unknown as { isWellFormed(): boolean }).isWellFormed();
+
+/**
+ * What no argument may be, whatever its schema: nested deeper than MAX_DEPTH, or holding a string (a value or a property name) that is not
+ * well-formed Unicode, which SQLite would store changed. Walks with its own stack, so any depth is checked without recursion.
+ */
+export function inputProblem(value: unknown): Failure | null {
+  const stack: { v: unknown; depth: number; path: string }[] = [{ v: value, depth: 0, path: '' }];
+  while (stack.length > 0) {
+    const { v, depth, path } = stack.pop()!;
+    if (typeof v === 'string') {
+      if (!isWellFormed(v)) return { path, message: 'is not well-formed Unicode text (it holds a lone surrogate)' };
+      continue;
+    }
+    if (typeof v !== 'object' || v === null) continue;
+    if (depth + 1 > MAX_DEPTH) {
+      const top = path.split('.')[0]!;
+      return { path: top, message: `is nested deeper than ${MAX_DEPTH} levels` };
+    }
+    if (Array.isArray(v)) {
+      for (let i = v.length - 1; i >= 0; i--) stack.push({ v: v[i], depth: depth + 1, path: join(path, i) });
+      continue;
+    }
+    const entries = Object.entries(v);
+    for (let i = entries.length - 1; i >= 0; i--) {
+      const [key, child] = entries[i]!;
+      if (!isWellFormed(key)) return { path, message: 'has a property name that is not well-formed Unicode text (it holds a lone surrogate)' };
+      stack.push({ v: child, depth: depth + 1, path: join(path, key) });
+    }
+  }
+  return null;
+}
+
+/**
+ * Minimal JSON-Schema validator. Applies defaults; never coerces types. `inputProblem` runs first, so the recursive walk only ever sees
+ * shallow, well-formed input. `checkInput: false` skips it, for a front end's own envelope whose contents the pipeline checks later.
+ */
+export function validate(schema: Schema, value: unknown, opts: { checkInput?: boolean } = {}): { ok: true; value: unknown } | { ok: false; errors: { path: string; message: string }[] } {
+  if (opts.checkInput !== false) {
+    const problem = inputProblem(value);
+    if (problem) return { ok: false, errors: [problem] };
+  }
   const errors: Failure[] = [];
   const result = walk(schema, value === undefined && schema.default !== undefined ? structuredClone(schema.default) : value, '', errors);
   return errors.length ? { ok: false, errors } : { ok: true, value: result };
+}
+
+const INVISIBLE = /[\p{Cc}\p{Cf}\p{Z}]/u;
+
+/**
+ * The one stored and compared form of an email address or a domain: NFC, then lower case. A value with a control, format (zero-width,
+ * soft hyphen, byte-order mark) or separator (space, line or paragraph separator) character is refused, so two spellings that look the same
+ * can never be two people, two companies, or slip past a suppression.
+ */
+export function addressForm(value: string): { ok: true; value: string } | { ok: false; message: string } {
+  if (INVISIBLE.test(value)) return { ok: false, message: 'contains a control, invisible or space character' };
+  return { ok: true, value: value.normalize('NFC').toLowerCase() };
 }

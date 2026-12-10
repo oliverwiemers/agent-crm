@@ -2,6 +2,7 @@ import { lstatSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AcrmError } from '../core/errors.ts';
+import { SETUP_LINE } from '../core/hint.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
 import { nearest } from '../core/suggest.ts';
 import { isBatchable, mcpToolFor } from '../core/registry.ts';
@@ -52,7 +53,7 @@ function linkLauncher(rt: Runtime, skip: boolean): LinkReport {
 }
 
 const setup: CommandDef = {
-  name: 'setup', summary: 'Create the database, register this agent, and link acrm into ~/.local/bin', kind: 'write', role: 'none', bootstrap: true,
+  name: 'setup', summary: 'Create the database, register this agent, and link acrm into ~/.local/bin. Run in a terminal only: no MCP tool runs it', kind: 'write', role: 'none', bootstrap: true, shellOnly: SETUP_LINE,
   args: {
     type: 'object', required: ['agent_name'], additionalProperties: false,
     properties: {

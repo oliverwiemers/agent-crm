@@ -1,6 +1,6 @@
 import type { AccountRow, MailGateway, OutboundMessage, Runtime, SendResult } from '../core/types.ts';
 import { sendGmail } from './gmail.ts';
-import { accessToken } from './oauth.ts';
+import { accessToken, endpoints } from './oauth.ts';
 import type { ProviderSendResult } from './oauth.ts';
 import { sendOutlook } from './outlook.ts';
 
@@ -35,6 +35,7 @@ const STOPPED: SendResult = { kind: 'unknown', message: 'stopped: the send time 
 export const realGateway: MailGateway = {
   async deliver(rt, account, msg, signal) {
     if (signal.aborted) return STOPPED;
+    try { endpoints(rt); } catch (e) { return { kind: 'failed', message: e instanceof Error ? e.message : String(e), reauth: false }; }
     const token = await tokenFor(rt, account, false, signal);
     if (signal.aborted) return STOPPED;
     if (!token.ok) return { kind: 'failed', message: token.message, reauth: token.reauth };

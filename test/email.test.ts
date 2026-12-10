@@ -887,3 +887,53 @@ test('idempotency key on an ask-mode send: approval_required stores nothing; wit
   assert.equal(r.mail.calls.length, 1, 'no second delivery');
   assert.equal(stored(), 1);
 });
+
+test('addresses with a control, format or separator character are refused at input; a suppression for the plain address blocks every spelling that gets in', async (t) => {
+  const r = await rig(t);
+  await r.env.ok('suppression add', { address: 'ada@example.com' }, { reason: 'asked to stop' });
+  for (const sneaky of ['ada@example.com\u200b', 'ada@exam\u00adple.com', 'ada@example.com\u00a0', 'ada\u0007@example.com']) {
+    for (const field of ['to', 'cc', 'bcc']) {
+      const e = failure(await r.env.run('email draft', { to: ['ok@x.test'], subject: 's', body_text: 'b', [field]: [sneaky] }));
+      assert.equal(e.code, 'validation', `${field} ${JSON.stringify(sneaky)}`);
+      assert.match(e.message, /control, invisible or space character/);
+    }
+    assert.equal(failure(await r.env.run('email record', { to: [sneaky], subject: 's', body_text: 'b' })).code, 'validation');
+    assert.equal(failure(await r.env.run('suppression add', { address: sneaky })).code, 'validation');
+    assert.equal(failure(await r.env.run('suppression remove', { address: sneaky }, ATTEST)).code, 'validation');
+  }
+  const d = await draft(r, { to: ['ADA@Example.com'] });
+  const e = failure(await send(r, d.id));
+  assert.deepEqual(e.details, { reason: 'suppressed', addresses: ['ada@example.com'] });
+  assert.equal(r.mail.calls.length, 0);
+});
+
+test('a disconnect made while a send is in flight stays a disconnect when the send then needs a reauth', async (t) => {
+  let env: TestEnv | undefined;
+  let acct = '';
+  const mail = fakeMail([{ kind: 'failed', message: 'the sign-in is no longer accepted', reauth: true }], {
+    onDeliver: () => { mutate(env!, "UPDATE email_accounts SET status = 'disconnected', is_default = 0 WHERE id = ?", acct); },
+  });
+  const r = await rig(t, { mail });
+  env = r.env;
+  acct = r.acct;
+  const d = await draft(r);
+  const e = failure(await send(r, d.id));
+  assert.equal(e.code, 'provider_error');
+  assert.equal(rows(r.env, 'SELECT status FROM email_accounts WHERE id = ?', acct)[0].status, 'disconnected');
+  assert.equal((await r.env.ok('email get', { id: d.id })).status, 'failed');
+});
+
+test('do_not_email without a suppression behind it is reachable through commands alone, and still blocks a send', async (t) => {
+  const r = await rig(t);
+  const person = await r.env.ok('person add', { name: 'Dee', email: 'dee@x.test', do_not_email: true });
+  await r.env.ok('person delete', { id: person.id });
+  const deleted = (await r.env.ok('audit log', { command: 'person delete', limit: 1 })).items[0].op;
+  await r.env.ok('suppression remove', { address: 'dee@x.test' }, ATTEST);
+  await r.env.ok('audit revert', { op: deleted }, { reason: 'deleted by mistake' });
+  assert.equal(rows(r.env, 'SELECT do_not_email FROM people WHERE id = ?', person.id)[0].do_not_email, 1);
+  assert.equal(rows(r.env, 'SELECT * FROM suppressions').length, 0);
+  const d = await draft(r, { to: ['dee@x.test'] });
+  const e = failure(await send(r, d.id));
+  assert.deepEqual(e.details, { reason: 'do_not_email', addresses: ['dee@x.test'] });
+  assert.equal(r.mail.calls.length, 0);
+});

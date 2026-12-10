@@ -22,16 +22,39 @@ const REAL = {
   graphSendMail: 'https://graph.microsoft.com/v1.0/me/sendMail',
 };
 
-/** The provider URLs. For tests only, ACRM_DEV_ENDPOINTS may name a JSON file whose string values replace them (`{tenant}` is filled in). */
+const LOOPBACK_HOSTS = new Set(['127.0.0.1', 'localhost', '[::1]']);
+const DEV_HINT = 'unset ACRM_DEV_ENDPOINTS: it exists only for tests, and its file must be a JSON object whose values are http:// URLs on 127.0.0.1, localhost or [::1]';
+const devRefusal = (why: string): AcrmError => new AcrmError('internal', `ACRM_DEV_ENDPOINTS ${why}, so no request was sent to any provider`, DEV_HINT);
+
+/** Why a test endpoint is refused, or null: it must be plain http on the loopback interface, with no credentials, so a token can never be sent anywhere else. */
+function loopbackProblem(value: unknown): string | null {
+  if (typeof value !== 'string') return 'is not a string';
+  let url: URL;
+  try { url = new URL(value.replaceAll('{tenant}', 'common')); } catch { return 'is not a URL'; }
+  if (url.protocol !== 'http:') return 'is not an http:// URL';
+  if (url.username !== '' || url.password !== '') return 'carries a user name or password';
+  if (!LOOPBACK_HOSTS.has(url.hostname)) return 'is not on 127.0.0.1, localhost or [::1]';
+  return null;
+}
+
+/**
+ * The provider URLs. For tests only, ACRM_DEV_ENDPOINTS may name a JSON file whose values replace some of them (`{tenant}` is filled in).
+ * Every value must be an http:// URL on the loopback interface; a file that cannot be read, is not that shape, or names any other URL is
+ * refused as a whole, with no fallback to the real endpoints: whoever set the variable is told.
+ */
 export function endpoints(rt: Runtime): Endpoints {
   const urls = { ...REAL };
   const file = rt.env.ACRM_DEV_ENDPOINTS;
   if (file) {
-    let over: Record<string, unknown>;
-    try { over = JSON.parse(readFileSync(file, 'utf8')) as Record<string, unknown>; } catch {
-      throw new AcrmError('internal', 'ACRM_DEV_ENDPOINTS does not name a readable JSON file', 'unset ACRM_DEV_ENDPOINTS; it exists only for tests');
+    let over: unknown;
+    try { over = JSON.parse(readFileSync(file, 'utf8')); } catch { throw devRefusal('does not name a readable JSON file'); }
+    if (typeof over !== 'object' || over === null || Array.isArray(over)) throw devRefusal('names a file that is not a JSON object');
+    for (const [key, value] of Object.entries(over)) {
+      if (!Object.hasOwn(REAL, key)) throw devRefusal(`names an unknown endpoint "${key.slice(0, 40)}"`);
+      const problem = loopbackProblem(value);
+      if (problem) throw devRefusal(`sets ${key} to a value that ${problem}`);
+      urls[key as keyof typeof REAL] = value as string;
     }
-    for (const key of Object.keys(REAL) as (keyof typeof REAL)[]) if (typeof over[key] === 'string') urls[key] = over[key];
   }
   const withTenant = (template: string) => (tenant: string): string => template.replaceAll('{tenant}', encodeURIComponent(tenant));
   return { ...urls, msDeviceCode: withTenant(urls.msDeviceCode), msToken: withTenant(urls.msToken) };

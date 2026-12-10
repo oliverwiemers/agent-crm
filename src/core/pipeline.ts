@@ -4,12 +4,13 @@ import { openDb } from './db.ts';
 import type { Db } from './db.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
+import { SETUP_LINE } from './hint.ts';
 import { canonicalJson, sha256Hex } from './json.ts';
 import { unknownCommand } from './suggest.ts';
 import { ROLE_RANK } from './registry.ts';
 import type { CommandDef, HandlerCtx, Registry } from './registry.ts';
-import type { Actor, Envelope, Invocation, Role, Runtime, SendMode } from './types.ts';
-import { validate } from './validate.ts';
+import type { Actor, Envelope, Globals, Invocation, Role, Runtime, SendMode } from './types.ts';
+import { isWellFormed, validate } from './validate.ts';
 
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
@@ -166,8 +167,13 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     }
   };
 
+  /**
+   * Only a sensitive command or a send is handed the attestation; every other handler sees none, so an ordinary command can never come to depend on one
+   * (it is still recorded in the log for every command).
+   */
+  const handlerGlobals: Globals = def?.sensitive || def?.sends ? globals : withoutAttestation(globals);
   const ctxFor = (opId: string): HandlerCtx => ({
-    rt, db: db!.raw, fts: db!.fts, schemaVersion: db!.schemaVersion(), actor: actor!, opId, now: rt.deps.clock.now(), globals, registry,
+    rt, db: db!.raw, fts: db!.fts, schemaVersion: db!.schemaVersion(), actor: actor!, opId, now: rt.deps.clock.now(), globals: handlerGlobals, registry,
     newId: (prefix) => rt.deps.ids.next(prefix),
   });
 
@@ -200,7 +206,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (def.kind === 'meta') {
       const checked = validate(def.args, inv.args);
       if (!checked.ok) throw validationError(def, checked.errors);
-      return finish({ ok: true, data: await def.meta!({ rt, registry, globals }, checked.value) }, globals.fields);
+      return finish({ ok: true, data: await def.meta!({ rt, registry, globals: handlerGlobals }, checked.value) }, globals.fields);
     }
 
     db = openDb(rt, { create: def.bootstrap === true });
@@ -214,7 +220,11 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
           ? 'set ACRM_AGENT to a registered agent name in the "env" of the acrm MCP server entry in the agent\'s MCP configuration, then restart the MCP server; `acrm agent list` shows registered names'
           : 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
       }
-      if (!row) throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`, 'use a registered name; `acrm agent list` shows them, `acrm agent register` adds one');
+      // The same words on both front ends (I12): setup runs only in a terminal, so the hint never points at a tool.
+      if (!row) {
+        throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`,
+          `use a registered name (\`acrm agent list\` shows them): --as on the command line, ACRM_AGENT in the MCP server entry. To register this agent, ask the person to run \`${SETUP_LINE}\` in a terminal (setup does not run over MCP)`);
+      }
     }
     // Only bootstrap commands run as the system agent, and they claim no identity.
     if (!def.bootstrap && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
@@ -227,6 +237,9 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (globals.attestHuman !== undefined && globals.attestHuman.length > MAX_REASON_CHARS) throw new AcrmError('validation', `attest-human is longer than ${MAX_REASON_CHARS} characters`, `shorten --attest-human to at most ${MAX_REASON_CHARS} characters`);
     if (globals.session !== undefined && globals.session.length > MAX_SESSION_CHARS) throw new AcrmError('validation', `session is longer than ${MAX_SESSION_CHARS} characters`, `shorten --session to at most ${MAX_SESSION_CHARS} characters`);
     if (globals.idempotencyKey !== undefined && globals.idempotencyKey.length > MAX_IDEMPOTENCY_KEY_CHARS) throw new AcrmError('validation', `idempotency key is longer than ${MAX_IDEMPOTENCY_KEY_CHARS} characters`, `shorten --idempotency-key to at most ${MAX_IDEMPOTENCY_KEY_CHARS} characters`);
+    for (const [flag, text] of [['reason', globals.reason], ['attest-human', globals.attestHuman], ['session', globals.session], ['idempotency-key', globals.idempotencyKey]] as const) {
+      if (text !== undefined && !isWellFormed(text)) throw new AcrmError('validation', `${flag} is not well-formed Unicode text (it holds a lone surrogate)`, `send --${flag} as valid Unicode text`);
+    }
     if (!def.bootstrap && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
       throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, 'ask an admin to change the role with `acrm agent update`');
     }
@@ -374,6 +387,12 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       conn.exec('PRAGMA synchronous = FULL');
     }
   }
+}
+
+function withoutAttestation(globals: Globals): Globals {
+  const { attestHuman, ...rest } = globals;
+  void attestHuman;
+  return rest;
 }
 
 function retentionDays(conn: Db['raw']): number {

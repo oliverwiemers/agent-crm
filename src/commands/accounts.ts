@@ -6,6 +6,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { ErrorCode } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx, StageOutcome } from '../core/registry.ts';
 import type { Runtime } from '../core/types.ts';
+import { addressForm } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { consentUrl, exchangeGmailCode } from '../email/gmail.ts';
 import type { PendingGmail } from '../email/gmail.ts';
@@ -57,6 +58,7 @@ function readCredentialsFile(path: string): { clientId: string; secret?: string 
 
 function connectBegin(ctx: HandlerCtx, args: { provider: Provider; client_id?: string; client_secret?: string; credentials_file?: string; tenant?: string; no_open?: boolean }): ConnectPlan {
   const { provider } = args;
+  endpoints(ctx.rt); // a refused test-endpoint file stops the sign-in before any request
   if (provider === 'outlook') {
     if (args.client_secret !== undefined) throw refusal('Outlook sign-in uses no client secret', `leave out --client-secret; the app registration must allow public client flows (${guide(ctx.rt, 'outlook')})`);
     if (args.credentials_file !== undefined) throw refusal('credentials_file is for Gmail only', 'for Outlook pass --client-id with the Application (client) ID');
@@ -173,6 +175,7 @@ function stateOf(redirectUrl: string): string | null {
 }
 
 function finishBegin(ctx: HandlerCtx, args: FinishArgs): { provider: Provider } {
+  endpoints(ctx.rt); // a refused test-endpoint file stops the sign-in before any request
   if (args.provider === 'outlook' && args.redirect_url !== undefined) throw refusal('redirect_url is for Gmail only', 'for Outlook run `acrm account finish outlook` without --redirect-url');
   const pending = readSecret<PendingGmail | PendingOutlook>(ctx.rt, pendingName(args.provider));
   if (pending === null) throw noSignIn(args.provider);
@@ -184,9 +187,11 @@ function finishBegin(ctx: HandlerCtx, args: FinishArgs): { provider: Provider } 
 
 const refused = (code: ErrorCode, status: string, message: string, hint: string, clearKey: string | null): FinishEffect => ({ kind: 'refused', code, status, message, hint, clearKey });
 
-function connectedEffect(provider: Provider, address: string, tokens: { access_token: string; refresh_token: string; expires_at: string }, p: PendingGmail | PendingOutlook): FinishEffect {
-  const problem = addressProblem(address);
-  if (problem) return refused('provider_error', 'failed', `the provider gave an address acrm cannot send from ("${address.slice(0, 100)}" ${problem.message})`, connectHint(provider), keyOf(p));
+function connectedEffect(provider: Provider, given: string, tokens: { access_token: string; refresh_token: string; expires_at: string }, p: PendingGmail | PendingOutlook): FinishEffect {
+  const form = addressForm(given);
+  const address = form.ok ? form.value : given;
+  const problem = form.ok ? addressProblem(address) : { message: form.message };
+  if (problem) return refused('provider_error', 'failed', `the provider gave an address acrm cannot send from ("${given.slice(0, 100)}" ${problem.message})`, connectHint(provider), keyOf(p));
   const secret: TokenSecret = p.provider === 'gmail'
     ? { provider: 'gmail', client_id: p.client_id, ...(p.client_secret ? { client_secret: p.client_secret } : {}), ...tokens }
     : { provider: 'outlook', client_id: p.client_id, tenant: p.tenant, ...tokens };
@@ -229,6 +234,9 @@ async function finishGmail(rt: Runtime, args: FinishArgs): Promise<FinishEffect>
       const result = await exchangeGmailCode(rt, p, code);
       if (result.ok) return connectedEffect('gmail', result.address, result.tokens, p);
       if (!result.reached) return refused('provider_error', 'failed', result.message, 'nothing was changed; when the network is back, run `acrm account finish gmail --redirect-url \'<the same address>\'` again', null);
+      // The helper may have exchanged the same code first (so Google refused this second use): a sign-in it completed is finished from, not thrown away.
+      const latest = readSecret<PendingGmail>(rt, pendingName('gmail'));
+      if (latest !== null && latest.state === p.state && latest.status === 'authorized' && latest.tokens && latest.address) return connectedEffect('gmail', latest.address, latest.tokens, latest);
       return refused('provider_error', 'failed', result.message, exchangeHint(p, result.error, result.message), key);
     }
 
@@ -246,7 +254,7 @@ async function finishOutlook(rt: Runtime, args: FinishArgs): Promise<FinishEffec
   for (;;) {
     if (p === null) return refused('not_found', 'missing', 'the outlook sign-in is no longer in progress', connectHint('outlook'), null);
     if (p.status === 'authorized' && p.tokens) break;
-    if (now() > Date.parse(p.expires_at)) return refused('provider_error', 'expired', 'the sign-in code expired before the person finished', connectHint('outlook'), keyOf(p));
+    if (now() > Date.parse(p.expires_at)) return refused('provider_error', 'expired_token', 'the sign-in code expired before the person finished', connectHint('outlook'), keyOf(p));
     // At least `interval` seconds between polls, also across finish calls.
     // Never more than one interval, even when the stored poll time is in the future (the clock moved back).
     const wait = waited || p.last_poll_at === undefined ? 0 : Math.min(Math.max(0, Date.parse(p.last_poll_at) + p.interval * 1000 - now()), p.interval * 1000);
@@ -273,8 +281,10 @@ async function finishOutlook(rt: Runtime, args: FinishArgs): Promise<FinishEffec
     }
     if (poll.kind === 'unreachable') return refused('provider_error', 'failed', poll.message, again, null);
     if (poll.kind === 'ended') {
-      const hint = poll.reason === 'refused' ? `${connectHint('outlook')}; if it fails the same way, check the app registration against ${guide(rt, 'outlook')}` : connectHint('outlook');
-      return refused('provider_error', poll.reason, poll.message, hint, keyOf(p));
+      const hint = poll.status === 'refused' ? `${connectHint('outlook')}; if it fails the same way, check the app registration against ${guide(rt, 'outlook')}`
+        : poll.status === 'send_not_granted' ? `${connectHint('outlook')}; on Microsoft's consent screen they must accept the permission to send mail as them (Mail.Send)`
+          : connectHint('outlook');
+      return refused('provider_error', poll.status, poll.message, hint, keyOf(p));
     }
     p = { ...p, interval: poll.interval, last_poll_at: polledAt };
     writeSecret(rt, pendingName('outlook'), p);
@@ -321,7 +331,7 @@ function finishEnd(ctx: HandlerCtx, begun: { provider: Provider }, effect: Finis
   }
   if (effect.kind === 'refused') {
     if (effect.clearKey !== null) clearPending(ctx.rt, provider, effect.clearKey);
-    return { ok: false, error: new AcrmError(effect.code, effect.message, effect.hint), summary: { status: effect.status, provider } };
+    return { ok: false, error: new AcrmError(effect.code, effect.message, effect.hint, { status: effect.status }), summary: { status: effect.status, provider } };
   }
   const row = upsertAccount(ctx, provider, effect.address, effect.secret);
   writeSecret(ctx.rt, accountSecretName(String(row.id)), effect.secret);

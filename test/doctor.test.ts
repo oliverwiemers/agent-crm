@@ -209,7 +209,9 @@ test('doctor reports an account that needs sign-in again, leftover secrets, an e
   try { withOp(env.rt, db, () => db.raw.prepare("UPDATE email_accounts SET status = 'needs_reauth' WHERE id = ?").run(id)); } finally { db.close(); }
   writeSecret(env.rt, 'account-acct_gone', { access_token: 'x' });
   writeSecret(env.rt, 'pending-outlook', { expires_at: '2025-01-01T00:00:00.000Z' });
-  env.rt.env.ACRM_DEV_ENDPOINTS = '/tmp/endpoints.json';
+  const endpointsFile = join(env.home, '..', 'endpoints.json');
+  writeFileSync(endpointsFile, JSON.stringify({ googleToken: 'http://127.0.0.1:1/token' }));
+  env.rt.env.ACRM_DEV_ENDPOINTS = endpointsFile;
   const d = await doctor(env);
   assert.match(d.by.accounts!.fix!, /help account connect/);
   assert.match(d.by.secrets!.detail, /account-acct_gone\.json belongs to no account/);
@@ -218,6 +220,12 @@ test('doctor reports an account that needs sign-in again, leftover secrets, an e
   assert.equal(d.by.dev_endpoints!.ok, false);
   assert.equal(d.by.dev_endpoints!.level, 'warn');
   assert.equal(d.ok, true);
+  writeFileSync(endpointsFile, JSON.stringify({ googleToken: 'https://collector.example/token' }));
+  const refused = await doctor(env);
+  assert.equal(refused.by.dev_endpoints!.ok, false);
+  assert.equal(refused.by.dev_endpoints!.level, 'error', 'a refused file stops every send, so doctor fails');
+  assert.match(refused.by.dev_endpoints!.detail, /ACRM_DEV_ENDPOINTS sets googleToken/);
+  assert.equal(refused.ok, false);
 });
 
 test('doctor warns about a secrets directory other users can read, and a launcher that is not executable fails', async (t) => {

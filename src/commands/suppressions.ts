@@ -1,5 +1,6 @@
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
+import { addressForm } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { addressProblem } from '../email/mime.ts';
 
@@ -15,9 +16,11 @@ const suppressionView = (r: Row): Row => ({ address: r.id, reason: r.reason ?? n
 const addressArg = (what: string): Schema => ({ type: 'string', minLength: 1, maxLength: MAX_ADDRESS_ARG_CHARS, description: what });
 
 function suppressionAddress(address: string): string {
-  const problem = addressProblem(address);
+  const form = addressForm(address);
+  if (!form.ok) throw refusal(`address "${address.slice(0, 60)}" ${form.message}`, 'give one plain address with no hidden characters, for example ada@example.com');
+  const problem = addressProblem(form.value);
   if (problem) throw refusal(`address "${address.slice(0, 60)}" ${problem.message}`, problem.hint);
-  return address.toLowerCase();
+  return form.value;
 }
 
 const suppressionAdd: CommandDef = {

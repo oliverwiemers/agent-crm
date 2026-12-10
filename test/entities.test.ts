@@ -434,3 +434,30 @@ test('the do_not_email hook acts only when a write sets the flag or changes the 
   await env.ok('person update', { id: person.id, email: 'dee4@x.test' });
   assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM suppressions')[0]!.n, 1, 'a changed address with the flag clear adds nothing');
 });
+
+test('I13: an email or domain with a control, format or separator character is refused, and NFC and NFD spellings are one value', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('person add', { name: 'Ada', email: 'ada@example.com' });
+  for (const sneaky of ['ada@example.com​', '​ada@example.com', 'ada@exam­ple.com', 'ada@example.com ', 'ada@example.com ', 'ada\u0007@example.com', 'ada@example.com﻿']) {
+    for (const [command, args] of [['person add', { name: 'Twin', email: sneaky }], ['person upsert', { name: 'Twin', email: sneaky }], ['person list', { email: sneaky }]] as const) {
+      const e = failure(await env.run(command, args));
+      assert.equal(e.code, 'validation', `${command} ${JSON.stringify(sneaky)}`);
+    }
+    for (const [command, args] of [['company add', { name: 'Twin', domain: sneaky.replace('ada@', '') }], ['company upsert', { name: 'Twin', domain: sneaky.replace('ada@', '') }]] as const) {
+      assert.equal(failure(await env.run(command, args)).code, 'validation', `${command} ${JSON.stringify(sneaky)}`);
+    }
+  }
+  const nfc = 'josé@café.example';
+  const nfd = nfc.normalize('NFD');
+  assert.notEqual(nfc, nfd);
+  const jose = await env.ok('person add', { name: 'José', email: nfd.toUpperCase() });
+  assert.equal(jose.email, nfc, 'stored NFC and lower-cased');
+  assert.equal(failure(await env.run('person add', { name: 'José again', email: nfc })).code, 'conflict');
+  assert.equal((await env.ok('person upsert', { name: 'José', email: nfd })).created, false);
+  assert.equal((await env.ok('person list', { email: nfd })).items.length, 1);
+  const cafe = await env.ok('company add', { name: 'Café', domain: 'café.example'.normalize('NFD') });
+  assert.equal(cafe.domain, 'café.example');
+  assert.equal(failure(await env.run('company add', { name: 'Café 2', domain: 'CAFÉ.example' })).code, 'conflict');
+  assert.equal(raw(env, 'SELECT * FROM people').length, 2);
+});

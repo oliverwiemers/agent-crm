@@ -45,7 +45,7 @@ function applyStep(rt: Runtime, db: Db, m: Migration, index: number, step: Step)
         const fts = createSearchIndex(raw, rt.env.ACRM_NO_FTS !== '1');
         raw.prepare("INSERT INTO meta(key, value) VALUES ('fts', ?)").run(fts ? '1' : '0');
       }
-      regenerateTriggers(raw, ftsMode(raw));
+      regenerateTriggers(raw);
     } else {
       step.run(raw, now);
     }

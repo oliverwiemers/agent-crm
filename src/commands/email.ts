@@ -2,8 +2,10 @@ import { AcrmError } from '../core/errors.ts';
 import { canonicalJson, sha256Hex } from '../core/json.ts';
 import type { CommandDef, HandlerCtx, StageOutcome } from '../core/registry.ts';
 import type { AccountRow, OutboundMessage, Runtime, SendMode, SendResult } from '../core/types.ts';
+import { addressForm } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { addressProblem, hasLoneSurrogate } from '../email/mime.ts';
+import { endpoints } from '../email/oauth.ts';
 import { effectiveStatus, STALE_SENDING_MS } from '../email/status.ts';
 import { deleteRow, getRow, insertRow, listCommand, present, requireRow, updateRow } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
@@ -55,16 +57,17 @@ function checkSubject(subject: string): void {
   checkText('subject', subject);
 }
 
-/** Lower-cased, de-duplicated, in the given order. A bad address names its position and says what to change. */
+/** In their one stored form (addressForm), de-duplicated, in the given order. A bad address names its position and says what to change. */
 function checkAddresses(field: string, value: string[], minimum: number): string[] {
   if (value.length < minimum) throw refusal(`${field} needs at least ${minimum} address`, `give ${field} as a list such as ["ada@example.com"]`);
   if (value.length > MAX_ADDRESSES_PER_FIELD) throw refusal(`${field} has more than ${MAX_ADDRESSES_PER_FIELD} addresses`, 'send to fewer recipients');
   const out: string[] = [];
   value.forEach((address, i) => {
-    const problem = addressProblem(address);
+    const form = addressForm(address);
+    if (!form.ok) throw refusal(`${field}[${i}] "${address.slice(0, 60)}" ${form.message}`, 'give plain addresses with no hidden characters, for example ["ada@example.com"]');
+    const problem = addressProblem(form.value);
     if (problem) throw refusal(`${field}[${i}] "${address.slice(0, 60)}" ${problem.message}`, problem.hint);
-    const lower = address.toLowerCase();
-    if (!out.includes(lower)) out.push(lower);
+    if (!out.includes(form.value)) out.push(form.value);
   });
   return out;
 }
@@ -298,6 +301,7 @@ function enforceLimits(ctx: HandlerCtx, recipients: string[]): void {
 interface Begun { id: string; account: AccountRow; message: OutboundMessage; claimedAt: string }
 
 function begin(ctx: HandlerCtx, args: { id: string; approval_code?: string }): Begun {
+  endpoints(ctx.rt); // a refused test-endpoint file stops the send before anything is claimed
   const row = requireRow(ctx.db, 'emails', args.id);
   const status = effectiveStatus(row, ctx.now);
   if (!EDITABLE.includes(status)) refuseUnsendable(row, status);
@@ -402,7 +406,8 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
   if (outcome.kind === 'sent') return { ok: true, data: presentEmail(recordSent(ctx, begun, outcome, null), ctx.now) };
   if (outcome.kind === 'failed') {
     updateRow(ctx, 'emails', begun.id, { status: 'failed', error: outcome.message });
-    if (outcome.reauth) updateRow(ctx, 'email_accounts', begun.account.id, { status: 'needs_reauth' });
+    // Only a still connected account is marked: a disconnect made while this send was in flight stands.
+    if (outcome.reauth && getRow(ctx.db, 'email_accounts', begun.account.id)?.status === 'connected') updateRow(ctx, 'email_accounts', begun.account.id, { status: 'needs_reauth' });
     return { ok: false, error: new AcrmError('provider_error', `the provider refused the email: ${outcome.message}`, outcome.reauth
       ? `nothing was sent. The account needs to be reconnected: run \`acrm account connect ${begun.account.provider}\`, then \`acrm email send ${begun.id}\` again`
       : `nothing was sent. Fix the cause the message names if you can, then run \`acrm email send ${begun.id}\` again`) };

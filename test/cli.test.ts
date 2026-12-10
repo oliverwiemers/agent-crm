@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { main, parseArgv } from '../src/cli.ts';
@@ -603,4 +603,39 @@ test('launcher end to end in a home path containing a space', (t) => {
   assert.equal(bad.status, 2);
   assert.equal(bad.out.error.code, 'usage');
   assert.equal(run(launcher, ['agent', 'list', '--as', 'ghost']).status, 4);
+});
+
+const deepCustom = (levels: number): string => `{"name":"Deep","custom":${'{"a":'.repeat(levels)}1${'}'.repeat(levels)}}`;
+
+test('--json - nested 20,000 levels deep is a validation error, not an internal one', async (t) => {
+  const env = env0();
+  t.after(env.dispose);
+  const r = await env.cli(['person', 'add', '--json', '-', '--as', 'tester'], deepCustom(20_000));
+  const out = json(r.stdout);
+  assert.equal(out.ok, false, r.stdout);
+  assert.equal(out.error.code, 'validation', r.stdout);
+  assert.match(out.error.message, /nested deeper than 32 levels/);
+  assert.equal(r.code, 2);
+  assert.equal((await env.ok('person list')).items.length, 0);
+});
+
+test('a closed stdout is not an error: no stack trace, and the exit code is the command\'s own', async (t) => {
+  const dir = mkdtempSync(join(tmpdir(), 'acrm-pipe-'));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  const env = { PATH: process.env.PATH ?? '/usr/bin:/bin', HOME: join(dir, 'home'), ACRM_HOME: join(dir, 'acrm'), CLAUDE_CONFIG_DIR: join(dir, 'claude') };
+  const launcher = join(import.meta.dirname, '..', 'bin', 'acrm');
+  assert.equal(spawnSync(launcher, ['setup', '--agent-name', 'pipe', '--no-link', '--skill', 'skip'], { env }).status, 0);
+  // `acrm ... | true`: the reader is gone before anything is written. The launcher's stderr and exit code are kept in files.
+  const err = join(dir, 'stderr');
+  const code = join(dir, 'code');
+  const piped = (args: string[]): { status: string; stderr: string } => {
+    spawnSync('sh', ['-c', '{ "$0" "$@" 2>"$ERR"; echo "$?" >"$CODE"; } | true', launcher, ...args], { env: { ...env, ERR: err, CODE: code }, timeout: 30_000 });
+    return { status: readFileSync(code, 'utf8').trim(), stderr: readFileSync(err, 'utf8') };
+  };
+  const added = piped(['person', 'add', '--name', 'PipeTest', '--as', 'pipe']);
+  assert.deepEqual(added, { status: '0', stderr: '' });
+  const refused = piped(['person', 'get', 'per_missing', '--as', 'pipe']);
+  assert.deepEqual(refused, { status: '3', stderr: '' }, 'a not_found keeps its exit code');
+  const list = JSON.parse(spawnSync(launcher, ['person', 'list', '--as', 'pipe'], { env, encoding: 'utf8' }).stdout) as { data: { items: unknown[] } };
+  assert.equal(list.data.items.length, 1, 'the write committed once');
 });

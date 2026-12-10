@@ -104,3 +104,26 @@ test('date-time and date must parse to a real instant', () => {
   bad(dt, '2026-01-01T00:00:60Z'); bad(dt, '2026-01-01T00:00:00+99:99');
   ok({ type: 'string', format: 'date' }, '2026-01-31'); bad({ type: 'string', format: 'date' }, '2026-02-30');
 });
+
+const nested = (levels: number): unknown => { let v: unknown = 1; for (let i = 0; i < levels; i++) v = { a: v }; return v; };
+
+test('a string that is not well-formed Unicode is refused at any depth, as a value or a property name', () => {
+  const s: Schema = { type: 'object', properties: { name: { type: 'string' }, custom: { type: 'object' }, tags: { type: 'array', items: { type: 'string' } } } };
+  ok(s, { name: 'a\u0000b c😀' });
+  for (const value of [{ name: 'a\0b\uD800c' }, { name: '\uDC00' }, { custom: { deep: { er: ['x', 'y\uD800'] } } }, { tags: ['ok', 'z\uDFFF'] }, { custom: { ['k\uD800']: 1 } }]) {
+    const r = validate(s, value);
+    assert.equal(r.ok, false, JSON.stringify(value));
+    assert.match(r.ok ? '' : r.errors[0]!.message, /well-formed/);
+  }
+});
+
+test('JSON nested deeper than 32 levels is refused before any recursive walk; 32 levels pass', () => {
+  const s: Schema = { type: 'object', properties: { custom: { type: 'object' } } };
+  ok(s, { custom: nested(31) });
+  const r = validate(s, { custom: nested(32) });
+  assert.equal(r.ok, false);
+  assert.match(r.ok ? '' : r.errors[0]!.message, /nested deeper than 32 levels/);
+  const deep = validate(s, { custom: nested(20_000) });
+  assert.equal(deep.ok, false);
+  assert.deepEqual(deep.ok ? null : deep.errors.map((e) => e.path), ['custom']);
+});

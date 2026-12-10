@@ -114,7 +114,7 @@ Your Gmail or Outlook sign-in tokens are kept in `~/.agent-crm/secrets/`. The fo
 
 Two honest limits. First, any program running as you can read that folder. Second, the home folder `~/.agent-crm`, the database `crm.db` with all your contacts and the `backups/` and `exports/` folders are created readable by your user only (modes 0700 and 0600). A folder or database that already existed with wider access, for example because it was created by `mkdir` without a mode before `setup` ran, is left as it is: `acrm doctor` warns about it and gives the `chmod 700` and `chmod 600` commands that fix it.
 
-The environment variable `ACRM_DEV_ENDPOINTS` redirects the provider requests to a test server. It exists only for acrm's own tests. `acrm doctor` warns when it is set; if you did not set it, unset it.
+The environment variable `ACRM_DEV_ENDPOINTS` redirects the provider requests to a test server. It exists only for acrm's own tests, and every URL in its file must be `http://` on `127.0.0.1`, `localhost` or `[::1]`: a file that names anything else, or cannot be read, stops every provider request (no fallback to the real endpoints), so a sign-in token can never be sent to another machine through it. `acrm doctor` warns when it is set and fails when its file is refused; if you did not set it, unset it.
 
 acrm contacts the network only to talk to Google or Microsoft when you connect, refresh or use a mailbox, and to run `git pull` when you ask for `acrm update`. There is no telemetry.
 

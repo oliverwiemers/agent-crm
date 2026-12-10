@@ -2,6 +2,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
+import { addressForm } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 
 type Row = Record<string, unknown>;
@@ -13,7 +14,7 @@ export interface FieldSpec {
   format?: 'email' | 'date' | 'date-time';
   enum?: string[];
   ref?: string; // table the value points at; `agents` is looked up by name
-  lower?: boolean; // stored lowercase
+  lower?: boolean; // an address or domain: refused with hidden characters, stored NFC and lower case (addressForm)
   unique?: boolean; // a duplicate is a conflict; the matching `upsert` command is named in the hint
   filter?: boolean; // an equality filter on `list`
   settable?: boolean; // false: shown on rows, never accepted as an argument
@@ -212,7 +213,11 @@ function checkCustom(custom: Row): void {
 
 function normalize(f: FieldSpec, value: unknown): unknown {
   if (typeof value !== 'string') return value;
-  if (f.lower) return value.toLowerCase();
+  if (f.lower) {
+    const form = addressForm(value);
+    if (!form.ok) throw new AcrmError('validation', `${f.name} "${value.slice(0, 100)}" ${form.message}`, `give ${f.name} as plain text with no hidden characters, for example ${f.name === 'domain' ? 'example.com' : 'ada@example.com'}`);
+    return form.value;
+  }
   if (f.format === 'date-time') {
     const t = Date.parse(value);
     if (Number.isNaN(t)) throw new AcrmError('validation', `${f.name} is not a real time`, `give ${f.name} as an ISO-8601 time such as 2026-03-01T09:00:00Z`);

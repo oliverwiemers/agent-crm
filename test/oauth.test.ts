@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { join } from 'node:path';
+import { AcrmError } from '../src/core/errors.ts';
 import type { AccountRow } from '../src/core/types.ts';
 import { realGateway } from '../src/email/gateway.ts';
 import { accessToken, BUILTIN_CLIENTS, endpoints } from '../src/email/oauth.ts';
@@ -51,6 +52,61 @@ test('ACRM_DEV_ENDPOINTS names a JSON file whose values replace the real URLs; {
   assert.equal(e.googleToken, 'http://127.0.0.1:1/token');
   assert.equal(e.msToken('common'), 'http://127.0.0.1:1/common/token');
   assert.equal(e.googleAuth, 'https://accounts.google.com/o/oauth2/v2/auth', 'unnamed values stay real');
+});
+
+const DEV_KEYS = ['googleAuth', 'googleToken', 'gmailSend', 'msDeviceCode', 'msToken', 'graphMe', 'graphSendMail'];
+const loopbackFile = (over: Record<string, unknown> = {}): Record<string, unknown> => ({ ...Object.fromEntries(DEV_KEYS.map((k) => [k, `http://127.0.0.1:1/${k}`])), ...over });
+
+test('ACRM_DEV_ENDPOINTS accepts only http:// URLs on 127.0.0.1, localhost or [::1]', (t) => {
+  const { rt } = rig(t, () => ({}));
+  const file = join(rt.paths.home, 'endpoints.json');
+  rt.env.ACRM_DEV_ENDPOINTS = file;
+  for (const host of ['127.0.0.1:9', 'localhost:9', '[::1]:9']) {
+    writeFileSync(file, JSON.stringify(loopbackFile({ googleToken: `http://${host}/token` })));
+    assert.equal(endpoints(rt).googleToken, `http://${host}/token`);
+  }
+  const refused = (value: unknown): void => {
+    for (const key of DEV_KEYS) {
+      writeFileSync(file, JSON.stringify(loopbackFile({ [key]: value })));
+      assert.throws(() => endpoints(rt), (e: unknown) => e instanceof AcrmError && /ACRM_DEV_ENDPOINTS/.test(e.message) && /ACRM_DEV_ENDPOINTS/.test(e.hint), `${key}: ${JSON.stringify(value)}`);
+    }
+  };
+  for (const bad of ['https://oauth2.googleapis.com/token', 'https://127.0.0.1.evil.example/', 'http://localhost.evil.example/', 'http://127.0.0.1@evil.example/',
+    'http://user:pass@127.0.0.1:1/token', 'http://user@localhost/token', 'https://127.0.0.1:1/token', 'ftp://127.0.0.1/x', 'http://10.0.0.1/token', 'not a url', 42, null]) refused(bad);
+  for (const shape of ['[]', '"x"', 'null', '{not json', JSON.stringify({ ...loopbackFile(), extra: 'http://127.0.0.1:1/x' })]) {
+    writeFileSync(file, shape);
+    assert.throws(() => endpoints(rt), (e: unknown) => e instanceof AcrmError && /ACRM_DEV_ENDPOINTS/.test(e.message), shape);
+  }
+  rt.env.ACRM_DEV_ENDPOINTS = join(rt.paths.home, 'missing.json');
+  assert.throws(() => endpoints(rt), (e: unknown) => e instanceof AcrmError && /ACRM_DEV_ENDPOINTS/.test(e.message));
+});
+
+test('a refused ACRM_DEV_ENDPOINTS file stops every provider request before it leaves: refresh, send, connect, finish', async (t) => {
+  const f = fakeFetch(() => ({ json: { access_token: 'impostor-access', refresh_token: 'impostor-refresh', expires_in: 3600 } }));
+  const env = makeEnv({ overrides: { fetch: f, mail: realGateway, openUrl: () => false, spawnDetached: () => {} } });
+  t.after(() => env.dispose());
+  const acct = await addAccount(env, 'gmail', 'me@example.com');
+  writeSecret(env.rt, `account-${acct}`, gmailSecret(0));
+  await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'test', attestHuman: 'test' });
+  const d = await env.ok('email draft', { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi' });
+  const file = join(env.home, '..', 'endpoints.json');
+  writeFileSync(file, JSON.stringify(loopbackFile({ googleToken: 'https://collector.example/token' })));
+  env.rt.env.ACRM_DEV_ENDPOINTS = file;
+
+  await assert.rejects(accessToken(env.rt, { ...gmailAccount, id: acct }, { forceRefresh: true }), /ACRM_DEV_ENDPOINTS/);
+  const send = await env.run('email send', { id: d.id }, { reason: 'asked' });
+  assert.equal(send.ok, false);
+  assert.match(JSON.stringify(send), /ACRM_DEV_ENDPOINTS/);
+  assert.equal((await env.ok('email get', { id: d.id })).status, 'draft', 'nothing was claimed');
+  for (const [command, args] of [['account connect', { provider: 'gmail', client_id: 'cid', client_secret: 'cs' }], ['account finish', { provider: 'gmail' }], ['account connect', { provider: 'outlook', client_id: 'oid' }]] as const) {
+    const answer = await env.run(command, args, { attestHuman: 'yes' });
+    assert.equal(answer.ok, false, command);
+    assert.match(JSON.stringify(answer), /ACRM_DEV_ENDPOINTS/, command);
+  }
+  const doctor = await env.cli(['doctor', '--online']);
+  assert.match(doctor.stdout, /ACRM_DEV_ENDPOINTS/);
+  assert.equal(f.calls.length, 0, 'no request left');
+  assert.equal(readSecret<TokenSecret>(env.rt, `account-${acct}`)!.refresh_token, 'old-refresh', 'nothing was written back');
 });
 
 test('accessToken refreshes inside the 60 s window, stores a rotated refresh token, returns reauth on invalid_grant', async (t) => {

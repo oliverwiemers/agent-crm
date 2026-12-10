@@ -38,7 +38,7 @@ function mcpFor(env: TestEnv): { call(command: string, args: Record<string, unkn
       const s = sessionFor(globals.as ?? 'tester');
       const def = registry.get(command);
       const reply = await s.request('tools/call', {
-        name: def === undefined ? 'acrm_run' : mcpToolFor(def),
+        name: def === undefined ? 'acrm_run' : mcpToolFor(def) ?? 'acrm_run',
         arguments: {
           command, args,
           ...(globals.reason !== undefined ? { reason: globals.reason } : {}), ...(globals.session !== undefined ? { session: globals.session } : {}),
@@ -87,7 +87,7 @@ test('I12: for any action sequence, the CLI and MCP produce identical envelopes 
   }), { numRuns: RUNS });
 });
 
-test('I12: every registry command is reachable by exactly one of the three running tools, decided by mcp_tool', async (t) => {
+test('I12: every registry command is reachable by exactly one of the three running tools, decided by mcp_tool; a shell-only command by none', async (t) => {
   const env = makeEnv({ env: { ACRM_AGENT: 'tester' } });
   t.after(env.dispose);
   await env.ok('agent whoami');
@@ -106,9 +106,19 @@ test('I12: every registry command is reachable by exactly one of the three runni
   for (const def of registry.list()) {
     const described = await callTool('acrm_help', { command: def.name });
     assert.ok(described.ok, def.name);
-    const data = described.data as { name: string; mcp_tool: string };
+    const data = described.data as { name: string; mcp_tool: string | null };
     assert.equal(data.name, def.name);
     assert.equal(data.mcp_tool, mcpToolFor(def), def.name);
+    if (data.mcp_tool === null) {
+      // shell-only: every tool that takes a command name refuses it, says to run it in a terminal, and logs the refusal
+      assert.ok(def.shellOnly, def.name);
+      for (const tool of ['acrm_run', 'acrm_run_sensitive']) {
+        const e = await callTool(tool, argsFor(tool, def.name));
+        assert.ok(!e.ok && e.error.code === 'usage' && /terminal/.test(e.error.hint), `${tool} ${def.name}: ${JSON.stringify(e)}`);
+        assert.match(e.op ?? '', /^op_/, `${tool} ${def.name}`);
+      }
+      continue;
+    }
     assert.ok(RUNNING.includes(data.mcp_tool), def.name);
     for (const tool of RUNNING) {
       // acrm_send_email takes no command name: it can only be asked to send
@@ -116,7 +126,7 @@ test('I12: every registry command is reachable by exactly one of the three runni
       const e = await callTool(tool, argsFor(tool, def.name));
       if (tool !== data.mcp_tool) {
         // the other two tools refuse it, name the right one, and log the refusal
-        assert.ok(!e.ok && e.error.code === 'usage' && e.error.hint.includes(data.mcp_tool), `${tool} ${def.name}: ${JSON.stringify(e)}`);
+        assert.ok(!e.ok && e.error.code === 'usage' && e.error.hint.includes(data.mcp_tool!), `${tool} ${def.name}: ${JSON.stringify(e)}`);
         assert.match(e.op ?? '', /^op_/, `${tool} ${def.name}`);
       } else if (tool === 'acrm_send_email') {
         assert.ok(!e.ok && e.error.code === 'not_found', JSON.stringify(e));
@@ -129,6 +139,7 @@ test('I12: every registry command is reachable by exactly one of the three runni
     }
   }
   assert.deepEqual(registry.list().filter((d) => d.sends).map((d) => d.name), ['email send']);
+  assert.deepEqual(registry.list().filter((d) => d.shellOnly).map((d) => d.name), ['setup']);
 });
 
 test('I12: a sensitive command over the CLI and acrm_run_sensitive give identical envelopes, with and without the attestation', async (t) => {

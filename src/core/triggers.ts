@@ -62,9 +62,29 @@ function searchTriggerSql(table: string, searchColumns: string[]): string[] {
   return [make('ins', 'INSERT', add), make('upd', 'UPDATE', remove + ' ' + add), make('del', 'DELETE', remove)];
 }
 
-function appendOnlySql(table: string): string[] {
-  return ['UPDATE', 'DELETE'].map((event) =>
-    `CREATE TRIGGER ${q(`acrm_${table}_${event === 'UPDATE' ? 'upd' : 'del'}`)} BEFORE ${event} ON ${q(table)} BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END`);
+/** Every set of columns whose values must be unique in `table`: the primary key and each unique index, read from the live schema. */
+function uniqueKeys(db: DatabaseSync, table: string): string[][] {
+  const pk = (db.prepare(`PRAGMA table_info(${q(table)})`).all() as { name: string; pk: number }[]).filter((c) => c.pk > 0).sort((a, b) => a.pk - b.pk).map((c) => c.name);
+  const keys = pk.length > 0 ? [pk] : [];
+  for (const index of db.prepare(`PRAGMA index_list(${q(table)})`).all() as { name: string; unique: number }[]) {
+    if (index.unique !== 1) continue;
+    const columns = (db.prepare(`PRAGMA index_info(${q(index.name)})`).all() as { seqno: number; name: string | null }[]).sort((a, b) => a.seqno - b.seqno).map((c) => c.name);
+    if (columns.every((c): c is string => c !== null) && !keys.some((k) => k.join('\u0000') === columns.join('\u0000'))) keys.push(columns);
+  }
+  return keys;
+}
+
+/**
+ * UPDATE and DELETE abort. So does an INSERT whose key is already taken: `INSERT OR REPLACE`, `REPLACE` and an upsert would otherwise delete or
+ * rewrite the old row, and a REPLACE's delete fires no trigger on a connection with recursive_triggers off.
+ */
+function appendOnlySql(db: DatabaseSync, table: string): string[] {
+  const abort = "BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END";
+  const taken = uniqueKeys(db, table).map((cols) => `(${cols.map((c) => `${q(c)} = NEW.${q(c)}`).join(' AND ')})`).join(' OR ');
+  return [
+    ...['UPDATE', 'DELETE'].map((event) => `CREATE TRIGGER ${q(`acrm_${table}_${event === 'UPDATE' ? 'upd' : 'del'}`)} BEFORE ${event} ON ${q(table)} ${abort}`),
+    `CREATE TRIGGER ${q(`acrm_${table}_ins`)} BEFORE INSERT ON ${q(table)} WHEN EXISTS (SELECT 1 FROM ${q(table)} WHERE ${taken}) ${abort}`,
+  ];
 }
 
 /** Drops every trigger named acrm_*. Needed before DDL that removes columns the triggers name. */
@@ -76,10 +96,9 @@ export function dropGeneratedTriggers(db: DatabaseSync): void {
 /**
  * Drops every trigger named acrm_* and recreates them from the live schema:
  * audit triggers, search triggers, and the append-only guards on the two audit tables.
- * The `fts` flag does not change the trigger SQL: search_index has the same columns in both modes.
+ * search_index has the same columns with and without FTS5, so the trigger SQL is the same in both modes.
  */
-export function regenerateTriggers(db: DatabaseSync, fts: boolean): void {
-  void fts;
+export function regenerateTriggers(db: DatabaseSync): void {
   dropGeneratedTriggers(db);
   const statements: string[] = [];
   for (const table of auditedTables(db)) {
@@ -92,6 +111,6 @@ export function regenerateTriggers(db: DatabaseSync, fts: boolean): void {
     if (columns.length === 0) continue;
     statements.push(...searchTriggerSql(table, wanted.filter((c) => columns.includes(c))));
   }
-  statements.push(...appendOnlySql('audit_op'), ...appendOnlySql('audit_change'));
+  statements.push(...appendOnlySql(db, 'audit_op'), ...appendOnlySql(db, 'audit_change'));
   for (const sql of statements) db.exec(sql);
 }

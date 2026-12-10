@@ -614,3 +614,68 @@ test('outlook: a new connect during a poll is not overwritten by the old sign-in
   assert.equal(kept.device_code, newer.device_code);
   assert.equal(kept.user_code, newer.user_code);
 });
+
+test('gmail: a pasted URL that loses the race to the helper still finishes from the sign-in the helper completed', async (t) => {
+  const r = rig(t);
+  await connectGmail(r, { no_open: true });
+  const url = redirectUrl(pendingGmail(r));
+  // While the paste's exchange is on its way, the helper exchanges the same code first and marks the sign-in authorized; Google then refuses the reused code.
+  r.reply((call) => {
+    if (call.url !== GOOGLE_TOKEN) return { status: 404 };
+    writeSecret(r.env.rt, 'pending-gmail', { ...pendingGmail(r), status: 'authorized', address: 'me@example.com', tokens: { access_token: 'ya29.helper', refresh_token: '1//helper', expires_at: '2026-01-01T01:00:00.000Z' } });
+    return { status: 400, json: { error: 'invalid_grant', error_description: 'Bad Request' } };
+  });
+  const done = await r.env.ok('account finish', { provider: 'gmail', redirect_url: url }, ATTEST);
+  assert.equal(done.status, 'connected');
+  assert.equal(done.account.address, 'me@example.com');
+  assert.equal(readSecret<any>(r.env.rt, `account-${done.account.id}`).refresh_token, '1//helper', 'the helper\'s tokens are kept');
+  assert.equal(pendingGmail(r), null);
+
+  // Without a helper that won, the refused exchange still ends the sign-in.
+  await connectGmail(r, { no_open: true });
+  r.reply(() => ({ status: 400, json: { error: 'invalid_grant', error_description: 'Bad Request' } }));
+  assert.equal(failure(await r.env.run('account finish', { provider: 'gmail', redirect_url: redirectUrl(pendingGmail(r)) }, ATTEST)).code, 'provider_error');
+  assert.equal(pendingGmail(r), null);
+});
+
+test('outlook: a token answer whose scope lacks Mail.Send records nothing and says to accept the send permission; Mail.Send in any case or as a URL is enough, and no scope field is accepted', async (t) => {
+  const answer = (scope: string | undefined): FetchReply => ({ json: { token_type: 'Bearer', ...(scope === undefined ? {} : { scope }), expires_in: 3600, access_token: 'EwB-a', refresh_token: 'M.C5-r' } });
+  const attempt = async (scope: string | undefined): Promise<Envelope> => {
+    const r = rig(t);
+    r.reply((call) => (call.url === MS_DEVICE('common') ? { json: deviceCode } : call.url === MS_TOKEN('common') ? answer(scope) : call.url.endsWith('/me') ? { json: { mail: 'me@outlook.com' } } : { status: 404 }));
+    await r.env.ok('account connect', { provider: 'outlook', client_id: OUTLOOK_CLIENT, no_open: true }, ATTEST);
+    const finished = await r.env.run('account finish', { provider: 'outlook' }, ATTEST);
+    if (!finished.ok) {
+      assert.equal((await r.env.ok('account list')).items.length, 0);
+      assert.equal(readSecret(r.env.rt, 'pending-outlook'), null, 'the sign-in is over');
+    }
+    return finished;
+  };
+  for (const scope of ['User.Read offline_access', 'openid profile User.Read Mail.Read', 'https://graph.microsoft.com/Mail.ReadWrite']) {
+    const e = failure(await attempt(scope));
+    assert.equal(e.code, 'provider_error', scope);
+    assert.match(e.message, /did not allow sending/, scope);
+    assert.match(e.hint, /account connect outlook/, scope);
+    assert.match(e.hint, /send/i, scope);
+    assert.deepEqual(e.details, { status: 'send_not_granted' }, scope);
+  }
+  for (const scope of ['Mail.Send User.Read', 'mail.send', 'https://graph.microsoft.com/Mail.Send https://graph.microsoft.com/User.Read', undefined]) {
+    const done = await attempt(scope);
+    assert.ok(done.ok, `${String(scope)}: ${JSON.stringify(done)}`);
+  }
+});
+
+test('a refused sign-in carries details.status: expired or denied for Gmail, Microsoft\'s own error for Outlook', async (t) => {
+  const r = rig(t);
+  await connectGmail(r, { no_open: true });
+  const denied = failure(await r.env.run('account finish', { provider: 'gmail', redirect_url: redirectUrl(pendingGmail(r), { error: 'access_denied' }) }, ATTEST));
+  assert.deepEqual(denied.details, { status: 'denied' });
+  await connectGmail(r, { no_open: true });
+  r.env.clock.advance(11 * 60_000);
+  assert.deepEqual(failure(await r.env.run('account finish', { provider: 'gmail' }, ATTEST)).details, { status: 'expired' });
+  for (const error of ['expired_token', 'authorization_declined', 'bad_verification_code']) {
+    r.reply((call) => (call.url === MS_DEVICE('common') ? { json: deviceCode } : call.url === MS_TOKEN('common') ? pendingError(error) : { status: 404 }));
+    await r.env.ok('account connect', { provider: 'outlook', client_id: OUTLOOK_CLIENT, no_open: true }, ATTEST);
+    assert.deepEqual(failure(await r.env.run('account finish', { provider: 'outlook' }, ATTEST)).details, { status: error }, error);
+  }
+});

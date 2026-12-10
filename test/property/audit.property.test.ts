@@ -195,6 +195,37 @@ test('I3: flipping any one field of any one audit row makes verify fail', async 
   }), params);
 });
 
+test('I4: replacing any audit row from a plain connection (INSERT OR REPLACE, REPLACE, upsert) is refused and leaves the log as it was', async () => {
+  const replaceArb = fc.record({ table: fc.constantFrom('audit_op', 'audit_change'), verb: fc.constantFrom('INSERT OR REPLACE', 'REPLACE', 'UPSERT'), row: fc.nat(10_000), column: fc.nat(100) });
+  await fc.assert(fc.asyncProperty(fc.array(actionArb, { maxLength: 15, size: 'max' }), replaceArb, async (actions, r) => {
+    await withEnv(async (env, db) => {
+      await runActions(env, actions);
+      const plain = new DatabaseSync(env.rt.paths.dbPath);
+      try {
+        const key = r.table === 'audit_op' ? 'seq' : 'id';
+        const rows = plain.prepare(`SELECT * FROM ${r.table} ORDER BY ${key}`).all().map((x) => ({ ...x })) as Record<string, unknown>[];
+        const row = rows[r.row % rows.length]!;
+        const columns = Object.keys(row);
+        const changed = columns.filter((c) => c !== key)[r.column % (columns.length - 1)]!;
+        const values = columns.map((c) => (c === changed ? 'tampered' : row[c])) as never[];
+        const list = columns.map((c) => `"${c}"`).join(', ');
+        const marks = columns.map(() => '?').join(', ');
+        const sql = r.verb === 'UPSERT'
+          ? `INSERT INTO ${r.table}(${list}) VALUES (${marks}) ON CONFLICT(${key}) DO UPDATE SET "${changed}" = excluded."${changed}"`
+          : `${r.verb} INTO ${r.table}(${list}) VALUES (${marks})`;
+        const before = snapshotLog(plain);
+        assert.throws(() => plain.prepare(sql).run(...values), /append-only/, `${r.verb} on ${r.table} ${key}=${String(row[key])} (${changed})`);
+        assert.equal(snapshotLog(plain), before, 'the log is unchanged');
+      } finally { plain.close(); }
+      assert.equal(verifyChain(db).ok, true);
+    });
+  }), params);
+});
+
+function snapshotLog(db: DatabaseSync): string {
+  return canonicalJson([db.prepare('SELECT * FROM audit_op ORDER BY seq').all(), db.prepare('SELECT * FROM audit_change ORDER BY id').all()]);
+}
+
 test('I3: every column of audit_op and audit_change is covered by the chain (a column added later cannot slip outside it)', async () => {
   const env = makeEnv();
   const db = env.openRaw();

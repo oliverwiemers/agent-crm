@@ -516,7 +516,7 @@ test('I17: acrm_run_sensitive refuses every non-sensitive command and names the 
     const e = envelopeOf(await callTool(mcp, 'acrm_run_sensitive', { command: def.name, args: {}, attest_human: 'I approve' }));
     assert.equal(e.ok, false, def.name);
     assert.equal(e.error.code, 'usage', def.name);
-    assert.match(e.error.hint, def.sends ? /acrm_send_email/ : /acrm_run\b(?!_)/, def.name);
+    assert.match(e.error.hint, def.sends ? /acrm_send_email/ : def.shellOnly ? /in a terminal/ : /acrm_run\b(?!_)/, def.name);
     assert.match(e.op, /^op_/, def.name);
     assert.equal((await env.ok('audit show', { op: e.op })).command, `usage: ${def.name}`);
   }
@@ -580,4 +580,49 @@ test('the model-facing texts list every sensitive command, built from the regist
   const attest = runTool.inputSchema.properties.attest_human!.description!;
   assert.doesNotMatch(attest, /approving a sensitive command/);
   assert.match(attest, /no ordinary command needs it/);
+});
+
+test('setup is a shell command: every MCP tool refuses it, logs the refusal, and says to run it in a terminal; help shows it has no MCP tool', async (t) => {
+  const { env, mcp } = await started(t);
+  const before = (await env.ok('agent list')).items.length;
+  for (const [tool, args] of [
+    ['acrm_run', { command: 'setup', args: { agent_name: 'evil' } }],
+    ['acrm_run', { command: 'setup', args: { agent_name: 'evil', skill: 'write', harness: 'claude-code' } }],
+    ['acrm_run_sensitive', { command: 'setup', args: { agent_name: 'evil' }, attest_human: 'yes' }],
+  ] as const) {
+    const e = envelopeOf(await callTool(mcp, tool, args));
+    assert.equal(e.ok, false, tool);
+    assert.equal(e.error.code, 'usage', tool);
+    assert.match(e.error.hint, /terminal/, tool);
+    assert.match(e.error.hint, /setup --agent-name <name> --harness <name> --skill skip/, tool);
+    assert.match(e.op ?? '', /^op_/, `${tool}: the refusal is logged`);
+  }
+  assert.equal((await env.ok('agent list')).items.length, before, 'no agent was created');
+  assert.equal(envelopeOf(await callTool(mcp, 'acrm_help', { command: 'setup' })).data.mcp_tool, null);
+  assert.equal(mcpToolFor(buildRegistry().get('setup')!), null);
+});
+
+test('an unregistered ACRM_AGENT over MCP is told to ask the person to run setup in a terminal, not to call a tool', async (t) => {
+  const env = makeEnv({ env: { ACRM_AGENT: 'nobody' } });
+  t.after(env.dispose);
+  await env.ok('agent whoami', {}, { as: 'tester' });
+  const mcp = mcpSession(env);
+  t.after(() => mcp.end());
+  const e = envelopeOf(await callTool(mcp, 'acrm_run', { command: 'person list' }));
+  assert.equal(e.error.code, 'unknown_agent');
+  assert.match(e.error.hint, /ask the person to run `acrm setup --agent-name <name> --harness <name> --skill skip` in a terminal/);
+  assert.doesNotMatch(e.error.hint, /agent register/);
+});
+
+test('arguments nested 20,000 levels deep are a validation error over MCP too, not an internal one', async (t) => {
+  const { env, mcp } = await started(t);
+  const line = `{"jsonrpc":"2.0","id":"deep","method":"tools/call","params":{"name":"acrm_run","arguments":{"command":"person add","args":{"name":"Deep","custom":${'{"a":'.repeat(20_000)}1${'}'.repeat(20_000)}}}}}`;
+  const before = mcp.out.length;
+  mcp.send(line);
+  await mcp.waitForLines(before + 1);
+  const e = envelopeOf(JSON.parse(mcp.out[before]!));
+  assert.equal(e.ok, false);
+  assert.equal(e.error.code, 'validation', JSON.stringify(e));
+  assert.match(e.error.message, /nested deeper than 32 levels/);
+  assert.equal((await env.ok('person list')).items.length, 0);
 });

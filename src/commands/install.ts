@@ -395,9 +395,11 @@ function secretsCheck(rt: Runtime, raw: DatabaseSync | null): Check {
 }
 
 function devEndpointsCheck(rt: Runtime): Check {
-  return rt.env.ACRM_DEV_ENDPOINTS
-    ? fail('dev_endpoints', 'warn', `ACRM_DEV_ENDPOINTS is set (${rt.env.ACRM_DEV_ENDPOINTS}): provider requests go to test servers, not Google or Microsoft`, 'unset ACRM_DEV_ENDPOINTS; it exists only for tests')
-    : pass('dev_endpoints', 'warn', 'not set');
+  if (!rt.env.ACRM_DEV_ENDPOINTS) return pass('dev_endpoints', 'warn', 'not set');
+  try { endpoints(rt); } catch (e) {
+    return fail('dev_endpoints', 'error', `${reason(e)}: no email can be sent or account connected while it is set`, e instanceof AcrmError ? e.hint : 'unset ACRM_DEV_ENDPOINTS; it exists only for tests');
+  }
+  return fail('dev_endpoints', 'warn', `ACRM_DEV_ENDPOINTS is set (${rt.env.ACRM_DEV_ENDPOINTS}): provider requests go to test servers on this machine, not Google or Microsoft`, 'unset ACRM_DEV_ENDPOINTS; it exists only for tests');
 }
 
 function mcpCheck(rt: Runtime): Check {
