@@ -11,6 +11,8 @@ import { DatabaseSync } from 'node:sqlite';
 import { startFakeProvider } from './fake-provider.ts';
 import type { FakeProvider } from './fake-provider.ts';
 import { endpoints } from '../../src/email/oauth.ts';
+import { buildRegistry } from '../../src/commands/index.ts';
+import { ungatedLines } from '../hint-lines.ts';
 import type { Runtime } from '../../src/core/types.ts';
 
 const LAUNCHER = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', 'bin', 'acrm');
@@ -174,23 +176,23 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     const context = await ok('beta', `context ${ids.person1}`);
     assert.equal(context.record.id, ids.person1);
     assert.equal(context.company.id, ids.company1);
-    assert.deepEqual(context.deals.map((d: any) => d.id), [ids.deal]);
-    assert.deepEqual(context.activities.map((a: any) => a.id), [ids.activity]);
-    assert.deepEqual(context.tasks.map((x: any) => x.id), [ids.task]);
+    assert.deepEqual(context.deals.items.map((d: any) => d.id), [ids.deal]);
+    assert.deepEqual(context.activities.items.map((a: any) => a.id), [ids.activity]);
+    assert.deepEqual(context.tasks.items.map((x: any) => x.id), [ids.task]);
 
     const brief = await ok('beta', 'brief');
-    assert.ok(brief.tasks.overdue.some((x: any) => x.id === ids.task), 'the brief lists the overdue task the context shows');
-    const deals = (await ok('beta', 'deal list')).items as { stage: string; amount: number }[];
+    assert.ok(brief.tasks.overdue.items.some((x: any) => x.id === ids.task), 'the brief lists the overdue task the context shows');
+    const deals = (await ok('beta', 'deal list')).items as { stage: string; currency: string; amount: number }[];
     // The values the scenario created, stated outright; then the brief is compared with the deal list, stage by stage, over the same set of stages.
-    assert.deepEqual(brief.deals.by_stage, [{ stage: 'proposal', count: 1, total: 12000 }, { stage: 'won', count: 1, total: 5000 }]);
-    const byStage = brief.deals.by_stage as { stage: string; count: number; total: number }[];
-    assert.deepEqual(byStage.map((g) => g.stage).sort(), [...new Set(deals.map((d) => d.stage))].sort(), 'the brief covers every stage the deal list has');
+    assert.deepEqual(brief.deals.by_stage, [{ stage: 'proposal', currency: 'USD', count: 1, total: 12000 }, { stage: 'won', currency: 'USD', count: 1, total: 5000 }]);
+    const byStage = brief.deals.by_stage as { stage: string; currency: string; count: number; total: number }[];
+    assert.deepEqual(byStage.map((g) => `${g.stage} ${g.currency}`).sort(), [...new Set(deals.map((d) => `${d.stage} ${d.currency}`))].sort(), 'the brief covers every stage and currency the deal list has');
     for (const group of byStage) {
-      const same = deals.filter((d) => d.stage === group.stage);
+      const same = deals.filter((d) => d.stage === group.stage && d.currency === group.currency);
       assert.equal(group.count, same.length, `brief count for ${group.stage}`);
       assert.equal(group.total, same.reduce((sum, d) => sum + d.amount, 0), `brief total for ${group.stage}`);
     }
-    assert.equal(brief.tasks.overdue.length, 1);
+    assert.deepEqual([brief.tasks.overdue.items.length, brief.tasks.overdue.total, brief.tasks.overdue.truncated], [1, 1, false]);
     assert.equal(deals.length, 2);
     assert.equal(won.stage, 'won');
     assert.ok(brief.agents_last_24h.some((a: any) => a.agent === 'beta' && a.writes >= 6));
@@ -357,8 +359,9 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
       assert.deepEqual(provider.sent.at(-1)!.to, ['gamma.contact@example.com']);
 
       // B: `suppression remove` is a sensitive command a writer may run, but only through acrm_run_sensitive.
-      const added = await mcp.tool('acrm_run', { command: 'suppression add', args: { address: 'unsubscribed@example.com', reason: 'asked to stop' } });
+      const added = await mcp.tool('acrm_run', { command: 'suppression add', args: { address: 'unsubscribed@example.com' }, reason: 'asked to stop' });
       assert.ok(added.ok, JSON.stringify(added));
+      assert.equal(added.data.reason, 'asked to stop', 'the entry keeps the reason the agent gave');
       const wrongTool = await mcp.tool('acrm_run', { command: 'suppression remove', args: { address: 'unsubscribed@example.com' }, reason: 'she wrote back', attest_human: WORDS });
       assert.equal(wrongTool.ok, false);
       assert.match(JSON.stringify(wrongTool.error), /acrm_run_sensitive/);
@@ -582,6 +585,13 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     const unknown = hints.flatMap(({ where, text }) => unknownIn(text).map((u) => `${where}: ${u} in: ${text}`));
     t.diagnostic(`${hints.length} hint and next strings checked`);
     assert.deepEqual([...new Set(unknown)], []);
+    // And every command line in any answer that names a sensitive command or a send carries its flags.
+    const defs = buildRegistry().list();
+    const ungated = [
+      ...captured.flatMap((c) => ungatedLines(JSON.parse(c.stdout), defs).map((u) => `${c.label}: ${u}`)),
+      ...mcpLines.flatMap((l) => { const text = JSON.parse(l).result?.content?.[0]?.text; return typeof text === 'string' ? ungatedLines(JSON.parse(text), defs).map((u) => `mcp: ${u}`) : []; }),
+    ];
+    assert.deepEqual([...new Set(ungated)], []);
   });
 
   // ---------------------------------------------------------------- final

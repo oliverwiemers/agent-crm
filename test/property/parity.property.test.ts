@@ -183,13 +183,13 @@ test('I12: email send over the CLI and acrm_send_email give identical envelopes:
   t.after(() => session.end());
   let id = 1;
   const globalsOf = (g: { reason?: string; attest?: string; session?: string }): string[] => [
-    ...(g.reason ? ['--reason', g.reason] : []), ...(g.attest ? ['--attest-human', g.attest] : []), ...(g.session ? ['--session', g.session] : []),
+    ...(g.reason !== undefined ? ['--reason', g.reason] : []), ...(g.attest ? ['--attest-human', g.attest] : []), ...(g.session ? ['--session', g.session] : []),
   ];
   const both = async (emailId: string, g: { code?: string; reason?: string; attest?: string; session?: string }): Promise<Envelope> => {
     const cli = JSON.parse((await cliSide.env.cli(['email', 'send', emailId, ...(g.code ? ['--approval-code', g.code] : []), ...globalsOf(g), '--as', 'tester'])).stdout) as Envelope;
     const reply = await session.request('tools/call', {
       name: 'acrm_send_email',
-      arguments: { email_id: emailId, ...(g.code ? { approval_code: g.code } : {}), ...(g.reason ? { reason: g.reason } : {}), ...(g.attest ? { attest_human: g.attest } : {}), ...(g.session ? { session: g.session } : {}) },
+      arguments: { email_id: emailId, ...(g.code ? { approval_code: g.code } : {}), ...(g.reason !== undefined ? { reason: g.reason } : {}), ...(g.attest ? { attest_human: g.attest } : {}), ...(g.session ? { session: g.session } : {}) },
     }, id++);
     assert.ok(reply.result, JSON.stringify(reply));
     const mcp = reply.result.structuredContent as Envelope;
@@ -212,6 +212,9 @@ test('I12: email send over the CLI and acrm_send_email give identical envelopes:
   assert.equal((wrong as any).error.code, 'approval_required');
   const noReason = await both(d1, { code: codeOf(noCode), attest: ASK_ATTEST });
   assert.equal((noReason as any).error.code, 'reason_required');
+  // An empty reason is the pipeline's to refuse, the same on both front ends.
+  const emptyReason = await both(d1, { reason: '', code: codeOf(noCode), attest: ASK_ATTEST });
+  assert.equal((emptyReason as any).error.code, 'reason_required');
   const noAttest = await both(d1, { reason: REASON, code: codeOf(noCode) });
   assert.equal(noAttest.ok, false);
   const sent = await both(d1, { reason: REASON, code: codeOf(noCode), attest: ASK_ATTEST, session: 'sess-1' });

@@ -2,7 +2,7 @@ import { lstatSync, mkdirSync, realpathSync, symlinkSync } from 'node:fs';
 import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AcrmError } from '../core/errors.ts';
-import { SETUP_LINE } from '../core/hint.ts';
+import { ATTEST_FLAG, REASON_FLAG, SETUP_LINE } from '../core/hint.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
 import { nearest } from '../core/suggest.ts';
 import { isBatchable, mcpToolFor } from '../core/registry.ts';
@@ -126,8 +126,10 @@ function usageLine(def: CommandDef): string {
     parts.push(required.has(name) ? text : `[${text}]`);
   }
   if (def.role !== 'none' && !def.bootstrap && def.kind !== 'meta') parts.push('--as <agent>');
-  if (def.requiresReason) parts.push('--reason "<why>"');
-  if (def.sensitive) parts.push('--attest-human "<the person\'s words>"');
+  if (def.requiresReason) parts.push(REASON_FLAG);
+  // A send needs the person's words when it is sent with an approval code (ask mode); in auto mode it does not.
+  if (def.sensitive) parts.push(ATTEST_FLAG);
+  else if (def.sends) parts.push(`[${ATTEST_FLAG}]`);
   return parts.join(' ');
 }
 

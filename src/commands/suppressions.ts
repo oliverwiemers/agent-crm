@@ -25,14 +25,14 @@ function suppressionAddress(address: string): string {
 
 const suppressionAdd: CommandDef = {
   name: 'suppression add', kind: 'write', role: 'writer', positional: ['address'],
-  summary: 'Never email this address: any send that includes it is blocked. Adding one already listed returns the existing entry. Lifting it needs a person (`suppression remove`), and `audit revert` cannot undo it',
-  args: { type: 'object', additionalProperties: false, required: ['address'], properties: { address: addressArg('the address to block, for example unsubscribed@example.com'), reason: { type: 'string', maxLength: 500, description: 'why it is blocked, for example "asked to stop" or "hard bounce"' } } },
+  summary: 'Never email this address: any send that includes it is blocked. Adding one already listed returns the existing entry. Lifting it needs a person (`suppression remove`), and `audit revert` cannot undo it. The --reason given (for example "asked to stop" or "hard bounce") is stored with the entry',
+  args: { type: 'object', additionalProperties: false, required: ['address'], properties: { address: addressArg('the address to block, for example unsubscribed@example.com') } },
   examples: ['acrm suppression add unsubscribed@example.com --reason "asked to stop" --as me'],
   handler(ctx, args) {
     const address = suppressionAddress(args.address);
     const existing = ctx.db.prepare('SELECT * FROM suppressions WHERE id = ?').get(address) as Row | undefined;
     if (existing) return suppressionView(existing);
-    ctx.db.prepare('INSERT INTO suppressions(id, reason, created_at, updated_at) VALUES (?, ?, ?, ?)').run(address, args.reason ?? null, ctx.now, ctx.now);
+    ctx.db.prepare('INSERT INTO suppressions(id, reason, created_at, updated_at) VALUES (?, ?, ?, ?)').run(address, ctx.globals.reason ?? null, ctx.now, ctx.now);
     return suppressionView(ctx.db.prepare('SELECT * FROM suppressions WHERE id = ?').get(address) as Row);
   },
 };

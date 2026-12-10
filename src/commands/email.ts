@@ -10,6 +10,7 @@ import { effectiveStatus, STALE_SENDING_MS } from '../email/status.ts';
 import { deleteRow, getRow, insertRow, listCommand, present, requireRow, updateRow } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { getPolicy } from './policy.ts';
+import { line } from '../core/hint.ts';
 
 type Row = Record<string, unknown>;
 
@@ -150,8 +151,8 @@ function requireEditable(row: Row, now: string, verb: string): void {
   const id = String(row.id);
   const why: Record<string, [string, string]> = {
     sent: [`email ${id} was already sent and cannot be ${verb}`, 'draft a new email instead'],
-    sending: [`email ${id} is being sent and cannot be ${verb}`, `wait two minutes; if it then reads unknown, ask the person to check their Sent folder and run \`acrm email resolve ${id}\``],
-    unknown: [`email ${id} may already have been delivered, so it cannot be ${verb}`, `ask the person to check their Sent folder, then run \`acrm email resolve ${id} --outcome sent|failed\``],
+    sending: [`email ${id} is being sent and cannot be ${verb}`, `wait two minutes; if it then reads unknown, ask the person to check their Sent folder and run \`${line('email resolve', `${id} --outcome sent|failed`)}\``],
+    unknown: [`email ${id} may already have been delivered, so it cannot be ${verb}`, `ask the person to check their Sent folder, then run \`${line('email resolve', `${id} --outcome sent|failed`)}\``],
   };
   const [message, hint] = why[status] ?? [`email ${id} is ${status} and cannot be ${verb}`, 'only drafts and failed emails can change'];
   throw new AcrmError('conflict', message, hint);
@@ -255,8 +256,8 @@ const asList = (text: unknown): string[] => JSON.parse(String(text)) as string[]
 function refuseUnsendable(row: Row, status: string): never {
   const id = String(row.id);
   if (status === 'sent') throw new AcrmError('conflict', `email ${id} was already sent`, 'a sent email cannot be sent again; draft a new one');
-  if (status === 'sending') throw new AcrmError('conflict', `email ${id} is being sent right now`, `wait; if it still reads sending after two minutes it will show as unknown, and then run \`acrm email resolve ${id}\` once the person has checked their Sent folder`);
-  if (status === 'unknown') throw new AcrmError('conflict', `email ${id} may already have been delivered, so it will not be sent again`, `ask the person to check their Sent folder, then run \`acrm email resolve ${id} --outcome sent|failed\``);
+  if (status === 'sending') throw new AcrmError('conflict', `email ${id} is being sent right now`, `wait; if it still reads sending after two minutes it will show as unknown, and then run \`${line('email resolve', `${id} --outcome sent|failed`)}\` once the person has checked their Sent folder`);
+  if (status === 'unknown') throw new AcrmError('conflict', `email ${id} may already have been delivered, so it will not be sent again`, `ask the person to check their Sent folder, then run \`${line('email resolve', `${id} --outcome sent|failed`)}\``);
   throw new AcrmError('conflict', `email ${id} is ${status} and cannot be sent`, 'only drafts and failed emails can be sent');
 }
 
@@ -267,7 +268,7 @@ function loadAccount(ctx: HandlerCtx, row: Row): AccountRow {
   if (!account) throw new AcrmError('not_connected', `the account of email ${id} does not exist`, `choose another with \`acrm email update ${id} --account-id acct_<id>\``);
   if (account.status !== 'connected') {
     throw new AcrmError('not_connected', `the account ${String(account.address)} is ${String(account.status)}`,
-      `reconnect it with \`acrm account connect ${String(account.provider)}\`, or pick another account with \`acrm email update ${id} --account-id acct_<id>\``);
+      `ask the person to reconnect it (\`${line('account connect', String(account.provider))}\`, as the account guide for ${String(account.provider)} describes), or pick another account with \`acrm email update ${id} --account-id acct_<id>\``);
   }
   return { id: account.id as string, provider: account.provider as AccountRow['provider'], address: account.address as string, client_id: account.client_id as string, tenant: (account.tenant as string | null) ?? null, is_default: account.is_default === 1, status: 'connected' };
 }
@@ -278,23 +279,23 @@ function enforceLimits(ctx: HandlerCtx, recipients: string[]): void {
   const suppressed = (ctx.db.prepare('SELECT id FROM suppressions WHERE id IN (SELECT value FROM json_each(?)) ORDER BY id').all(json) as { id: string }[]).map((r) => r.id);
   if (suppressed.length > 0) {
     throw blocked(`${suppressed.join(', ')} is on the suppression list`,
-      `remove the address from the email, or ask the person; if they approve lifting it, run \`acrm suppression remove ${suppressed[0]} --reason "<why>" --attest-human "<their words>"\``, { reason: 'suppressed', addresses: suppressed });
+      `remove the address from the email, or ask the person; if they approve lifting it, run \`${line('suppression remove', suppressed[0])}\``, { reason: 'suppressed', addresses: suppressed });
   }
   const refusedPeople = ctx.db.prepare('SELECT email FROM people WHERE do_not_email = 1 AND email IN (SELECT value FROM json_each(?)) ORDER BY email').all(json) as { email: string }[];
   const refused = refusedPeople.map((r) => r.email);
   if (refused.length > 0) {
     throw blocked(`${refused.join(', ')} is marked do_not_email`,
-      `remove the address from the email, or ask the person; if they approve lifting the block, run \`acrm suppression remove ${refused[0]} --reason "<why>" --attest-human "<their words>"\` (it also clears do_not_email)`, { reason: 'do_not_email', addresses: refused });
+      `remove the address from the email, or ask the person; if they approve lifting the block, run \`${line('suppression remove', refused[0])}\` (it also clears do_not_email)`, { reason: 'do_not_email', addresses: refused });
   }
   const max = getPolicy<number>(ctx.db, 'email.max_recipients');
   if (recipients.length > max) {
-    throw blocked(`${recipients.length} recipients is over the limit of ${max}`, `send to at most ${max} recipients, or ask the person to raise email.max_recipients (\`acrm policy set\`)`, { reason: 'too_many_recipients', recipients: recipients.length, max });
+    throw blocked(`${recipients.length} recipients is over the limit of ${max}`, `send to at most ${max} recipients, or ask the person; if they approve, an admin raises it with \`${line('policy set', 'email.max_recipients <number>')}\``, { reason: 'too_many_recipients', recipients: recipients.length, max });
   }
   const cap = getPolicy<number>(ctx.db, 'email.daily_cap');
   const since = new Date(Date.parse(ctx.now) - DAY_MS).toISOString();
   const sent = (ctx.db.prepare("SELECT COUNT(*) AS n FROM emails WHERE self_reported = 0 AND claimed_at > ? AND status IN ('sending', 'sent', 'unknown')").get(since) as { n: number }).n;
   if (sent >= cap) {
-    throw blocked(`${sent} emails were sent in the last 24 hours; the daily cap is ${cap}`, 'wait until the oldest of them is more than 24 hours old, or ask the person to raise email.daily_cap (`acrm policy set`)', { reason: 'daily_cap', sent_in_last_24h: sent, cap });
+    throw blocked(`${sent} emails were sent in the last 24 hours; the daily cap is ${cap}`, `wait until the oldest of them is more than 24 hours old, or ask the person; if they approve, an admin raises it with \`${line('policy set', 'email.daily_cap <number>')}\``, { reason: 'daily_cap', sent_in_last_24h: sent, cap });
   }
 }
 
@@ -308,7 +309,7 @@ function begin(ctx: HandlerCtx, args: { id: string; approval_code?: string }): B
 
   const mode: SendMode = ctx.actor.emailSend ?? getPolicy<SendMode>(ctx.db, 'email.send_mode');
   if (mode === 'off') {
-    throw blocked('sending is switched off', 'ask the person; an admin can change it with `acrm policy set email.send_mode` or `acrm agent update <name> --email-send`', { reason: 'mode_off' });
+    throw blocked('sending is switched off', `ask the person; with their approval an admin can change it with \`${line('policy set', 'email.send_mode ask')}\` or \`${line('agent update', '<name> --email-send ask')}\``, { reason: 'mode_off' });
   }
   const account = loadAccount(ctx, row);
   const to = asList(row.to_addrs);
@@ -320,7 +321,7 @@ function begin(ctx: HandlerCtx, args: { id: string; approval_code?: string }): B
     const code = approvalCode(presentEmail(row, ctx.now), account.address);
     if ((args.approval_code ?? '').toUpperCase() !== code) {
       throw new AcrmError('approval_required', 'a person must approve this exact email before it is sent',
-        `show the person the email in details.preview, and if they say yes, call \`acrm email send ${args.id} --approval-code ${code} --attest-human "<what they said>"\``,
+        `show the person the email in details.preview, and if they say yes, call \`${line('email send', `${args.id} --approval-code ${code}`)}\` with their words and the same reason`,
         { preview: { from: account.address, to, cc, bcc, subject: row.subject, body_text: row.body_text, body_html: row.body_html ?? null }, approval_code: code });
     }
     if (!ctx.globals.attestHuman) {
@@ -398,7 +399,7 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
       // Edited after this attempt was given up on, and not claimed again: the provider took an earlier version, so what it holds is not what the row says.
       updateRow(ctx, 'emails', begun.id, { status: 'unknown', error: 'an earlier version of this email was accepted by the provider before it was edited' });
       return { ok: false, summary: { provider_result: 'sent', parked: 'unknown' }, error: new AcrmError('provider_error', 'the provider accepted an earlier version of this email, which has since been edited',
-        `do not send it again: ask the person to check their Sent folder for "${begun.message.subject.slice(0, 80)}", then run \`acrm email resolve ${begun.id} --outcome sent|failed --reason "<what they found>" --attest-human "<their words>"\``) };
+        `do not send it again: ask the person to check their Sent folder for "${begun.message.subject.slice(0, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
     }
     return { ok: false, summary: { provider_result: outcome.kind }, error: new AcrmError('conflict', `email ${begun.id} changed while it was being sent (it is now ${row === undefined ? 'gone' : String(row.status)}), so the result was not recorded`,
       `the provider answered "${outcome.kind}"; check the email's state with \`acrm email get ${begun.id}\` and the person's Sent folder`, { provider_result: outcome.kind }) };
@@ -409,12 +410,12 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
     // Only a still connected account is marked: a disconnect made while this send was in flight stands.
     if (outcome.reauth && getRow(ctx.db, 'email_accounts', begun.account.id)?.status === 'connected') updateRow(ctx, 'email_accounts', begun.account.id, { status: 'needs_reauth' });
     return { ok: false, error: new AcrmError('provider_error', `the provider refused the email: ${outcome.message}`, outcome.reauth
-      ? `nothing was sent. The account needs to be reconnected: run \`acrm account connect ${begun.account.provider}\`, then \`acrm email send ${begun.id}\` again`
-      : `nothing was sent. Fix the cause the message names if you can, then run \`acrm email send ${begun.id}\` again`) };
+      ? `nothing was sent. The account needs to be reconnected: ask the person to run through \`${line('account connect', begun.account.provider)}\` with you, then send again with \`${line('email send', begun.id)}\``
+      : `nothing was sent. Fix the cause the message names if you can, then send again with \`${line('email send', begun.id)}\``) };
   }
   updateRow(ctx, 'emails', begun.id, { status: 'unknown', error: outcome.message });
   return { ok: false, error: new AcrmError('provider_error', `the provider did not confirm the email: ${outcome.message}`,
-    `do not send it again: it may have been delivered. Ask the person to check their Sent folder for "${begun.message.subject.slice(0, 80)}", then run \`acrm email resolve ${begun.id} --outcome sent|failed --reason "<what they found>" --attest-human "<their words>"\``) };
+    `do not send it again: it may have been delivered. Ask the person to check their Sent folder for "${begun.message.subject.slice(0, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
 }
 
 const send: CommandDef = {

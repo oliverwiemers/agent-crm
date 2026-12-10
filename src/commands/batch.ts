@@ -5,6 +5,7 @@ import type { CommandDef, Registry } from '../core/registry.ts';
 import { nearest } from '../core/suggest.ts';
 import type { Role } from '../core/types.ts';
 import { validate } from '../core/validate.ts';
+import { commandLine, line } from '../core/hint.ts';
 
 export const MAX_BATCH_ENTRIES = 1000;
 const LINE_HINT = 'give one JSON object per line, for example {"command":"person add","args":{"name":"Ada"}}';
@@ -21,9 +22,9 @@ function atIndex(e: AcrmError, index: number): AcrmError {
 
 /** Why a known command cannot be an entry, and what to do instead. */
 function notBatchable(def: CommandDef): AcrmError {
-  if (def.sends) return new AcrmError('usage', `"${def.name}" sends email and cannot be part of a batch`, 'send with `acrm email send <id>` (the MCP tool acrm_send_email), one email at a time, after the person has approved it');
+  if (def.sends) return new AcrmError('usage', `"${def.name}" sends email and cannot be part of a batch`, `send with \`${line('email send', '<id>')}\` (the MCP tool acrm_send_email), one email at a time, after the person has approved it`);
   if (def.name === 'batch') return new AcrmError('usage', 'a batch cannot contain a batch', 'put the entries of the inner batch into the outer one');
-  if (def.kind !== 'write') return new AcrmError('usage', `"${def.name}" does not change anything, so it does not belong in a batch`, `run it on its own: \`acrm ${def.name}\``);
+  if (def.kind !== 'write') return new AcrmError('usage', `"${def.name}" does not change anything, so it does not belong in a batch`, `run it on its own: \`${commandLine(def)}\``);
   return new AcrmError('usage', `"${def.name}" cannot be part of a batch`, `run it on its own: \`acrm help ${def.name}\` shows how; a batch takes plain writes such as \`person add\` and \`company upsert\``);
 }
 
@@ -91,7 +92,7 @@ function checkEntry(registry: Registry, role: Role, reason: string | undefined, 
   }
   if (!isBatchable(def)) throw notBatchable(def);
   if (def.role !== 'none' && ROLE_RANK[role] < ROLE_RANK[def.role]) {
-    throw new AcrmError('permission_denied', `"${def.name}" needs the ${def.role} role; you are a ${role}`, 'ask an admin to change the role with `acrm agent update`');
+    throw new AcrmError('permission_denied', `"${def.name}" needs the ${def.role} role; you are a ${role}`, `ask an admin to change the role with \`${line('agent update', '<name> --role <role>')}\` once the person approves`);
   }
   const checked = validate(def.args, entry.args);
   if (!checked.ok) throw validationError(def, checked.errors);

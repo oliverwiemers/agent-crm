@@ -82,7 +82,7 @@ const sendArgs: Schema = {
   type: 'object', additionalProperties: false, required: ['email_id', 'reason'],
   properties: {
     email_id: { type: 'string', minLength: 1, maxLength: 100, description: 'the id (eml_...) of a drafted email' },
-    reason: { type: 'string', minLength: 1, description: 'why this email is being sent' },
+    reason: { type: 'string', description: 'why this email is being sent' },
     approval_code: { type: 'string', description: 'the approval_code from the approval_required answer, after the person has seen the email' },
     attest_human: { type: 'string', description: 'the person\'s own words approving this send' },
     session: { type: 'string', description: 'a label that groups related calls in the log' },
@@ -106,7 +106,7 @@ const toolsFor = (registry: Registry): Tool[] => [
   {
     name: 'acrm_run',
     description: 'Run one CRM command, for example command "person add" with args {"name":"Ada","email":"ada@example.com"}. The answer is an envelope: '
-      + '{ok:true,data,op} or {ok:false,error:{code,message,hint,details}}; on an error follow the hint. Every change is logged under your agent identity and can be undone with "audit revert". '
+      + '{ok:true,data,op} or {ok:false,error:{code,message,hint,details}}; on an error follow the hint. Every change is logged under your agent identity; most can be undone with "audit revert", which answers not_revertible for the rest (sends, for example). '
       + 'Give a reason with writes. Use the "batch" command for many writes as one all-or-nothing operation. Sensitive commands run with acrm_run_sensitive (' + sensitiveList(registry) + ') and emails are sent with acrm_send_email; this tool refuses both. Call acrm_help first.',
     inputSchema: runArgs,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },

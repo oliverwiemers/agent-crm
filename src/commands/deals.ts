@@ -3,6 +3,7 @@ import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { getPolicy } from './policy.ts';
 import { crudCommands, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
+import { line } from '../core/hint.ts';
 
 const DAY_MS = 86_400_000;
 const CLOSED = ['won', 'lost'];
@@ -10,7 +11,7 @@ const CLOSED = ['won', 'lost'];
 function checkStage(ctx: HandlerCtx, stage: unknown): string {
   const stages = getPolicy<string[]>(ctx.db, 'deals.stages');
   if (typeof stage !== 'string' || !stages.includes(stage)) {
-    throw new AcrmError('validation', `"${String(stage).slice(0, 100)}" is not a deal stage`, `use one of: ${stages.join(', ')}; an admin can change them with \`acrm policy set deals.stages\``, { stages });
+    throw new AcrmError('validation', `"${String(stage).slice(0, 100)}" is not a deal stage`, `use one of: ${stages.join(', ')}; with the person's approval an admin can change them with \`${line('policy set', `deals.stages '${JSON.stringify([...stages, '<new stage>'])}'`)}\``, { stages });
   }
   return stage;
 }

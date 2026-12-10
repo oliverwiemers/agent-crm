@@ -199,7 +199,11 @@ test('other malformed command lines are usage errors', async (t) => {
   await usageOf(env, ['t', 'echo', 'one', 'two', '--as', 'tester']);
   await usageOf(env, ['t', 'echo', 'one', '--id', 'two', '--as', 'tester']);
   await usageOf(env, ['t', 'echo', '--as', 'a', '--as', 'b']);
-  await usageOf(env, ['t', 'echo', '--pretty=x']);
+  // The hint names spellings that work: --no-pretty is not one of them.
+  const pretty = await usageOf(env, ['t', 'echo', '--pretty=x']);
+  assert.doesNotMatch(pretty.hint, /--no-pretty/);
+  for (const spelling of pretty.hint.match(/--pretty(?:=\w+)?/g) ?? []) assert.equal((await env.cli(['version', spelling])).code, 0, spelling);
+  assert.match(pretty.hint, /--pretty=false/);
   const bool = await usageOf(env, ['agent', 'update', 'tester', '--disabled', 'true', '--as', 'tester']);
   assert.match(bool.hint, /--no-/);
   await usageOf(env, ['t', 'echo', '--json']);

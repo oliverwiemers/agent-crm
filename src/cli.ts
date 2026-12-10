@@ -40,10 +40,12 @@ function parseJsonObject(text: string, label: string): Record<string, unknown> {
   return value;
 }
 
-function parseBoolean(raw: string, label: string, helpHint: string): boolean {
+/** A boolean flag's value after `=`. A command's own flags also have a --no- form; the global --pretty does not, so its hint names =false. */
+function parseBoolean(raw: string, label: string, helpHint: string, negatable = true): boolean {
   if (raw === 'true') return true;
   if (raw === 'false') return false;
-  throw usage(`${label} takes no value, or true or false after =`, `use ${label} to turn it on and --no-${label.slice(2)} to turn it off; ${helpHint}`);
+  const off = negatable ? `--no-${label.slice(2)}` : `${label}=false (or leave it out)`;
+  throw usage(`${label} takes no value, or true or false after =`, `use ${label} to turn it on and ${off} to turn it off; ${helpHint}`);
 }
 
 /** One argument value from the command line, as the type the schema says. A value that does not fit is a usage error. */
@@ -158,7 +160,7 @@ export function parseArgv(argv: string[], registry: Registry): { def: CommandDef
     if (GLOBAL_FLAGS.includes(flagName)) {
       if (seenGlobals.has(flagName)) throw usage(`--${flagName} was given twice`, helpHint);
       seenGlobals.add(flagName);
-      if (flagName === 'pretty') globals.pretty = inline === undefined ? true : parseBoolean(inline, '--pretty', helpHint);
+      if (flagName === 'pretty') globals.pretty = inline === undefined ? true : parseBoolean(inline, '--pretty', helpHint, false);
       else if (flagName === 'fields') {
         globals.fields = take().split(',').map((f) => f.trim()).filter((f) => f !== '');
         if (globals.fields.length === 0) throw usage('--fields names no field', 'give a comma-separated list such as --fields id,name, or leave --fields out to get every field');

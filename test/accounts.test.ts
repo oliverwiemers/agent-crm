@@ -197,7 +197,7 @@ test('gmail finish: a denied sign-in, a used code and a missing client secret ar
   r.reply(() => ({ status: 401, json: { error: 'invalid_client', error_description: 'Unauthorized' } }));
   e = failure(await r.env.run('account finish', { provider: 'gmail', redirect_url: redirectUrl(pendingGmail(r)) }, ATTEST));
   assert.equal(e.code, 'provider_error');
-  assert.match(e.hint, /--client-secret/);
+  assert.match(e.hint, /client_secret on stdin \(--json -/, 'the secret goes in on stdin, not on the command line');
   assert.match(e.hint, /--credentials-file/);
 
   // A network failure keeps the sign-in so the same URL can be tried again.
@@ -212,12 +212,18 @@ test('gmail finish: a denied sign-in, a used code and a missing client secret ar
 
 test('finish before the person approved returns pending with the next command', async (t) => {
   const r = rig(t);
-  await connectGmail(r, { no_open: true });
+  const started = await connectGmail(r, { no_open: true });
+  // connect's own instructions give the same stdin path for the address
+  assert.match(started.instructions, /\{"redirect_url": "<the address>"\}/);
+  assert.match(started.instructions, /account finish gmail --json - .*< finish\.json/);
+  assert.doesNotMatch(started.instructions, /--redirect-url/);
   const out = await r.env.ok('account finish', { provider: 'gmail', wait_seconds: 3 }, ATTEST);
   assert.equal(out.status, 'pending');
   assert.equal(out.provider, 'gmail');
   assert.match(out.next, /^acrm account finish gmail /);
-  assert.match(out.instructions, /--redirect-url/, 'the headless path is named');
+  assert.match(out.instructions, /\{"redirect_url": "<the address>"\}/, 'the headless path is named, with the JSON shape');
+  assert.match(out.instructions, /account finish gmail --json - .*< finish\.json/, 'the address goes in on stdin');
+  assert.doesNotMatch(out.instructions, /--redirect-url/, 'never on the command line');
   assert.equal(r.sleeps.reduce((a, b) => a + b, 0), 3000, 'waited the asked time on the fake clock');
   assert.equal(r.f.calls.length, 0);
 
@@ -534,7 +540,7 @@ test('gmail: Google\'s "client_secret is missing" (invalid_request) gets the cli
   const e = failure(await r.env.run('account finish', { provider: 'gmail', redirect_url: redirectUrl(pendingGmail(r)) }, ATTEST));
   assert.equal(e.code, 'provider_error');
   assert.match(e.hint, /--credentials-file/);
-  assert.match(e.hint, /--client-secret/);
+  assert.match(e.hint, /client_secret on stdin \(--json -/, 'the secret goes in on stdin, not on the command line');
 });
 
 test('account connect and finish refuse --idempotency-key with usage, before anything is stored', async (t) => {

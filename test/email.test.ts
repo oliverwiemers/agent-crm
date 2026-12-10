@@ -213,7 +213,7 @@ test('I9: suppressed recipient, do_not_email person, too many recipients, and da
     return e.details as { reason: string };
   };
 
-  await r.env.ok('suppression add', { address: 'Bounced@x.test', reason: 'hard bounce' });
+  await r.env.ok('suppression add', { address: 'Bounced@x.test' }, { reason: 'hard bounce' });
   for (const field of ['to', 'cc', 'bcc']) {
     const d = await draft(r, { [field]: ['bounced@x.test'] });
     assert.deepEqual(await blockedWith(d.id), { reason: 'suppressed', addresses: ['bounced@x.test'] });
@@ -321,6 +321,19 @@ test('definite failure: status failed, error stored, send again works and increm
   assert.equal(r.mail.calls.length, 2);
   assert.equal(r.mail.calls[1]!.text, 'fixed text');
   assert.equal(rows(r.env, 'SELECT COUNT(*) AS n FROM activities')[0].n, 1);
+});
+
+test('reverting the op that recorded a failed send says it recorded the outcome of a send and cannot be undone, not that it changed nothing', async (t) => {
+  const r = await rig(t, { script: [{ kind: 'failed', message: 'recipient rejected', reauth: false }] });
+  const d = await draft(r);
+  failure(await send(r, d.id));
+  const ended = rows(r.env, "SELECT id FROM audit_op WHERE command = 'email send' AND ok = 0")[0].id as string;
+  assert.ok(rows(r.env, 'SELECT COUNT(*) AS n FROM audit_change WHERE op_id = ?', ended)[0].n > 0, 'the failed op recorded the outcome');
+  const e = failure(await r.env.run('audit revert', { op: ended }, { reason: 'undo' }));
+  assert.equal(e.code, 'not_revertible');
+  assert.doesNotMatch(e.message, /changed nothing/);
+  assert.match(e.message, /recorded the outcome/);
+  assert.match(e.message, /cannot be undone/);
 });
 
 test('reauth failure marks the account needs_reauth', async (t) => {
@@ -551,10 +564,14 @@ test('get and list present addresses as arrays and the effective status; list pa
 
 test('suppression add is idempotent and lower-cases; list shows entries; remove needs attestation and a reason', async (t) => {
   const r = await rig(t);
-  const first = await r.env.ok('suppression add', { address: 'Gone@X.test', reason: 'unsubscribed' });
+  // The reason the agent gives (--reason, the operation's reason) is the entry's own reason, so the list says why each address is on it.
+  const first = await r.env.ok('suppression add', { address: 'Gone@X.test' }, { reason: 'unsubscribed' });
   assert.equal(first.address, 'gone@x.test');
   assert.equal(first.reason, 'unsubscribed');
-  const again = await r.env.ok('suppression add', { address: 'gone@x.test', reason: 'a different reason' });
+  const cli = await r.env.cli(['suppression', 'add', 'bounce@x.test', '--reason', 'hard bounce', '--as', 'tester']);
+  assert.equal(JSON.parse(cli.stdout).data.reason, 'hard bounce');
+  await r.env.ok('suppression remove', { address: 'bounce@x.test' }, ATTEST);
+  const again = await r.env.ok('suppression add', { address: 'gone@x.test' }, { reason: 'a different reason' });
   assert.deepEqual(again, first, 'the existing entry comes back unchanged');
   assert.equal(failure(await r.env.run('suppression add', { address: 'Ada <a@x.test>' })).code, 'validation');
   assert.equal(failure(await r.env.run('suppression add', { address: 'a@x.test\nBcc: b@x.test' })).code, 'validation');

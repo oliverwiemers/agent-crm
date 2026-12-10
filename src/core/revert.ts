@@ -1,5 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
+import { line } from './hint.ts';
 import { canonicalJson } from './json.ts';
 import { deleteRow, insertImage, updateImage } from './replay.ts';
 
@@ -14,12 +15,17 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
   const op = db.prepare('SELECT command, ok, schema_version FROM audit_op WHERE id = ?').get(opId) as { command: string; ok: number; schema_version: number } | undefined;
   if (op === undefined) throw new AcrmError('not_found', `no operation ${opId}`, 'list operations with `acrm audit log`');
   const changes = db.prepare('SELECT tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[];
+  if (op.ok !== 1 && changes.length > 0) {
+    // A failed final stage of a staged command (a send the provider refused) still recorded what happened.
+    throw new AcrmError('not_revertible', `operation ${opId} recorded the outcome of a failed "${op.command}", and that record cannot be undone`,
+      'what happened outside stays as it happened; if the record is wrong, correct it with the command that owns it');
+  }
   if (op.ok !== 1) throw new AcrmError('not_revertible', `operation ${opId} failed, so it changed nothing`, 'only successful operations can be reverted');
   if (changes.length === 0) throw new AcrmError('not_revertible', `operation ${opId} changed no rows`, 'there is nothing to revert');
   const suppressed = changes.find((c) => c.tbl === 'suppressions' && c.kind === 'insert');
   if (suppressed) {
     throw new AcrmError('not_revertible', `operation ${opId} put ${suppressed.row_id} on the never-email list, so it cannot be reverted`,
-      `this operation put ${suppressed.row_id} on the never-email list; lifting it takes \`acrm suppression remove ${suppressed.row_id}\` with the person's approval (--reason and --attest-human)`);
+      `this operation put ${suppressed.row_id} on the never-email list; lifting it takes \`${line('suppression remove', suppressed.row_id)}\` with the person's approval`);
   }
   if (!opts.revertible(op.command)) throw new AcrmError('not_revertible', `${op.command} cannot be reverted`, 'operations with outside effects, such as email sends, stay as they happened');
   if (op.schema_version !== opts.schemaVersion) {
@@ -54,6 +60,15 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
     db.exec('ROLLBACK TO acrm_revert');
     db.exec('RELEASE acrm_revert');
     if (current !== undefined && e instanceof Error && /constraint/i.test(e.message)) {
+      const unique = /UNIQUE constraint failed: (.+)$/.exec(e.message);
+      if (unique && current.before !== null) {
+        // The row being put back holds a value that a later row has taken: name the value, so the agent can find that row.
+        const image = JSON.parse(current.before) as Image;
+        const taken = Object.fromEntries(unique[1]!.split(', ').map((qualified) => qualified.slice(qualified.indexOf('.') + 1)).map((col) => [col, image[col] ?? null]));
+        const shown = Object.entries(taken).map(([col, value]) => `${col} ${JSON.stringify(value)}`).join(' and ');
+        throw new AcrmError('conflict', `cannot revert ${opId}: ${current.tbl} ${current.row_id} would need ${shown}, which another ${current.tbl} row now has`,
+          `another row in ${current.tbl} took ${shown} after this operation; change that value on the other row (or remove the row), then revert again`, { rows: [{ tbl: current.tbl, row_id: current.row_id }], taken });
+      }
       throw new AcrmError('conflict', `cannot revert ${opId}: ${current.tbl} ${current.row_id} is blocked by a later row (${e.message})`,
         'remove or re-point the records that reference this row, or revert the later operation that added them first', { rows: [{ tbl: current.tbl, row_id: current.row_id }] });
     }

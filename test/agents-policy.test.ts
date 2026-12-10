@@ -3,6 +3,8 @@ import assert from 'node:assert/strict';
 import { openDb } from '../src/core/db.ts';
 import { POLICY_KEYS, getPolicy } from '../src/commands/policy.ts';
 import type { Envelope } from '../src/core/types.ts';
+import { parseArgv } from '../src/cli.ts';
+import { buildRegistry } from '../src/commands/index.ts';
 import { makeEnv, withOp } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
 
@@ -239,7 +241,6 @@ test('agent register help is short and runnable, and a bad role gets a hint that
   const def = env.registry.get('agent register')!;
   assert.ok(def.summary.length <= 60, def.summary);
   assert.match(def.args.properties!.role!.description!, /agent update <name> --role admin/);
-  for (const d of env.registry.list().filter((c) => /^(agent|audit) /.test(c.name))) for (const example of d.examples ?? []) assert.doesNotMatch(example, /\s\(.*\)\s*$/, `${d.name}: an example must be a command line that runs, with no trailing note: ${example}`);
   for (const role of ['root', 5, 'admin']) {
     const refused = failure(await env.run('agent register', { name: 'zed', kind: 'x', role }));
     assert.equal(refused.code, 'validation', String(role));
@@ -248,4 +249,37 @@ test('agent register help is short and runnable, and a bad role gets a hint that
     assert.match(refused.hint, /acrm help agent register/, String(role));
   }
   assert.equal(raw(env, "SELECT * FROM agents WHERE name = 'zed'").length, 0);
+});
+
+/** Splits a command line as a POSIX shell would for these examples: quotes, and a redirect from a file at the end. */
+function shellWords(line: string): { words: string[]; stdinFrom: string | null } {
+  const words: string[] = [];
+  let stdinFrom: string | null = null;
+  const re = /\s*(?:'([^']*)'|"((?:[^"\\]|\\.)*)"|(<)\s+(\S+)|(\S+))/gy;
+  let m: RegExpExecArray | null;
+  while ((m = re.exec(line)) !== null && m[0] !== '') {
+    if (m[3] !== undefined) { stdinFrom = m[4]!; continue; }
+    words.push(m[1] ?? m[2]?.replace(/\\(.)/g, '$1') ?? m[5]!);
+  }
+  return { words, stdinFrom };
+}
+
+test('every example of every command is a command line that runs: no trailing note, and the CLI parses it', () => {
+  const registry = buildRegistry();
+  let count = 0;
+  for (const def of registry.list()) {
+    for (const example of def.examples ?? []) {
+      count += 1;
+      assert.doesNotMatch(example, /\s\(.*\)\s*$/, `${def.name}: no trailing note: ${example}`);
+      // `echo '<json>' | acrm ...` feeds stdin from a pipe: the command line is what follows the pipe.
+      const piped = example.indexOf(' | acrm ');
+      const { words, stdinFrom } = shellWords(piped >= 0 ? example.slice(piped + 3) : example);
+      assert.equal(words[0], 'acrm', example);
+      let parsed: ReturnType<typeof parseArgv>;
+      // A whole-word placeholder (<seq>, <code>) stands for a value the agent fills in; 1 fits every type a placeholder stands for here.
+      try { parsed = parseArgv(words.slice(1).map((w) => (/^<[^<>]+>$/.test(w) ? '1' : w)), registry); } catch (e) { assert.fail(`${def.name}: the CLI refuses its example ${example}: ${(e as Error).message}`); }
+      if (stdinFrom !== null) assert.equal(parsed.stdinJson, true, `an example that reads a file on stdin passes --json -: ${example}`);
+    }
+  }
+  assert.ok(count > 60, `${count} examples`);
 });

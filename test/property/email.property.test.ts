@@ -96,7 +96,7 @@ const crashStep = fc.record({ i: nat, s: nat, b: nat }).map((r): Step => (m) => 
 });
 const advanceStep = fc.constantFrom(130_000, 130_000, 25 * 3_600_000).map((ms): Step => () => ({ command: 'test.advance', args: { ms } }));
 const reconnectStep = fc.constant<Step>(() => ({ command: 'test.reconnect', args: {} }));
-const suppressAddStep = nat.map((n): Step => () => ({ command: 'suppression add', args: { address: at([...CLEAN, ...PEOPLE], n), reason: 'property test' } }));
+const suppressAddStep = nat.map((n): Step => () => ({ command: 'suppression add', args: { address: at([...CLEAN, ...PEOPLE], n) }, globals: { reason: 'property test' } }));
 const suppressRemoveStep = fc.record({ i: nat, n: nat }).map((r): Step => (m) => (m.suppressed.length === 0
   ? { command: 'suppression add', args: { address: at(CLEAN, r.n) } }
   : { command: 'suppression remove', args: { address: at(m.suppressed, r.i) }, globals: { reason: REASON, ...(r.n % 4 === 0 ? {} : ATTESTED) } }));
@@ -278,7 +278,7 @@ async function runSequence(seq: Sequence): Promise<Outcome> {
     await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'setup', attestHuman: 'setup' });
     for (const email of PEOPLE) await env.ok('person add', { name: email.slice(0, 2), email });
     await env.ok('person add', { name: 'Dee', email: DNE, do_not_email: true });
-    await env.ok('suppression add', { address: SUPPRESSED, reason: 'seed' });
+    await env.ok('suppression add', { address: SUPPRESSED }, { reason: 'seed' });
 
     const codes = new Map<string, string>();
     const stale = new Map<string, string>();

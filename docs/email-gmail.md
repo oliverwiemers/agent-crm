@@ -152,7 +152,7 @@ Use this when you run on a server, in a container, or the person is at a differe
 - Google shows `client_user_mismatch` or says the app cannot be used by this account (Personal mode): the person signed in with a different Google Account than the one that created the project. Sign in with the creating account, or use part B in a new project.
 - Google shows `redirect_uri_mismatch`: the client's type is not "Desktop app". Create a new client of that type.
 - Google shows "Access blocked" or "has not completed the Google verification process" and offers no way to continue: the app is External and still in "Testing" and the person is not a listed test user. Publish it (part B step 9) rather than adding test users, because Testing ends the authorization after seven days.
-- `provider_error` with status `expired` or `denied`: the ten minutes ran out, or the person clicked "Cancel". Run `account connect` again.
+- `provider_error` where `error.details.status` is `expired` or `denied`: the ten minutes ran out, or the person clicked "Cancel". Run `account connect` again.
 - Later, `account list` shows the account with status `needs_reauth`, or an email fails with `not_connected`: Google stopped honouring the stored sign-in. Google ends it when the person removes the app's access, when the app is in Testing for seven days, when it has not been used for six months, when the Google password changes while Gmail permissions are granted, or when a Workspace administrator restricts the app. Run `account connect gmail` again with the same file.
 - Anything else: run `~/.agent-crm/app/bin/acrm doctor` and read `fix` on the failing item.
 

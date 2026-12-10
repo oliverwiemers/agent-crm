@@ -152,7 +152,10 @@ test('conflict when reverting a delete whose unique value was taken by another r
     const hash = stateHash(s.db);
     const changes = (s.db.raw.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n;
     assert.throws(() => revert(s.rt, s.db, del), (e: unknown) =>
-      e instanceof AcrmError && e.code === 'conflict' && e.hint.length > 0 && JSON.stringify(e.details).includes('per_1'));
+      e instanceof AcrmError && e.code === 'conflict' && JSON.stringify(e.details).includes('per_1')
+      // The hint names the value that is taken and where, not references that do not exist.
+      && /people/.test(e.hint) && /email/.test(e.hint) && e.hint.includes('a@x.test') && !/re-point|reference/.test(e.hint)
+      && (e.details as { taken?: unknown }).taken !== undefined);
     assert.equal(stateHash(s.db), hash);
     assert.equal((s.db.raw.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n, changes);
   } finally { s.done(); }

@@ -4,7 +4,7 @@ import { openDb } from './db.ts';
 import type { Db } from './db.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
-import { SETUP_LINE } from './hint.ts';
+import { line, SETUP_LINE } from './hint.ts';
 import { canonicalJson, sha256Hex } from './json.ts';
 import { unknownCommand } from './suggest.ts';
 import { ROLE_RANK } from './registry.ts';
@@ -230,7 +230,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (!def.bootstrap && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
     actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send };
-    if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, 'ask an admin to run `acrm agent update` to enable it');
+    if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, `ask an admin to enable it with \`${line('agent update', `${row.name} --no-disabled`)}\` once the person approves`);
 
     identified = true;
     if (globals.reason !== undefined && globals.reason.length > MAX_REASON_CHARS) throw new AcrmError('validation', `reason is longer than ${MAX_REASON_CHARS} characters`, `shorten --reason to at most ${MAX_REASON_CHARS} characters`);
@@ -241,7 +241,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       if (text !== undefined && !isWellFormed(text)) throw new AcrmError('validation', `${flag} is not well-formed Unicode text (it holds a lone surrogate)`, `send --${flag} as valid Unicode text`);
     }
     if (!def.bootstrap && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
-      throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, 'ask an admin to change the role with `acrm agent update`');
+      throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, `ask an admin to change the role with \`${line('agent update', `${actor.name} --role ${def.role}`)}\` once the person approves`);
     }
 
     const checked = validate(def.args, inv.args);

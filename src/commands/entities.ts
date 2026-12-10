@@ -4,6 +4,7 @@ import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
 import { addressForm } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
+import { line } from '../core/hint.ts';
 
 type Row = Record<string, unknown>;
 
@@ -146,7 +147,7 @@ export function deleteRow(ctx: HandlerCtx, table: string, id: string, force: boo
   requireRow(ctx.db, table, id);
   const refs = referencesTo(ctx.db, table, id);
   if (refs.length > 0 && !force) {
-    throw new AcrmError('conflict', `${refs.length} record(s) still point at ${id}`, `delete or re-point them first, or run \`acrm ${groupOf(table)} delete ${id} --force\` to clear the links (one \`acrm audit revert\` undoes it)`, { references: refs.slice(0, MAX_LISTED_REFERENCES), count: refs.length });
+    throw new AcrmError('conflict', `${refs.length} record(s) still point at ${id}`, `delete or re-point them first, or run \`acrm ${groupOf(table)} delete ${id} --force\` to clear the links; an admin can undo that with \`${line('audit revert', '<the op id of the delete>')}\``, { references: refs.slice(0, MAX_LISTED_REFERENCES), count: refs.length, truncated: refs.length > MAX_LISTED_REFERENCES });
   }
   const deleted: string[] = [id];
   const unlinked: string[] = [];

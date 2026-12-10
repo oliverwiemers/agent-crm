@@ -8,6 +8,7 @@ import { diffAudited, replayInto } from '../core/replay.ts';
 import { revertOp } from '../core/revert.ts';
 import type { Schema } from '../core/validate.ts';
 import { validate } from '../core/validate.ts';
+import { commandLine } from '../core/hint.ts';
 
 type Row = Record<string, any>;
 
@@ -191,7 +192,7 @@ const verify: CommandDef = {
       anchor_hash: { type: 'string', minLength: 1, maxLength: 200, description: 'the hash from the same `audit head`; give it with anchor_seq' },
     },
   },
-  examples: ['acrm audit verify --as me', 'acrm audit verify --anchor-seq 120 --anchor-hash <hash from audit head> --as me'],
+  examples: ['acrm audit verify --as me', 'acrm audit verify --anchor-seq 120 --anchor-hash <hash> --as me'],
   handler(ctx, args) {
     if ((args.anchor_seq === undefined) !== (args.anchor_hash === undefined)) {
       throw new AcrmError('validation', 'anchor_seq and anchor_hash go together', 'give both anchor_seq and anchor_hash, the seq and the hash that `acrm audit head` printed, or neither');
@@ -251,7 +252,7 @@ const revert: CommandDef = {
     if (target?.ok === 1 && def !== undefined && (def.sensitive || def.revertible === false)) {
       throw new AcrmError('not_revertible', `${def.name} cannot be reverted`,
         def.sensitive
-          ? `${def.name} needed a human attestation, and a revert would bypass it; make the opposite change with the original command, \`acrm ${def.name}\`, with the person's approval (--attest-human)`
+          ? `${def.name} needed a human attestation, and a revert would bypass it; make the opposite change with the original command, \`${commandLine(def, '...')}\`, with the person's approval`
           : def.notRevertibleHint ?? `operations of ${def.name} stay as they happened; make the opposite change with a new command`);
     }
     const { reverted, rows } = revertOp(ctx.db, args.op, {

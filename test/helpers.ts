@@ -6,6 +6,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { main } from '../src/cli.ts';
 import { buildRegistry } from '../src/commands/index.ts';
 import { appendOp } from '../src/core/audit.ts';
+import { ungatedLines } from './hint-lines.ts';
 import type { OpInput } from '../src/core/audit.ts';
 import type { Clock } from '../src/core/clock.ts';
 import { openDb } from '../src/core/db.ts';
@@ -91,9 +92,16 @@ export function makeEnv(opts: { setup?: boolean; overrides?: Partial<Deps>; env?
       .then((env) => { if (!env.ok) throw new Error(`makeEnv setup failed: ${JSON.stringify(env)}`); });
   ready.catch(() => {});
 
+  // Every answer a test gets through run, ok or cli is read for command lines that name a sensitive command or a send without its flags.
+  const gated = (answer: unknown, label: string): void => {
+    const problems = ungatedLines(answer, registry.list());
+    assert.deepEqual(problems, [], `${label}: a hint names a gated command without its flags`);
+  };
   const run = async (command: string, args: Record<string, unknown> = {}, globals: Globals = {}): Promise<Envelope> => {
     await ready;
-    return execute(rt, registry, { command, args, globals: { as: 'tester', ...globals }, interface: 'cli' });
+    const answer = await execute(rt, registry, { command, args, globals: { as: 'tester', ...globals }, interface: 'cli' });
+    gated(answer, command);
+    return answer;
   };
   return {
     rt, home: rt.paths.home, clock, registry, run,
@@ -107,6 +115,7 @@ export function makeEnv(opts: { setup?: boolean; overrides?: Partial<Deps>; env?
       let stdout = '';
       let stderr = '';
       const code = await main(argv, rt, { stdout: (s) => { stdout += s; }, stderr: (s) => { stderr += s; }, readStdin: async () => stdin }, registry);
+      try { gated(JSON.parse(stdout), argv.join(' ')); } catch (e) { if (!(e instanceof SyntaxError)) throw e; }
       return { code, stdout, stderr };
     },
     openRaw: () => openDb(rt),
@@ -237,6 +246,9 @@ export function mcpSession(env: TestEnv): McpSession {
       await waitForLines(before + 1);
       const reply = JSON.parse(out[before]!);
       assert.equal(reply.id, id);
+      // The tool answers are envelopes inside content text; they and the server's instructions are read for ungated command lines.
+      const shown = { ...reply, result: { ...reply.result, content: (reply.result?.content ?? []).map((c: { text?: string }) => { try { return JSON.parse(c.text ?? ''); } catch { return c; } }) } };
+      assert.deepEqual(ungatedLines(shown, env.registry.list()), [], `MCP ${method}: a hint names a gated command without its flags`);
       return reply;
     },
     async end() { closed = true; wakeAll(); await finished; },

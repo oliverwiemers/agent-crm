@@ -1,5 +1,6 @@
 import { AcrmError } from './errors.ts';
 import type { Registry } from './registry.ts';
+import { line } from './hint.ts';
 
 /** Levenshtein distance between two strings. */
 export function editDistance(a: string, b: string): number {
@@ -39,16 +40,16 @@ const clip = (text: string): string => (text.length > 60 ? `${text.slice(0, 60)}
 function commandHint(registry: Registry, first: string, second: string | undefined): string {
   const names = registry.list().map((d) => d.name);
   const groups = [...new Set(names.filter((n) => n.includes(' ')).map((n) => n.split(' ')[0]!))];
-  const verbsOf = (group: string): string => `\`${group}\` needs a verb: ${names.filter((n) => n.startsWith(`${group} `)).map((n) => `acrm ${n}`).join(', ')}`;
+  const verbsOf = (group: string): string => `\`${group}\` needs a verb: ${names.filter((n) => n.startsWith(`${group} `)).map((n) => line(n)).join(', ')}`;
   const general = 'run `acrm help` to list the commands';
   if (second !== undefined && !second.startsWith('-')) {
     const full = nearest(`${first} ${second}`, names);
-    if (full) return `did you mean \`acrm ${full}\`? ${general}`;
+    if (full) return `did you mean \`${line(full)}\`? ${general}`;
   }
   if (groups.includes(first)) return `${verbsOf(first)}; ${general}`;
   const close = nearest(first, [...names, ...groups]);
   if (close === null) return general;
-  return groups.includes(close) && !names.includes(close) ? `did you mean \`${close}\`? ${verbsOf(close)}; ${general}` : `did you mean \`acrm ${close}\`? ${general}`;
+  return groups.includes(close) && !names.includes(close) ? `did you mean \`${close}\`? ${verbsOf(close)}; ${general}` : `did you mean \`${line(close)}\`? ${general}`;
 }
 
 /**

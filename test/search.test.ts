@@ -11,20 +11,27 @@ const failure = (e: Envelope) => {
 };
 const ids = (data: { items: { id: string }[] }): string[] => data.items.map((i) => i.id);
 
-/** Inserts an emails row directly: the email commands do not exist yet. */
-function insertEmail(env: TestEnv, id: string, over: Record<string, unknown> = {}): void {
-  const row: Record<string, unknown> = {
-    id, to_addrs: '["x@example.com"]', subject: 'Hello', body_text: 'Body', status: 'draft',
-    created_at: env.clock.now(), updated_at: env.clock.now(), ...over,
-  };
+/** Inserts rows directly, in one logged operation: quicker than one command per row when a test needs many. */
+function insertRows(env: TestEnv, table: string, rows: Record<string, unknown>[]): void {
   const db = env.openRaw();
   try {
     withOp(env.rt, db, () => {
-      const cols = Object.keys(row);
-      db.raw.prepare(`INSERT INTO emails(${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...(cols.map((c) => row[c]) as never[]));
+      for (const over of rows) {
+        const row: Record<string, unknown> = { created_at: env.clock.now(), updated_at: env.clock.now(), ...over };
+        const cols = Object.keys(row);
+        db.raw.prepare(`INSERT INTO ${table}(${cols.join(',')}) VALUES (${cols.map(() => '?').join(',')})`).run(...(cols.map((c) => row[c]) as never[]));
+      }
     });
   } finally { db.close(); }
 }
+
+/** Inserts an emails row directly. */
+function insertEmail(env: TestEnv, id: string, over: Record<string, unknown> = {}): void {
+  insertRows(env, 'emails', [{ id, to_addrs: '["x@example.com"]', subject: 'Hello', body_text: 'Body', status: 'draft', ...over }]);
+}
+
+const many = (n: number, make: (i: number) => Record<string, unknown>): Record<string, unknown>[] => Array.from({ length: n }, (_, i) => make(i));
+const pad = (i: number): string => String(i).padStart(3, '0');
 
 test('search finds a person by name, a company by domain, a deal by title, an activity by body', async (t) => {
   const env = makeEnv();
@@ -158,13 +165,13 @@ test('context for a person includes company, deals, activities newest first, ope
   const ctx = await env.ok('context', { id: p.id });
   assert.equal(ctx.record.id, p.id);
   assert.equal(ctx.company.id, c.id);
-  assert.deepEqual(ctx.people, []);
-  assert.deepEqual(ctx.deals.map((x: any) => x.id), [d.id]);
-  assert.deepEqual(ctx.activities.map((x: any) => x.id), [second.id, first.id]);
-  assert.deepEqual(ctx.emails.map((x: any) => x.id), ['eml_new', 'eml_old']);
-  assert.deepEqual(ctx.tasks.map((x: any) => x.id), [open.id]);
-  assert.ok(!ctx.tasks.some((x: any) => x.id === cancelled.id));
-  assert.equal('body_html' in ctx.emails[0], false);
+  assert.deepEqual(ctx.people, { items: [], total: 0, truncated: false });
+  assert.deepEqual(ctx.deals.items.map((x: any) => x.id), [d.id]);
+  assert.deepEqual(ctx.activities.items.map((x: any) => x.id), [second.id, first.id]);
+  assert.deepEqual(ctx.emails.items.map((x: any) => x.id), ['eml_new', 'eml_old']);
+  assert.deepEqual(ctx.tasks.items.map((x: any) => x.id), [open.id]);
+  assert.ok(!ctx.tasks.items.some((x: any) => x.id === cancelled.id));
+  assert.equal('body_html' in ctx.emails.items[0], false);
 });
 
 test('context for a company lists its people; for a deal its company and person; caps activities at 20 and emails at 10', async (t) => {
@@ -180,15 +187,15 @@ test('context for a company lists its people; for a deal its company and person;
   for (let i = 0; i < 12; i++) insertEmail(env, `eml_${String(i).padStart(2, '0')}`, { deal_id: d.id, created_at: new Date(Date.parse('2026-02-01T00:00:00Z') + i * 1000).toISOString() });
   const company = await env.ok('context', { id: c.id });
   assert.equal(company.company, null);
-  assert.deepEqual(company.people.map((x: any) => x.id), [p.id]);
-  assert.deepEqual(company.deals.map((x: any) => x.id), [d.id]);
+  assert.deepEqual(company.people.items.map((x: any) => x.id), [p.id]);
+  assert.deepEqual(company.deals.items.map((x: any) => x.id), [d.id]);
   const deal = await env.ok('context', { id: d.id });
   assert.equal(deal.company.id, c.id);
-  assert.deepEqual(deal.people.map((x: any) => x.id), [p.id]);
-  assert.equal(deal.activities.length, 20);
-  assert.equal(deal.activities[0].body, 'n24');
-  assert.equal(deal.emails.length, 10);
-  assert.equal(deal.emails[0].id, 'eml_11');
+  assert.deepEqual(deal.people.items.map((x: any) => x.id), [p.id]);
+  assert.equal(deal.activities.items.length, 20);
+  assert.equal(deal.activities.items[0].body, 'n24');
+  assert.equal(deal.emails.items.length, 10);
+  assert.equal(deal.emails.items[0].id, 'eml_11');
 });
 
 test('context: missing id is not_found, an id of an unsupported kind is validation', async (t) => {
@@ -233,20 +240,20 @@ test('brief: overdue vs due today by the fake clock; stale deals; by_stage total
   const b1 = await env.ok('brief');
   assert.deepEqual(b1.emails, { draft: 2, failed: 1, unknown: 1 });
   assert.deepEqual(b1.deals.by_stage, [
-    { stage: 'lead', count: 2, total: 150 },
-    { stage: 'proposal', count: 1, total: 25.5 },
-    { stage: 'won', count: 1, total: 7 },
+    { stage: 'lead', currency: 'USD', count: 2, total: 150 },
+    { stage: 'proposal', currency: 'USD', count: 1, total: 25.5 },
+    { stage: 'won', currency: 'USD', count: 1, total: 7 },
   ]);
-  assert.deepEqual(b1.deals.stale.map((d: any) => d.id), [stale.id]);
-  assert.deepEqual(b1.tasks.due_today, []);
-  assert.equal(b1.tasks.overdue.length, 4);
-  assert.deepEqual(Object.keys(b1.tasks.overdue[0]).sort(), ['assigned_agent', 'company_id', 'deal_id', 'due_at', 'id', 'person_id', 'title']);
+  assert.deepEqual(b1.deals.stale.items.map((d: any) => d.id), [stale.id]);
+  assert.deepEqual(b1.tasks.due_today, { items: [], total: 0, truncated: false });
+  assert.equal(b1.tasks.overdue.items.length, 4);
+  assert.deepEqual(Object.keys(b1.tasks.overdue.items[0]).sort(), ['assigned_agent', 'company_id', 'deal_id', 'due_at', 'id', 'person_id', 'title']);
 
   env.clock.set('2026-03-10T12:00:00.000Z');
   const b2 = await env.ok('brief');
-  assert.deepEqual(b2.tasks.overdue.map((x: any) => x.id), [earlier.id, overdue.id]);
-  assert.deepEqual(b2.tasks.due_today.map((x: any) => x.id), [today.id]);
-  assert.deepEqual(b2.deals.stale, []);
+  assert.deepEqual(b2.tasks.overdue.items.map((x: any) => x.id), [earlier.id, overdue.id]);
+  assert.deepEqual(b2.tasks.due_today.items.map((x: any) => x.id), [today.id]);
+  assert.deepEqual(b2.deals.stale, { items: [], total: 0, truncated: false });
   assert.ok(b2.agents_last_24h.some((a: any) => a.agent === 'tester' && a.writes > 0 && a.failures === 0));
 });
 
@@ -263,4 +270,84 @@ test('brief: agents_last_24h counts writes and failures per agent inside the win
   env.clock.advance(25 * 3_600_000);
   const later = await env.ok('brief');
   assert.equal(later.agents_last_24h.find((a: any) => a.agent === 'wendy'), undefined);
+});
+
+test('brief: by_stage is per stage and currency, never adding one currency to another; ordered by stage, then currency', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('deal add', { title: 'usd', amount: 100, currency: 'USD', stage: 'proposal' });
+  await env.ok('deal add', { title: 'jpy', amount: 100, currency: 'JPY', stage: 'proposal' });
+  await env.ok('deal add', { title: 'eur', amount: 5, currency: 'EUR', stage: 'proposal' });
+  await env.ok('deal add', { title: 'eur two', amount: 2.5, currency: 'EUR', stage: 'proposal' });
+  await env.ok('deal add', { title: 'no amount', stage: 'lead' });
+  const b = await env.ok('brief');
+  assert.deepEqual(b.deals.by_stage, [
+    { stage: 'lead', currency: 'USD', count: 1, total: 0 },
+    { stage: 'proposal', currency: 'EUR', count: 2, total: 7.5 },
+    { stage: 'proposal', currency: 'JPY', count: 1, total: 100 },
+    { stage: 'proposal', currency: 'USD', count: 1, total: 100 },
+  ]);
+});
+
+test('search at its cap + 1: total counts every match and truncated says items were left out', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  insertRows(env, 'people', many(21, (i) => ({ id: `per_${pad(i)}`, name: `Capped ${pad(i)}` })));
+  const cut = await env.ok('search', { query: 'capped' });
+  assert.equal(cut.items.length, 20);
+  assert.equal(cut.total, 21);
+  assert.equal(cut.truncated, true);
+  const small = await env.ok('search', { query: 'capped', limit: 3 });
+  assert.deepEqual([small.items.length, small.total, small.truncated], [3, 21, true]);
+  const all = await env.ok('search', { query: 'capped', limit: 21 });
+  assert.deepEqual([all.items.length, all.total, all.truncated], [21, 21, false]);
+  const none = await env.ok('search', { query: 'nobody' });
+  assert.deepEqual([none.items, none.total, none.truncated], [[], 0, false]);
+});
+
+test('search with more than 20 words is refused naming the limit; no word is dropped', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('person add', { name: 'w1 w2 w3 w4 w5 w6 w7 w8 w9 w10 w11 w12 w13 w14 w15 w16 w17 w18 w19 w20' });
+  const twenty = Array.from({ length: 20 }, (_, i) => `w${i + 1}`).join(' ');
+  assert.equal((await env.ok('search', { query: twenty })).items.length, 1);
+  const e = failure(await env.run('search', { query: `${twenty} nomatch` }));
+  assert.equal(e.code, 'validation');
+  assert.match(e.message, /21 words/);
+  assert.match(e.message, /20/);
+});
+
+test('context at each cap + 1: every list carries total and truncated', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  insertRows(env, 'companies', [{ id: 'com_big', name: 'Big' }]);
+  insertRows(env, 'people', many(51, (i) => ({ id: `per_${pad(i)}`, name: `P${i}`, company_id: 'com_big' })));
+  insertRows(env, 'deals', many(51, (i) => ({ id: `deal_${pad(i)}`, title: `D${i}`, stage: 'lead', company_id: 'com_big' })));
+  insertRows(env, 'activities', many(21, (i) => ({ id: `act_${pad(i)}`, kind: 'note', body: `A${i}`, occurred_at: env.clock.now(), company_id: 'com_big' })));
+  insertRows(env, 'tasks', many(51, (i) => ({ id: `task_${pad(i)}`, title: `T${i}`, company_id: 'com_big' })));
+  for (let i = 0; i < 11; i++) insertEmail(env, `eml_${pad(i)}`, { company_id: 'com_big' });
+  const c = await env.ok('context', { id: 'com_big' });
+  const shape = (l: any) => [l.items.length, l.total, l.truncated];
+  assert.deepEqual(shape(c.people), [50, 51, true]);
+  assert.deepEqual(shape(c.deals), [50, 51, true]);
+  assert.deepEqual(shape(c.activities), [20, 21, true]);
+  assert.deepEqual(shape(c.emails), [10, 11, true]);
+  assert.deepEqual(shape(c.tasks), [50, 51, true]);
+  const d = await env.ok('context', { id: 'deal_000' });
+  assert.deepEqual(d.deals, { items: [], total: 0, truncated: false });
+  assert.deepEqual(shape(d.activities), [0, 0, false]);
+});
+
+test('brief at each cap + 1: overdue, due today and stale deals carry total and truncated', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  env.clock.set('2026-03-10T12:00:00.000Z');
+  insertRows(env, 'tasks', many(51, (i) => ({ id: `task_o${pad(i)}`, title: `late ${i}`, due_at: '2026-03-09T00:00:00.000Z' })));
+  insertRows(env, 'tasks', many(51, (i) => ({ id: `task_t${pad(i)}`, title: `today ${i}`, due_at: '2026-03-10T20:00:00.000Z' })));
+  insertRows(env, 'deals', many(51, (i) => ({ id: `deal_${pad(i)}`, title: `quiet ${i}`, stage: 'lead', currency: 'USD', created_at: '2026-01-01T00:00:00.000Z', updated_at: '2026-01-01T00:00:00.000Z' })));
+  const b = await env.ok('brief');
+  const shape = (l: any) => [l.items.length, l.total, l.truncated];
+  assert.deepEqual(shape(b.tasks.overdue), [50, 51, true]);
+  assert.deepEqual(shape(b.tasks.due_today), [50, 51, true]);
+  assert.deepEqual(shape(b.deals.stale), [50, 51, true]);
 });

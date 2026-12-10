@@ -321,6 +321,17 @@ test('JSON fields and error codes that the documents quote exist in the product'
   assert.ok(cited >= 3, 'no error codes were found in the documents');
 });
 
+test('the email guides cite the sign-in statuses as error.details.status, and each one is a status the product gives', () => {
+  // accounts.test.ts runs one refused sign-in per provider and reads details.status; here each value a guide cites must be one the source produces.
+  const source = read('src/commands/accounts.ts') + read('src/email/outlook.ts');
+  for (const [path, least] of [['docs/email-gmail.md', 2], ['docs/email-outlook.md', 4]] as const) {
+    const cited = [...read(path).matchAll(/`error\.details\.status` is ((?:`[a-z_]+`(?:, | or )?)+)/g)].flatMap((m) => [...m[1]!.matchAll(/`([a-z_]+)`/g)].map((x) => x[1]!));
+    assert.ok(cited.length >= least, `${path} cites ${cited.length} statuses`);
+    for (const status of cited) assert.ok(source.includes(`'${status}'`), `${path} cites the status ${status}, which no sign-in gives`);
+  }
+  assert.doesNotMatch(read('docs/email-gmail.md'), /`provider_error` with status/);
+});
+
 test('the documents do not promise more undo, or a weaker anchor check, than the product has', () => {
   for (const path of [...DOCS, 'skill/SKILL.md']) {
     const text = read(path);

@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
 import type { Schema } from '../core/validate.ts';
+import { line } from '../core/hint.ts';
 
 export const AGENT_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]{0,62}$';
 const SYSTEM_AGENT_ID = 'agt_system';
@@ -24,7 +25,7 @@ const kindArg: Schema = { type: 'string', minLength: 1, maxLength: 100, descript
 
 const register: CommandDef = {
   name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin', revertible: false, batchable: false,
-  notRevertibleHint: 'agents are never deleted, so a registration stays; make the opposite change with the original command (`acrm agent update` disables an agent), with the person\'s approval',
+  notRevertibleHint: 'agents are never deleted, so a registration stays; make the opposite change with the original command (`acrm agent update <name> --disabled --attest-human "<the person\'s words>"` disables an agent), with the person\'s approval',
   args: {
     type: 'object', required: ['name', 'kind'], additionalProperties: false,
     properties: { name: { type: 'string', pattern: AGENT_NAME_PATTERN }, kind: kindArg, role: { type: 'string', enum: ['reader', 'writer'], default: 'writer', description: 'reader or writer. An admin is made in two steps: register, then `agent update <name> --role admin --attest-human "<the person\'s words>"` with the person\'s approval' } },
@@ -88,7 +89,7 @@ const update: CommandDef = {
     const wasEnabledAdmin = row.role === 'admin' && row.disabled === 0;
     if (wasEnabledAdmin && (next.role !== 'admin' || next.disabled === 1)) {
       const others = (ctx.db.prepare("SELECT COUNT(*) AS n FROM agents WHERE role = 'admin' AND disabled = 0 AND id <> ? AND id <> ?").get(row.id, SYSTEM_AGENT_ID) as { n: number }).n;
-      if (others === 0) throw new AcrmError('conflict', `"${row.name}" is the last enabled admin`, 'make another agent admin first with `acrm agent update <name> --role admin`, then retry');
+      if (others === 0) throw new AcrmError('conflict', `"${row.name}" is the last enabled admin`, `make another agent admin first with \`${line('agent update', '<name> --role admin')}\` (the person approves it), then retry`);
     }
     if (next.role !== row.role || next.email_send !== row.email_send || next.disabled !== row.disabled) {
       ctx.db.prepare('UPDATE agents SET role = ?, email_send = ?, disabled = ?, updated_at = ? WHERE id = ?').run(next.role, next.email_send, next.disabled, ctx.now, row.id);

@@ -53,19 +53,20 @@ function snippet(text: string, words: string[]): string {
 
 const search: CommandDef = {
   name: 'search', kind: 'read', role: 'reader', positional: ['query'],
-  summary: 'Full-text search over people, companies, deals, activities, tasks and emails; the query is plain words (all must match), never search syntax. Returns type, id, title and snippet per hit',
+  summary: `Full-text search over people, companies, deals, activities, tasks and emails; the query is plain words (all must match, at most ${MAX_WORDS}), never search syntax. Returns type, id, title and snippet per hit, the total number of matches, and truncated: true when more matched than the limit`,
   args: {
     type: 'object', additionalProperties: false, required: ['query'],
     properties: {
-      query: { type: 'string', maxLength: 500, description: 'plain words; every word must match' },
+      query: { type: 'string', maxLength: 500, description: `plain words, at most ${MAX_WORDS}; every word must match` },
       types: { type: 'array', items: { type: 'string', enum: TYPES.map((t) => t.type) }, description: 'only these kinds of record; all by default' },
       limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `default ${DEFAULT_LIMIT}` },
     },
   },
   examples: ['acrm search "ada lovelace" --as me', `acrm search acme.example --types '["person","company"]' --limit 5 --as me`],
   handler(ctx, args) {
-    const words = String(args.query).trim().split(/\s+/).filter((w) => w !== '').slice(0, MAX_WORDS);
+    const words = String(args.query).trim().split(/\s+/).filter((w) => w !== '');
     if (words.length === 0) throw new AcrmError('validation', 'the query is empty', 'give one or more words, for example `acrm search "ada lovelace"`');
+    if (words.length > MAX_WORDS) throw new AcrmError('validation', `the query has ${words.length} words; a search takes at most ${MAX_WORDS}`, `every word must match, so use the ${MAX_WORDS} most telling words`);
     ensureSearchLower(ctx.db);
     const where: string[] = [];
     const params: SQLInputValue[] = [];
@@ -83,6 +84,7 @@ const search: CommandDef = {
     where.push(`entity_type IN (${wanted.map(() => '?').join(', ')})`);
     params.push(...wanted.map((t) => t.table));
     const limit: number = args.limit ?? DEFAULT_LIMIT;
+    const total = (ctx.db.prepare(`SELECT COUNT(*) AS n FROM search_index WHERE ${where.join(' AND ')}`).get(...params) as { n: number }).n;
     const rows = ctx.db.prepare(`SELECT entity_type, entity_id, text FROM search_index WHERE ${where.join(' AND ')} ORDER BY ${indexed.length > 0 ? 'rank, ' : ''}rowid LIMIT ?`)
       .all(...params, limit) as { entity_type: string; entity_id: string; text: string }[];
     const items: Row[] = [];
@@ -92,16 +94,28 @@ const search: CommandDef = {
       if (!record) continue;
       items.push({ type: kind.type, id: r.entity_id, title: clip(record.title, TITLE_CHARS), snippet: snippet(r.text, words) });
     }
-    return { items, mode: ctx.fts ? 'fts' : 'like' };
+    return { items, total, truncated: total > rows.length, mode: ctx.fts ? 'fts' : 'like' };
   },
 };
 
 const rowsOf = (ctx: HandlerCtx, sql: string, ...params: SQLInputValue[]): Row[] => ctx.db.prepare(sql).all(...params).map((r) => ({ ...r }));
+
+/** A list with a cap: the rows that fit, how many matched in all, and whether some were left out. */
+interface Capped { items: Row[]; total: number; truncated: boolean }
+const capped = (items: Row[], total: number): Capped => ({ items, total, truncated: total > items.length });
+const none: Capped = { items: [], total: 0, truncated: false };
+const one = (row: Row | null): Capped => (row ? capped([row], 1) : none);
+/** Runs `SELECT * FROM <from> ORDER BY <order> LIMIT <cap>` and counts the same rows without the cap. */
+function cappedRows(ctx: HandlerCtx, from: string, order: string, cap: number, ...params: SQLInputValue[]): Capped {
+  const total = (ctx.db.prepare(`SELECT COUNT(*) AS n FROM ${from}`).get(...params) as { n: number }).n;
+  return capped(rowsOf(ctx, `SELECT * FROM ${from} ORDER BY ${order} LIMIT ?`, ...params, cap), total);
+}
+const mapItems = (list: Capped, f: (r: Row) => Row): Capped => ({ ...list, items: list.items.map(f) });
 const linked = (ctx: HandlerCtx, table: string, id: unknown): Row | null => (typeof id === 'string' ? present(table, requireRow(ctx.db, table, id)) : null);
 
 const contextCommand: CommandDef = {
   name: 'context', kind: 'read', role: 'reader', positional: ['id'],
-  summary: 'One record with everything linked to it: its company or people, deals, the 20 newest activities, the 10 newest emails and open tasks. Works on a person, company, deal, activity, task or email id',
+  summary: `One record with everything linked to it: its company or people, deals, the ${CONTEXT_ACTIVITIES} newest activities, the ${CONTEXT_EMAILS} newest emails and open tasks. Each list is {items, total, truncated}; truncated: true means more exist than are shown. Works on a person, company, deal, activity, task or email id`,
   args: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: idArg } },
   examples: ['acrm context per_<id> --as me', 'acrm context deal_<id> --as me'],
   handler(ctx, args) {
@@ -117,20 +131,20 @@ const contextCommand: CommandDef = {
     }
     const column = table === 'people' ? 'person_id' : table === 'companies' ? 'company_id' : table === 'deals' ? 'deal_id' : undefined;
     const company = table === 'companies' ? null : linked(ctx, 'companies', record.company_id);
-    let people: Row[] = [];
-    if (table === 'companies') people = rowsOf(ctx, 'SELECT * FROM people WHERE company_id = ? ORDER BY created_at, id LIMIT ?', id, MAX_LISTED);
-    else if (table !== 'people' && typeof record.person_id === 'string') people = [linked(ctx, 'people', record.person_id)!];
-    const deals = table === 'deals' ? [] : table === 'people' || table === 'companies'
-      ? rowsOf(ctx, `SELECT * FROM deals WHERE ${column} = ? ORDER BY created_at DESC, id DESC LIMIT ?`, id, MAX_LISTED)
-      : (typeof record.deal_id === 'string' ? [linked(ctx, 'deals', record.deal_id)!] : []);
+    const people = table === 'companies' ? cappedRows(ctx, 'people WHERE company_id = ?', 'created_at, id', MAX_LISTED, id)
+      : table !== 'people' && typeof record.person_id === 'string' ? one(linked(ctx, 'people', record.person_id)) : none;
+    const deals = table === 'deals' ? none : table === 'people' || table === 'companies'
+      ? cappedRows(ctx, `deals WHERE ${column} = ?`, 'created_at DESC, id DESC', MAX_LISTED, id)
+      : (typeof record.deal_id === 'string' ? one(linked(ctx, 'deals', record.deal_id)) : none);
     const byLink = column !== undefined;
-    const activities = byLink ? rowsOf(ctx, `SELECT * FROM activities WHERE ${column} = ? ORDER BY occurred_at DESC, id DESC LIMIT ?`, id, CONTEXT_ACTIVITIES) : [];
-    const emails = byLink ? rowsOf(ctx, `SELECT * FROM emails WHERE ${column} = ? ORDER BY created_at DESC, id DESC LIMIT ?`, id, CONTEXT_EMAILS) : [];
-    for (const e of emails) delete e.body_html;
-    const tasks = byLink ? rowsOf(ctx, `SELECT * FROM tasks WHERE ${column} = ? AND status = 'open' ORDER BY due_at IS NULL, due_at, created_at, id LIMIT ?`, id, MAX_LISTED) : [];
+    const activities = byLink ? cappedRows(ctx, `activities WHERE ${column} = ?`, 'occurred_at DESC, id DESC', CONTEXT_ACTIVITIES, id) : none;
+    const emails = byLink ? cappedRows(ctx, `emails WHERE ${column} = ?`, 'created_at DESC, id DESC', CONTEXT_EMAILS, id) : none;
+    for (const e of emails.items) delete e.body_html;
+    const tasks = byLink ? cappedRows(ctx, `tasks WHERE ${column} = ? AND status = 'open'`, 'due_at IS NULL, due_at, created_at, id', MAX_LISTED, id) : none;
     return {
-      record: present(table, record), company, people: people.map((p) => present('people', p)), deals: deals.map((d) => present('deals', d)),
-      activities: activities.map((a) => present('activities', a)), emails: emails.map((e) => present('emails', e)), tasks: tasks.map((t) => present('tasks', t)),
+      record: present(table, record), company,
+      people: mapItems(people, (p) => present('people', p)), deals: mapItems(deals, (d) => present('deals', d)),
+      activities: mapItems(activities, (a) => present('activities', a)), emails: mapItems(emails, (e) => present('emails', e)), tasks: mapItems(tasks, (t) => present('tasks', t)),
     };
   },
 };
@@ -139,21 +153,25 @@ const taskBrief = (r: Row): Row => ({ id: r.id, title: r.title, due_at: r.due_at
 
 const brief: CommandDef = {
   name: 'brief', kind: 'read', role: 'reader',
-  summary: `The call to make at the start of a session: open tasks overdue or due today (UTC), deals by stage with totals, open deals with no activity in ${STALE_DEAL_DAYS} days, counts of draft, failed and unknown emails, and what each agent did in the last 24 hours`,
+  summary: `The call to make at the start of a session: open tasks overdue or due today (UTC), deals by stage and currency with totals, open deals with no activity in ${STALE_DEAL_DAYS} days, counts of draft, failed and unknown emails, and what each agent did in the last 24 hours. Each capped list is {items, total, truncated}`,
   args: { type: 'object', additionalProperties: false, properties: {} },
   examples: ['acrm brief --as me'],
   handler(ctx) {
     const now = ctx.now;
     const nextMidnight = new Date(Math.floor(Date.parse(now) / DAY_MS) * DAY_MS + DAY_MS).toISOString();
-    const taskSql = "SELECT * FROM tasks WHERE status = 'open' AND due_at IS NOT NULL AND due_at";
-    const overdue = rowsOf(ctx, `${taskSql} < ? ORDER BY due_at, id LIMIT ?`, now, MAX_LISTED);
-    const dueToday = rowsOf(ctx, `${taskSql} >= ? AND due_at < ? ORDER BY due_at, id LIMIT ?`, now, nextMidnight, MAX_LISTED);
+    const taskFrom = "tasks WHERE status = 'open' AND due_at IS NOT NULL AND due_at";
+    const overdue = cappedRows(ctx, `${taskFrom} < ?`, 'due_at, id', MAX_LISTED, now);
+    const dueToday = cappedRows(ctx, `${taskFrom} >= ? AND due_at < ?`, 'due_at, id', MAX_LISTED, now, nextMidnight);
 
     const stages = getPolicy<string[]>(ctx.db, 'deals.stages');
-    const byStage = rowsOf(ctx, 'SELECT stage, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM deals GROUP BY stage')
-      .sort((a, b) => (stages.indexOf(a.stage as string) + 1 || 1e9) - (stages.indexOf(b.stage as string) + 1 || 1e9) || String(a.stage).localeCompare(String(b.stage)));
-    const stale = dealSpec.extraFilters!.stale_days!.clause(ctx, STALE_DEAL_DAYS);
-    const staleDeals = rowsOf(ctx, `SELECT id, title, stage, amount, currency, company_id, person_id, updated_at FROM deals WHERE stage NOT IN ('won', 'lost') AND ${stale!.sql} ORDER BY updated_at, id LIMIT ?`, ...stale!.params, MAX_LISTED);
+    // Amounts in different currencies are never added together: one entry per stage and currency.
+    const stageOrder = (s: unknown): number => stages.indexOf(s as string) + 1 || 1e9;
+    const byStage = rowsOf(ctx, 'SELECT stage, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM deals GROUP BY stage, currency')
+      .sort((a, b) => stageOrder(a.stage) - stageOrder(b.stage) || String(a.stage).localeCompare(String(b.stage))
+        || (a.currency === null ? 1 : 0) - (b.currency === null ? 1 : 0) || String(a.currency).localeCompare(String(b.currency)));
+    const stale = dealSpec.extraFilters!.stale_days!.clause(ctx, STALE_DEAL_DAYS)!;
+    const staleDeals = mapItems(cappedRows(ctx, `deals WHERE stage NOT IN ('won', 'lost') AND ${stale.sql}`, 'updated_at, id', MAX_LISTED, ...stale.params),
+      (d) => ({ id: d.id, title: d.title, stage: d.stage, amount: d.amount, currency: d.currency, company_id: d.company_id, person_id: d.person_id, updated_at: d.updated_at }));
 
     const emails = { draft: 0, failed: 0, unknown: 0 };
     for (const e of rowsOf(ctx, "SELECT status, claimed_at FROM emails WHERE status IN ('draft', 'failed', 'sending', 'unknown')")) {
@@ -165,7 +183,7 @@ const brief: CommandDef = {
     const agents = rowsOf(ctx, `SELECT agent_name AS agent, SUM(ok = 1 AND change_count > 0) AS writes, SUM(ok = 0) AS failures FROM audit_op
       WHERE ts >= ? AND agent_name IS NOT NULL GROUP BY agent_name HAVING writes > 0 OR failures > 0 ORDER BY writes DESC, agent_name`, since);
     return {
-      tasks: { overdue: overdue.map(taskBrief), due_today: dueToday.map(taskBrief) },
+      tasks: { overdue: mapItems(overdue, taskBrief), due_today: mapItems(dueToday, taskBrief) },
       deals: { by_stage: byStage, stale: staleDeals },
       emails,
       agents_last_24h: agents,
