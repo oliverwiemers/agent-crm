@@ -1,8 +1,9 @@
-import { existsSync, mkdirSync } from 'node:fs';
+import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
 import { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
 import { ftsMode, MIGRATIONS, runMigrations } from './migrations.ts';
 import type { Migration } from './migrations.ts';
+import { shellWord } from './shell.ts';
 import type { Runtime } from './types.ts';
 
 export interface Db {
@@ -25,7 +26,9 @@ export function openDb(rt: Runtime, opts: { create?: boolean; migrations?: Migra
   const path = rt.paths.dbPath;
   if (!existsSync(path)) {
     if (!opts.create) throw new AcrmError('not_initialized', `no database at ${path}`, 'run `acrm setup` to create it');
-    mkdirSync(rt.paths.home, { recursive: true });
+    // Contacts and email bodies live here: only this user may enter the home or read the database, and the -wal and -shm files take the database's mode.
+    mkdirSync(rt.paths.home, { recursive: true, mode: 0o700 });
+    try { closeSync(openSync(path, 'wx', 0o600)); } catch (e) { if ((e as { code?: string }).code !== 'EEXIST') throw e; }
   }
   const raw = new DatabaseSync(path);
   let currentOp: string | null = null;
@@ -45,7 +48,7 @@ export function openDb(rt: Runtime, opts: { create?: boolean; migrations?: Migra
     const newest = Math.max(0, ...(opts.migrations ?? MIGRATIONS).map((m) => m.version));
     const found = db.schemaVersion();
     if (found > newest) {
-      throw new AcrmError('schema_changed', `database is at schema version ${found}, newer than this code (${newest})`, 'run `acrm update` to get a version that understands this database');
+      throw new AcrmError('schema_changed', `database is at schema version ${found}, newer than this code (${newest})`, `update the code by hand with: git -C ${shellWord(rt.paths.appDir)} pull --ff-only, then run the command that failed again`);
     }
     raw.exec(`PRAGMA busy_timeout = ${busyTimeout(rt)}`);
     raw.exec('PRAGMA journal_mode = WAL');

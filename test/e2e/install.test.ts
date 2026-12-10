@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readFileSync, readlinkSync, realpathSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -34,6 +34,7 @@ test('clone, setup, doctor in an empty HOME with a space in its path', (t) => {
   const app = join(home, '.agent-crm', 'app');
   mkdirSync(join(home, '.claude'), { recursive: true });
   mkdirSync(dirname(app), { recursive: true });
+  chmodSync(dirname(app), 0o700); // as INSTALL.md does: mkdir -p -m 700 ~/.agent-crm
   cloneWorkingRepo(app);
   const launcher = join(app, 'bin', 'acrm');
 

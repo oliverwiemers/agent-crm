@@ -1,13 +1,14 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
+import { dirname } from 'node:path';
 import { sha256Hex } from '../src/core/json.ts';
 import { AcrmError } from '../src/core/errors.ts';
 import { openDb } from '../src/core/db.ts';
 import { MIGRATIONS } from '../src/core/migrations.ts';
 import type { Migration } from '../src/core/migrations.ts';
 import { auditedTables } from '../src/core/triggers.ts';
-import { rawConnection, tempRuntime, withOp } from './helpers.ts';
+import { makeEnv, rawConnection, tempRuntime, withOp } from './helpers.ts';
 
 function setup(env: Record<string, string> = {}) {
   const t = tempRuntime();
@@ -182,6 +183,7 @@ test('migrating an existing database writes a backup copy first', () => {
     const backups = readdirSync(t.rt.paths.backupsDir);
     assert.equal(backups.length, 1);
     assert.match(backups[0]!, /^crm-v1-.*\.db$/);
+    assert.equal(statSync(t.rt.paths.backupsDir).mode & 0o777, 0o700);
     // generated triggers picked up the new column
     const trig = db.raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'acrm_audit_companies_ins'").get() as { sql: string };
     assert.ok(trig.sql.includes("'note'"));
@@ -222,7 +224,7 @@ test('a database newer than this code is refused with schema_changed and left un
     db.close();
     const snapshot = () => ({ bytes: readFileSync(t.rt.paths.dbPath).toString('hex'), files: readdirSync(t.rt.paths.home).sort() });
     const before = snapshot();
-    assert.throws(() => openDb(t.rt), (e: unknown) => e instanceof AcrmError && e.code === 'schema_changed' && /acrm update/.test(e.hint));
+    assert.throws(() => openDb(t.rt), (e: unknown) => e instanceof AcrmError && e.code === 'schema_changed' && e.hint.includes(`git -C ${t.rt.paths.appDir} pull --ff-only`) && /run the command that failed again/.test(e.hint) && !/acrm update/.test(e.hint));
     assert.deepEqual(snapshot(), before);
     const check = rawConnection(t.rt);
     assert.equal((check.prepare('PRAGMA user_version').get() as { user_version: number }).user_version, 99);
@@ -276,4 +278,24 @@ test('a schema step containing a row-changing statement is rejected and the data
     assert.equal((db.raw.prepare('SELECT count(*) AS n FROM audit_op').get() as { n: number }).n, 2);
     db.close();
   } finally { t.dispose(); }
+});
+
+test('a fresh home is created 0700 and the database 0600, with its -wal and -shm files; an existing home is left as it is', (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  const db = openDb(env.rt, { create: true });
+  try {
+    db.raw.exec("INSERT INTO meta(key, value) VALUES ('probe', '1')");
+    assert.equal(statSync(env.rt.paths.home).mode & 0o777, 0o700);
+    assert.equal(statSync(env.rt.paths.dbPath).mode & 0o777, 0o600);
+    for (const suffix of ['-wal', '-shm']) assert.equal(statSync(`${env.rt.paths.dbPath}${suffix}`).mode & 0o777, 0o600, suffix);
+  } finally { db.close(); }
+
+  const old = makeEnv({ setup: false });
+  t.after(old.dispose);
+  mkdirSync(old.rt.paths.home, { mode: 0o755 });
+  chmodSync(old.rt.paths.home, 0o755);
+  openDb(old.rt, { create: true }).close();
+  assert.equal(statSync(old.rt.paths.home).mode & 0o777, 0o755, 'an existing home is not changed');
+  assert.equal(dirname(old.rt.paths.dbPath), old.rt.paths.home);
 });

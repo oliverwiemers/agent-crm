@@ -103,7 +103,7 @@ Deleting a record removes it from the tables but keeps its before image in the l
 
 Your Gmail or Outlook sign-in tokens are kept in `~/.agent-crm/secrets/`. The folder is readable only by your user (mode 0700) and each file is mode 0600. They are never written to the database, the log, `export`, or any command's output. A few things are not secret and are stored in the database: the address, the provider and the client id.
 
-Two honest limits. First, any program running as you can read that folder. Second, the other files in `~/.agent-crm`, including the database `crm.db` with all your contacts, get the permissions your system gives new files by default; on many systems that lets other user accounts on the same computer read them. If other people use your computer, restrict the folder yourself (`chmod 700 ~/.agent-crm`).
+Two honest limits. First, any program running as you can read that folder. Second, the home folder `~/.agent-crm`, the database `crm.db` with all your contacts and the `backups/` and `exports/` folders are created readable by your user only (modes 0700 and 0600). A folder or database that already existed with wider access, for example because it was created by `mkdir` without a mode before `setup` ran, is left as it is: `acrm doctor` warns about it and gives the `chmod 700` and `chmod 600` commands that fix it.
 
 The environment variable `ACRM_DEV_ENDPOINTS` redirects the provider requests to a test server. It exists only for acrm's own tests. `acrm doctor` warns when it is set; if you did not set it, unset it.
 

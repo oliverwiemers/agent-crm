@@ -74,7 +74,7 @@ export function runMigrations(rt: Runtime, db: Db, migrations: Migration[]): voi
     if (m.version <= db.schemaVersion()) continue;
     const from = db.schemaVersion();
     if (from > 0 && !backedUp) {
-      mkdirSync(rt.paths.backupsDir, { recursive: true });
+      mkdirSync(rt.paths.backupsDir, { recursive: true, mode: 0o700 });
       const stamp = rt.deps.clock.now().replace(/[:.]/g, '-');
       const target = join(rt.paths.backupsDir, `crm-v${from}-${stamp}.db`);
       raw.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);

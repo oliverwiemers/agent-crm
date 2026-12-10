@@ -5,6 +5,7 @@ import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgv } from '../src/cli.ts';
 import { buildRegistry } from '../src/commands/index.ts';
+import { renderSkill } from '../src/commands/install.ts';
 import type { Registry } from '../src/core/registry.ts';
 
 const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
@@ -17,7 +18,7 @@ const COMMAND_DOCS = [...DOCS, 'skill/SKILL.md'];
 
 const render = (path: string): string => {
   const text = read(path);
-  return path === 'skill/SKILL.md' ? text.replaceAll('{{ACRM_BIN}}', 'acrm').replaceAll('{{AGENT_NAME}}', 'docs') : text;
+  return path === 'skill/SKILL.md' ? renderSkill(text, { agentName: 'docs', acrmBin: 'acrm', harness: 'docs' }) : text;
 };
 
 /** The ways a document may name the launcher: `acrm`, `~/.agent-crm/app/bin/acrm`, or an absolute path ending in `/bin/acrm`. */

@@ -1,6 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { shellWord } from '../src/commands/install.ts';
 import { chmodSync, existsSync, mkdirSync, readdirSync, readFileSync, statSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
@@ -19,20 +20,24 @@ async function doctor(env: TestEnv, args: string[] = []): Promise<{ ok: boolean;
   return { ok: body.data.ok, checks: body.data.checks, by: Object.fromEntries(body.data.checks.map((c) => [c.name, c])) };
 }
 
-/** Names, sizes and content hashes of every file under the home and the user's home. */
-function snapshot(env: TestEnv): string {
-  const out: string[] = [];
+/** Every directory (with its mode) and file (with its content hash) under the user's home, keyed by path. */
+function snapshot(env: TestEnv): Map<string, string> {
+  const out = new Map<string, string>();
   const walk = (dir: string): void => {
     if (!existsSync(dir)) return;
-    for (const e of readdirSync(dir, { withFileTypes: true }).sort((a, b) => a.name.localeCompare(b.name))) {
+    out.set(dir, `dir ${(statSync(dir).mode & 0o777).toString(8)}`);
+    for (const e of readdirSync(dir, { withFileTypes: true })) {
       const p = join(dir, e.name);
       if (e.isDirectory()) walk(p);
-      else out.push(`${p} ${statSync(p).size} ${createHash('sha256').update(readFileSync(p)).digest('hex')}`);
+      else out.set(p, `${statSync(p).size} ${createHash('sha256').update(readFileSync(p)).digest('hex')}`);
     }
   };
   walk(join(env.home, '..'));
-  return out.join('\n');
+  return out;
 }
+
+const changedPaths = (before: Map<string, string>, after: Map<string, string>): string[] =>
+  [...new Set([...before.keys(), ...after.keys()])].filter((k) => before.get(k) !== after.get(k)).sort();
 
 test('doctor: all checks pass on a healthy home; ok true with a path warning', async (t) => {
   const env = makeEnv();
@@ -68,20 +73,20 @@ test('doctor warns about a missing skill and a skill from an older template', as
   mkdirSync(join(env.rt.env.HOME!, '.claude'));
   const written = await env.ok('setup', { agent_name: 'tester', harness: 'claude-code' });
   assert.equal((await doctor(env)).by.skill!.ok, true);
-  writeFileSync(written.skill.path, written.skill.text.replace(/<!-- acrm skill [0-9a-f]+ -->/, '<!-- acrm skill 000000000000 -->'));
+  writeFileSync(written.skill.path, written.skill.text.replace(/<!-- acrm skill [0-9a-f]{12} /, '<!-- acrm skill 000000000000 '));
   const stale = await doctor(env);
   assert.equal(stale.by.skill!.ok, false);
   assert.match(stale.by.skill!.detail, /out of date/);
 });
 
-test('doctor never writes: nothing is created, changed or migrated', async (t) => {
-  const env = makeEnv();
-  t.after(env.dispose);
-  await addAccount(env);
+test('doctor never writes: no file or directory is created or changed, and --online may change only the refreshed account\'s secret file', async (t) => {
+  const { env, id } = await withAccount(t, (url) => (url === GOOGLE_TOKEN ? { json: { access_token: 'ya29.rotated-access', refresh_token: '1//rotated-refresh', expires_in: 3599 } } : { status: 404 }));
   const before = snapshot(env);
   await doctor(env);
+  assert.deepEqual(changedPaths(before, snapshot(env)), []);
   await doctor(env, ['--online']);
-  assert.equal(snapshot(env), before);
+  assert.deepEqual(changedPaths(before, snapshot(env)), [join(env.rt.paths.secretsDir, `account-${id}.json`)], 'the token was rotated, and only its secret file changed');
+  assert.match(readFileSync(join(env.rt.paths.secretsDir, `account-${id}.json`), 'utf8'), /1\/\/rotated-refresh/);
 });
 
 test('doctor with no database fails the database check with the setup fix and still prints one JSON object', async (t) => {
@@ -91,7 +96,8 @@ test('doctor with no database fails the database check with the setup fix and st
   assert.equal(d.ok, false);
   assert.equal(d.by.database!.ok, false);
   assert.equal(d.by.database!.level, 'error');
-  assert.match(d.by.database!.fix!, /acrm setup --agent-name/);
+  assert.ok(d.by.database!.fix!.includes(`${shellWord(join(env.rt.paths.appDir, 'bin', 'acrm'))} setup --agent-name`), d.by.database!.fix!);
+  assert.ok(d.checks.every((c) => !/(^|[ `])acrm (setup|update|audit|account|doctor)/.test(c.fix ?? '')), 'no fix uses a bare acrm');
   assert.equal(d.by.home!.ok, false);
   assert.equal(existsSync(env.home), false, 'doctor created the home');
   assert.deepEqual(d.checks.map((c) => c.name), NAMES);
@@ -124,7 +130,9 @@ test('doctor: a database newer than the code, a corrupt file and a locked databa
   const n = await doctor(newer);
   assert.equal(n.ok, false);
   assert.match(n.by.database!.detail, /newer than this code/);
-  assert.match(n.by.database!.fix!, /acrm update/);
+  assert.ok(n.by.database!.fix!.includes(`git -C ${shellWord(newer.rt.paths.appDir)} pull --ff-only`), n.by.database!.fix!);
+  assert.match(n.by.database!.fix!, /run the command that failed again/);
+  assert.doesNotMatch(n.by.database!.fix!, /acrm update/);
   assert.equal(new DatabaseSync(newer.rt.paths.dbPath).prepare('PRAGMA user_version').get()!.user_version, 99);
 
   const corrupt = makeEnv({ setup: false });
@@ -186,7 +194,8 @@ test('doctor --online: a refresh refused with reauth is reported with the connec
   const d = await doctor(env, ['--online']);
   assert.equal(d.by.accounts!.ok, false);
   assert.equal(d.by.accounts!.level, 'warn');
-  assert.match(d.by.accounts!.fix!, /account connect gmail/);
+  assert.match(d.by.accounts!.fix!, /help account connect/);
+  assert.ok(d.by.accounts!.fix!.includes(join(env.rt.paths.appDir, 'docs', 'email-gmail.md')));
   assert.equal(d.ok, true, 'a warning does not fail doctor');
   const db = env.openRaw();
   try { assert.equal((db.raw.prepare('SELECT status FROM email_accounts WHERE id = ?').get(id) as { status: string }).status, 'connected'); } finally { db.close(); }
@@ -202,7 +211,7 @@ test('doctor reports an account that needs sign-in again, leftover secrets, an e
   writeSecret(env.rt, 'pending-outlook', { expires_at: '2025-01-01T00:00:00.000Z' });
   env.rt.env.ACRM_DEV_ENDPOINTS = '/tmp/endpoints.json';
   const d = await doctor(env);
-  assert.match(d.by.accounts!.fix!, /account connect gmail/);
+  assert.match(d.by.accounts!.fix!, /help account connect/);
   assert.match(d.by.secrets!.detail, /account-acct_gone\.json belongs to no account/);
   assert.match(d.by.secrets!.detail, /pending-outlook\.json is an expired sign-in/);
   assert.match(d.by.secrets!.fix!, /account-acct_gone\.json/);
@@ -219,9 +228,7 @@ test('doctor warns about a secrets directory other users can read, and a launche
   const d = await doctor(env);
   assert.equal(d.by.secrets!.ok, false);
   assert.match(d.by.secrets!.fix!, /chmod 700/);
-  const launcher = join(env.rt.paths.appDir, 'bin', 'acrm');
   if (process.getuid?.() !== 0) {
-    const mode = statSync(launcher).mode & 0o777;
     env.rt.paths.appDir = join(env.home, 'fake-app');
     mkdirSync(join(env.home, 'fake-app', 'bin'), { recursive: true });
     writeFileSync(join(env.home, 'fake-app', 'bin', 'acrm'), '#!/bin/sh\n', { mode: 0o644 });
@@ -229,6 +236,19 @@ test('doctor warns about a secrets directory other users can read, and a launche
     assert.equal(bad.by.launcher!.ok, false);
     assert.equal(bad.ok, false);
     assert.match(bad.by.launcher!.fix!, /chmod \+x/);
-    void mode;
   }
+});
+
+test('doctor warns (not fails) about a home and a database other users can read, with chmod fixes', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  assert.equal((await doctor(env)).by.home!.ok, true, 'a fresh home is private');
+  chmodSync(env.home, 0o755);
+  chmodSync(env.rt.paths.dbPath, 0o644);
+  const d = await doctor(env);
+  assert.equal(d.by.home!.ok, false);
+  assert.equal(d.by.home!.level, 'warn');
+  assert.ok(d.by.home!.fix!.includes(`chmod 700 ${shellWord(env.home)}`) && d.by.home!.fix!.includes(`chmod 600 ${shellWord(env.rt.paths.dbPath)}`), d.by.home!.fix!);
+  assert.equal(d.ok, true);
+  assert.equal(statSync(env.home).mode & 0o777, 0o755, 'doctor does not change it');
 });

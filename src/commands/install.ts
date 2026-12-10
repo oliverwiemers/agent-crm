@@ -9,6 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { verifyChain } from '../core/audit.ts';
 import { AcrmError } from '../core/errors.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
+import { shellWord } from '../core/shell.ts';
 import type { CommandDef } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
 import type { AccountRow, Runtime } from '../core/types.ts';
@@ -24,15 +25,15 @@ export interface Harness {
   mcpSnippet(acrmBin: string, agent: string): string;
   /** True when other harnesses read the same file, so it must not carry one agent's name. */
   shared: boolean;
+  /** The documented variable that moves the harness's directory. */
+  relocation: string;
 }
 
 export const SKILL_NAME = 'agent-crm';
 /** What a skill in a shared location says where an agent name goes. */
 export const SHARED_AGENT_NAME = '<your-agent-name>';
 
-const SAFE_WORD = /^[A-Za-z0-9_@%+=:,./-]+$/;
-/** A word for a POSIX shell: left alone when it is plain, else single-quoted. */
-export const shellWord = (text: string): string => (SAFE_WORD.test(text) ? text : `'${text.replaceAll("'", "'\\''")}'`);
+export { shellWord };
 
 const absoluteOr = (value: string | undefined, fallback: string): string => (value !== undefined && isAbsolute(value) ? value : fallback);
 
@@ -46,18 +47,19 @@ const hermesDir = (home: string, env: Env = {}): string => absoluteOr(env.HERMES
 export const HARNESSES: Record<string, Harness> = {
   // https://code.claude.com/docs/en/skills ("Personal: ~/.claude/skills/<skill-name>/SKILL.md"; the skill is read by every project).
   // https://code.claude.com/docs/en/env-vars (CLAUDE_CONFIG_DIR "Override the configuration directory (default: ~/.claude)"; it does not say skills move with it).
-  // https://code.claude.com/docs/en/mcp (`claude mcp add --scope user --env KEY=value <name> -- <command> [args]`). `--env` takes several KEY=value pairs, so the name cannot follow it directly (claude 2.1.339: "Invalid environment variable format: acrm"): `--transport stdio` goes between them.
+  // https://code.claude.com/docs/en/mcp (`claude mcp add [options] <name> -- <command> [args]`). `--env` is variadic (it takes several KEY=value), so the name goes BEFORE it:
+  // `... --env KEY=v acrm -- <bin>` is refused by claude 2.1.339 with "Invalid environment variable format: acrm".
   'claude-code': {
-    name: 'claude-code', shared: false,
+    name: 'claude-code', shared: false, relocation: 'CLAUDE_CONFIG_DIR',
     configDir: claudeCodeDir,
     skillPath: (home, env) => join(claudeCodeDir(home, env), 'skills', SKILL_NAME, 'SKILL.md'),
-    mcpSnippet: (bin, agent) => `claude mcp add --scope user --env ACRM_AGENT=${shellWord(agent)} --transport stdio acrm --${shellWord(bin)} mcp`,
+    mcpSnippet: (bin, agent) => `claude mcp add --scope user acrm --env ACRM_AGENT=${shellWord(agent)} -- ${shellWord(bin)} mcp`,
   },
   // https://learn.chatgpt.com/docs/build-skills (was https://developers.openai.com/codex/skills; user skills: "$HOME/.agents/skills", SKILL.md must have name and description).
   // The skill location is not under CODEX_HOME, so only the detection directory follows CODEX_HOME (read in the official repo and the facts file; the skills page does not mention it).
   // https://developers.openai.com/codex/mcp (`codex mcp add <name> --env KEY=VALUE -- <command>`)
   codex: {
-    name: 'codex', shared: true,
+    name: 'codex', shared: true, relocation: 'CODEX_HOME',
     configDir: (home, env = {}) => absoluteOr(env.CODEX_HOME, join(home, '.codex')),
     skillPath: (home) => join(home, '.agents', 'skills', SKILL_NAME, 'SKILL.md'),
     mcpSnippet: (bin, agent) => `codex mcp add acrm --env ACRM_AGENT=${shellWord(agent)} -- ${shellWord(bin)} mcp`,
@@ -66,7 +68,7 @@ export const HARNESSES: Record<string, Harness> = {
   // https://github.com/NousResearch/hermes-agent/blob/main/apps/docs/content/en/reference/environment-variables.md (HERMES_HOME: "configuration and user-data home", default ~/.hermes)
   // MCP: `mcp_servers:` in config.yaml (same docs site, features/mcp.md)
   hermes: {
-    name: 'hermes', shared: false,
+    name: 'hermes', shared: false, relocation: 'HERMES_HOME',
     configDir: hermesDir,
     skillPath: (home, env) => join(hermesDir(home, env), 'skills', SKILL_NAME, 'SKILL.md'),
     mcpSnippet: (bin, agent) => `Add this under mcp_servers: in Hermes's config.yaml (~/.hermes/config.yaml, or $HERMES_HOME/config.yaml), then restart Hermes:\n  acrm:\n    command: ${JSON.stringify(bin)}\n    args: ["mcp"]\n    env:\n      ACRM_AGENT: ${JSON.stringify(agent)}`,
@@ -78,13 +80,23 @@ export function genericMcpSnippet(acrmBin: string, agent: string): string {
   return `Register a stdio MCP server in your harness's MCP configuration: ${JSON.stringify({ acrm: { command: acrmBin, args: ['mcp'], env: { ACRM_AGENT: agent } } })}`;
 }
 
-/** Replaces {{AGENT_NAME}} and {{ACRM_BIN}}. `acrmBin` is inserted as given: quote it first when it can hold spaces. */
-export function renderSkill(template: string, vars: { agentName: string; acrmBin: string }): string {
-  return template.replaceAll('{{AGENT_NAME}}', () => vars.agentName).replaceAll('{{ACRM_BIN}}', () => vars.acrmBin);
+export interface SkillVars { agentName: string; acrmBin: string; harness?: string; shared?: boolean }
+
+/**
+ * Replaces {{AGENT_NAME}}, {{ACRM_BIN}} and {{HARNESS}}, and keeps one of the two identity variants: the lines between
+ * {{#PRIVATE}} and {{/PRIVATE}} (a location only one harness reads) or between {{#SHARED}} and {{/SHARED}}.
+ * `acrmBin` is inserted as given: quote it first when it can hold spaces.
+ */
+export function renderSkill(template: string, vars: SkillVars): string {
+  const variant = (vars.shared ? 'SHARED' : 'PRIVATE');
+  const chosen = template.replace(/\{\{#(PRIVATE|SHARED)\}\}\n([\s\S]*?)\{\{\/\1\}\}\n/g, (_all, kind: string, body: string) => (kind === variant ? body : ''));
+  return chosen.replaceAll('{{AGENT_NAME}}', () => vars.agentName).replaceAll('{{ACRM_BIN}}', () => vars.acrmBin).replaceAll('{{HARNESS}}', () => vars.harness ?? '<your-harness-name>');
 }
 
 export const launcherPath = (rt: Runtime): string => join(rt.paths.appDir, 'bin', 'acrm');
 const templatePath = (rt: Runtime): string => join(rt.paths.appDir, 'skill', 'SKILL.md');
+/** What to do when the database is newer than the code: the manual update, since `acrm update` cannot start on such a database. */
+export const newerHint = (rt: Runtime): string => `update the code by hand with: git -C ${shellWord(rt.paths.appDir)} pull --ff-only, then run the command that failed again`;
 const userHome = (rt: Runtime): string => rt.env.HOME || homedir();
 
 function readTemplate(rt: Runtime): string {
@@ -94,17 +106,21 @@ function readTemplate(rt: Runtime): string {
 }
 
 const templateTag = (template: string): string => createHash('sha256').update(template).digest('hex').slice(0, 12);
-const TAG = /<!-- acrm skill ([0-9a-f]{12}) -->/;
+/** `for <agent>`: the agent a private skill was written for, or `shared` for a location several harnesses read. */
+const MARKER = /<!-- acrm skill ([0-9a-f]{12}) for (\S+) -->/;
+const SHARED_MARK = 'shared';
 
-/** The skill as installed: placeholders filled and a trailing comment naming the template version, which `doctor` compares. */
-export function skillText(rt: Runtime, agentName: string): string {
+/** The skill as installed: placeholders filled and a trailing comment naming the template version and the agent, which `setup` and `doctor` read back. */
+export function skillText(rt: Runtime, agentName: string, harness: string, shared: boolean): string {
   const template = readTemplate(rt);
-  return `${renderSkill(template, { agentName, acrmBin: shellWord(launcherPath(rt)) }).trimEnd()}\n\n<!-- acrm skill ${templateTag(template)} -->\n`;
+  const body = renderSkill(template, { agentName: shared ? SHARED_AGENT_NAME : agentName, acrmBin: shellWord(launcherPath(rt)), harness, shared });
+  return `${body.trimEnd()}\n\n<!-- acrm skill ${templateTag(template)} for ${shared ? SHARED_MARK : agentName} -->\n`;
 }
 
-export interface SkillResult { status: 'written' | 'unchanged' | 'skipped'; path?: string; text: string; reason?: string }
+export interface SkillResult { status: 'written' | 'unchanged' | 'skipped' | 'kept'; path?: string; text: string | null; reason?: string }
 
 const isDirectory = (path: string): boolean => { try { return statSync(path).isDirectory(); } catch { return false; } };
+const isLink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
 const codeOf = (e: unknown): string => (e as { code?: string }).code ?? 'unknown error';
 
 function writeAtomically(path: string, text: string): void {
@@ -121,32 +137,54 @@ function writeAtomically(path: string, text: string): void {
   }
 }
 
+/** A skill file that is itself a link is written through, so the link stays; anything else is replaced atomically. */
+function writeSkillFile(path: string, text: string): void {
+  if (isLink(path)) writeFileSync(path, text);
+  else writeAtomically(path, text);
+}
+
 /**
  * Writes the skill for `harness` when that harness is known and its config directory exists (or `mode` is write), and only when the
- * file differs. Never writes for another harness: a skill carries the registering agent's name. A skill in a location several harnesses
- * read carries the placeholder name instead.
+ * file differs. Never writes for another harness: a skill carries the registering agent's name, and a skill in a location several
+ * harnesses read carries a placeholder instead. In `auto` mode a file that was written for another agent, has no marker, or sits
+ * behind a symlink is kept as it is; `write` replaces it.
  */
 export function installSkill(rt: Runtime, harnessName: string, agentName: string, mode: 'auto' | 'write' | 'skip'): SkillResult {
+  if (mode === 'skip') return { status: 'skipped', text: null, reason: 'skill is skip' };
   const harness = HARNESSES[harnessName];
-  const text = skillText(rt, harness?.shared ? SHARED_AGENT_NAME : agentName);
-  if (mode === 'skip') return { status: 'skipped', text, reason: 'skill is skip' };
+  const text = skillText(rt, agentName, harnessName, harness?.shared === true);
   if (!harness) {
     if (mode === 'write') throw new AcrmError('validation', `skill write needs a known harness, and "${harnessName.slice(0, 100)}" is not one`, `use --harness ${Object.keys(HARNESSES).join(', ')}; for any other harness store skill.text in your own instructions`);
     return { status: 'skipped', text, reason: `no known skill location for harness "${harnessName.slice(0, 100)}"` };
   }
   const home = userHome(rt);
   const path = harness.skillPath(home, rt.env);
-  if (mode === 'auto' && !isDirectory(harness.configDir(home, rt.env))) return { status: 'skipped', text, reason: `${harness.configDir(home, rt.env)} does not exist, so ${harness.name} does not seem to be installed` };
+  const relocated = rt.env[harness.relocation];
+  const note = relocated !== undefined && relocated !== '' && !isAbsolute(relocated) ? `${harness.relocation} is set but is not an absolute path, so it was ignored` : null;
+  const result = (r: SkillResult): SkillResult => (note === null ? r : { ...r, reason: r.reason ? `${r.reason}; ${note}` : note });
+  if (mode === 'auto' && !isDirectory(harness.configDir(home, rt.env))) {
+    return result({ status: 'skipped', text, reason: `${harness.configDir(home, rt.env)} does not exist, so ${harness.name} does not seem to be installed` });
+  }
   let existing: string | null = null;
   try { existing = readFileSync(path, 'utf8'); } catch { /* absent or unreadable: written below */ }
-  if (existing === text) return { status: 'unchanged', path, text };
+  if (existing === text) return result({ status: 'unchanged', path, text });
+  if (mode === 'auto') {
+    const keep = (why: string): SkillResult => result({ status: 'kept', path, text, reason: `${why}; pass --skill write to replace it` });
+    if (isLink(path) || isLink(dirname(path))) return keep(`${path} is reached through a symlink, so it may be shared with another harness`);
+    if (existing !== null) {
+      const mark = MARKER.exec(existing);
+      if (mark === null) return keep(`${path} exists but was not written by acrm setup (it has no acrm marker)`);
+      const owner = harness.shared ? SHARED_MARK : agentName;
+      if (mark[2] !== owner) return keep(`${path} was written for the agent "${mark[2]}", not "${agentName}"`);
+    }
+  }
   try {
-    writeAtomically(path, text);
+    writeSkillFile(path, text);
   } catch (e) {
     if (mode === 'write') throw new AcrmError('internal', `could not write ${path}: ${codeOf(e)}`, 'fix the permissions on that directory, or run setup with --skill skip and store skill.text in your own instructions');
-    return { status: 'skipped', text, reason: `could not write ${path} (${codeOf(e)})` };
+    return result({ status: 'skipped', text, reason: `could not write ${path} (${codeOf(e)})` });
   }
-  return { status: 'written', path, text };
+  return result({ status: 'written', path, text });
 }
 
 // ---- doctor ----
@@ -155,6 +193,8 @@ interface Check { name: string; ok: boolean; level: 'error' | 'warn'; detail: st
 
 const pass = (name: string, level: Check['level'], detail: string): Check => ({ name, ok: true, level, detail, fix: null });
 const fail = (name: string, level: Check['level'], detail: string, fix: string): Check => ({ name, ok: false, level, detail, fix });
+/** A command line for a doctor fix: the absolute launcher, shell-quoted, so nothing depends on PATH. */
+const cmd = (rt: Runtime, rest: string): string => `${shellWord(launcherPath(rt))} ${rest}`;
 const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 200);
 
 const MIN_NODE = [22, 18];
@@ -183,11 +223,16 @@ function sqliteCheck(): Check {
 
 function homeCheck(rt: Runtime): Check {
   const home = rt.paths.home;
-  if (!isDirectory(home)) return fail('home', 'error', `${home} does not exist`, 'run `acrm setup --agent-name <your-name> --harness <your-harness>`');
+  if (!isDirectory(home)) return fail('home', 'error', `${home} does not exist`, `run ${cmd(rt, 'setup --agent-name <your-name> --harness <your-harness>')}`);
   try { accessSync(home, constants.R_OK | constants.W_OK | constants.X_OK); } catch {
     return fail('home', 'error', `${home} is not readable and writable by this user`, `fix the permissions: chmod u+rwx ${shellWord(home)}`);
   }
-  return pass('home', 'error', home);
+  const open: string[] = [];
+  const fixes: string[] = [];
+  const loose = (path: string): boolean => { try { return (statSync(path).mode & 0o077) !== 0; } catch { return false; } };
+  if (loose(home)) { open.push(`${home} can be entered by other users`); fixes.push(`chmod 700 ${shellWord(home)}`); }
+  if (loose(rt.paths.dbPath)) { open.push(`${rt.paths.dbPath} can be read by other users`); fixes.push(`chmod 600 ${shellWord(rt.paths.dbPath)}`); }
+  return open.length === 0 ? pass('home', 'error', home) : fail('home', 'warn', `${open.join('; ')}; it holds contacts and email bodies`, fixes.join('; '));
 }
 
 type Opened = { ok: true; raw: DatabaseSync; version: number } | { ok: false; check: Check };
@@ -195,7 +240,7 @@ type Opened = { ok: true; raw: DatabaseSync; version: number } | { ok: false; ch
 /** Opens the database read-only, without creating or migrating anything. */
 function openReadOnly(rt: Runtime): Opened {
   const path = rt.paths.dbPath;
-  const setup = 'run `acrm setup --agent-name <your-name> --harness <your-harness>`';
+  const setup = `run ${cmd(rt, 'setup --agent-name <your-name> --harness <your-harness>')}`;
   if (!existsSync(path)) return { ok: false, check: fail('database', 'error', `no database at ${path}`, setup) };
   let raw: DatabaseSync | null = null;
   try {
@@ -212,15 +257,15 @@ function openReadOnly(rt: Runtime): Opened {
     }
     if (version > newest) {
       raw.close();
-      return { ok: false, check: fail('database', 'error', `the database is at schema version ${version}, newer than this code (${newest})`, 'run `acrm update` to get a version that understands this database') };
+      return { ok: false, check: fail('database', 'error', `the database is at schema version ${version}, newer than this code (${newest})`, newerHint(rt)) };
     }
     raw.prepare('SELECT count(*) FROM sqlite_master').get();
     return { ok: true, raw, version };
   } catch (e) {
     raw?.close();
     const message = reason(e);
-    if (/locked|busy/i.test(message)) return { ok: false, check: fail('database', 'error', `the database is locked by another process (${message})`, 'wait a moment and run `acrm doctor` again; if it stays locked, find the process holding it (for example with lsof)') };
-    return { ok: false, check: fail('database', 'error', `the database cannot be read (${message})`, `it may be damaged: restore the newest file in ${rt.paths.backupsDir}, or keep the file for inspection and run \`acrm setup\` after moving it away`) };
+    if (/locked|busy/i.test(message)) return { ok: false, check: fail('database', 'error', `the database is locked by another process (${message})`, `wait a moment and run ${cmd(rt, 'doctor')} again; if it stays locked, find the process holding it (for example with lsof)`) };
+    return { ok: false, check: fail('database', 'error', `the database cannot be read (${message})`, `it may be damaged: restore the newest file in ${rt.paths.backupsDir}, or keep the file for inspection and run ${cmd(rt, 'setup ...')} after moving it away`) };
   }
 }
 
@@ -229,13 +274,13 @@ function databaseCheck(opened: Extract<Opened, { ok: true }>): Check {
   return pass('database', 'error', opened.version === newest ? `schema version ${opened.version}` : `schema version ${opened.version}; the next command migrates it to ${newest} (a backup is made first)`);
 }
 
-function chainCheck(raw: DatabaseSync): Check {
+function chainCheck(rt: Runtime, raw: DatabaseSync): Check {
   try {
     const report = verifyChain(raw);
     if (report.ok) return pass('chain', 'error', `${report.ops} operations, ${report.changes} changes, chain intact`);
-    return fail('chain', 'error', `${report.problems.length} problem(s) in the audit log, the first: ${report.problems[0]!.detail}`, 'the log was changed outside acrm: run `acrm audit verify` for the full list and compare with a backup under backups/');
+    return fail('chain', 'error', `${report.problems.length} problem(s) in the audit log, the first: ${report.problems[0]!.detail}`, `the log was changed outside acrm: run ${cmd(rt, 'audit verify --as <your-name>')} for the full list and compare with a backup under backups/`);
   } catch (e) {
-    return fail('chain', 'error', `the audit log could not be read (${reason(e)})`, 'run `acrm audit verify`; restore from a backup under backups/ if it fails the same way');
+    return fail('chain', 'error', `the audit log could not be read (${reason(e)})`, `run ${cmd(rt, 'audit verify --as <your-name>')}; restore from a backup under backups/ if it fails the same way`);
   }
 }
 
@@ -276,13 +321,16 @@ function skillCheck(rt: Runtime): Check {
   const found: { path: string; tag: string | null }[] = [];
   for (const h of Object.values(HARNESSES)) {
     const path = h.skillPath(userHome(rt), rt.env);
-    try { found.push({ path, tag: TAG.exec(readFileSync(path, 'utf8'))?.[1] ?? null }); } catch { /* not installed there */ }
+    try { found.push({ path, tag: MARKER.exec(readFileSync(path, 'utf8'))?.[1] ?? null }); } catch { /* not installed there */ }
   }
-  const setup = `run \`${shellWord(launcherPath(rt))} setup --agent-name <your-name> --harness <your-harness> --skill write\` (harness: ${Object.keys(HARNESSES).join(', ')}); for another harness, store the skill.text it returns in your own instructions`;
+  const setup = `run ${cmd(rt, 'setup --agent-name <your-name> --harness <your-harness> --skill write')} (harness: ${Object.keys(HARNESSES).join(', ')}); for another harness, store the skill.text it returns in your own instructions`;
   if (found.length === 0) return fail('skill', 'warn', 'no harness has the acrm skill, so a new session will not know about the CRM', setup);
   if (!found.some((f) => f.tag === current)) return fail('skill', 'warn', `the skill at ${found[0]!.path} is out of date`, setup);
   return pass('skill', 'warn', found.map((f) => f.path).join(', '));
 }
+
+const connectFix = (rt: Runtime, provider: string): string =>
+  `sign in again: run ${cmd(rt, 'help account connect')}, then follow ${join(rt.paths.appDir, 'docs', provider === 'gmail' ? 'email-gmail.md' : 'email-outlook.md')}`;
 
 function toAccount(row: Record<string, unknown>): AccountRow {
   return { id: String(row.id), provider: row.provider as AccountRow['provider'], address: String(row.address), client_id: String(row.client_id), tenant: (row.tenant as string | null) ?? null, is_default: row.is_default === 1, status: row.status as AccountRow['status'] };
@@ -291,25 +339,25 @@ function toAccount(row: Record<string, unknown>): AccountRow {
 async function accountsCheck(rt: Runtime, raw: DatabaseSync, online: boolean): Promise<Check> {
   let rows: AccountRow[];
   try { rows = (raw.prepare('SELECT * FROM email_accounts ORDER BY created_at, id').all() as Record<string, unknown>[]).map(toAccount); } catch (e) {
-    return fail('accounts', 'warn', `the accounts could not be read (${reason(e)})`, 'run `acrm account list`');
+    return fail('accounts', 'warn', `the accounts could not be read (${reason(e)})`, `run ${cmd(rt, 'account list --as <your-name>')}`);
   }
   if (rows.length === 0) return pass('accounts', 'warn', 'no email account is connected; sending email is not set up (see docs/email-gmail.md or docs/email-outlook.md)');
   const lines: string[] = [];
   const fixes: string[] = [];
   for (const a of rows) {
     let line = `${a.address} (${a.provider}): ${a.status}`;
-    if (a.status === 'needs_reauth') fixes.push(`acrm account connect ${a.provider} ...`);
+    if (a.status === 'needs_reauth') fixes.push(connectFix(rt, a.provider));
     if (online && a.status === 'connected') {
       try {
         const got = await accessToken(rt, a, { forceRefresh: true });
         if (got.ok) line += ', sign-in refreshed';
         else {
           line += `, refresh failed: ${got.message}`;
-          fixes.push(got.reauth ? `acrm account connect ${a.provider} ...` : 'check the network connection and run `acrm doctor --online` again');
+          fixes.push(got.reauth ? connectFix(rt, a.provider) : `check the network connection and run ${cmd(rt, 'doctor --online')} again`);
         }
       } catch (e) {
         line += `, refresh failed: ${reason(e)}`;
-        fixes.push('check the network connection and run `acrm doctor --online` again');
+        fixes.push(`check the network connection and run ${cmd(rt, 'doctor --online')} again`);
       }
     }
     lines.push(line);
@@ -338,7 +386,7 @@ function secretsCheck(rt: Runtime, raw: DatabaseSync | null): Check {
       try {
         const pending = JSON.parse(readFileSync(path, 'utf8')) as { expires_at?: unknown };
         if (typeof pending.expires_at === 'string' && Date.parse(pending.expires_at) < Date.parse(rt.deps.clock.now())) {
-          problems.push(`${name} is an expired sign-in`); fixes.push(`delete ${shellWord(path)}, or start again with \`acrm account connect\``);
+          problems.push(`${name} is an expired sign-in`); fixes.push(`delete ${shellWord(path)}, or start again as ${cmd(rt, 'help account connect')} describes`);
         }
       } catch { /* unreadable: not ours to judge */ }
     }
@@ -365,19 +413,19 @@ const doctor: CommandDef = {
   examples: ['acrm doctor', 'acrm doctor --online'],
   async meta(m, args: { online?: boolean }) {
     const rt = m.rt;
-    const guarded = (name: string, level: Check['level'], fn: () => Check): Check => { try { return fn(); } catch (e) { return fail(name, level, `the check itself failed: ${reason(e)}`, 'run `acrm doctor` again; report it if it repeats'); } };
+    const guarded = (name: string, level: Check['level'], fn: () => Check): Check => { try { return fn(); } catch (e) { return fail(name, level, `the check itself failed: ${reason(e)}`, `run ${cmd(rt, 'doctor')} again; report it if it repeats`); } };
     const checks: Check[] = [guarded('node', 'error', nodeCheck), guarded('sqlite', 'warn', sqliteCheck), guarded('home', 'error', () => homeCheck(rt))];
     const opened = openReadOnly(rt);
     try {
       if (opened.ok) {
-        checks.push(databaseCheck(opened), guarded('chain', 'error', () => chainCheck(opened.raw)));
+        checks.push(databaseCheck(opened), guarded('chain', 'error', () => chainCheck(rt, opened.raw)));
       } else {
         const why = 'not checked: the database check failed';
         checks.push(opened.check, fail('chain', 'error', why, opened.check.fix ?? ''));
       }
       checks.push(guarded('launcher', 'error', () => launcherCheck(rt)), guarded('path', 'warn', () => pathCheck(rt)), guarded('skill', 'warn', () => skillCheck(rt)));
       if (opened.ok) {
-        try { checks.push(await accountsCheck(rt, opened.raw, args.online === true)); } catch (e) { checks.push(fail('accounts', 'warn', `the check itself failed: ${reason(e)}`, 'run `acrm account list`')); }
+        try { checks.push(await accountsCheck(rt, opened.raw, args.online === true)); } catch (e) { checks.push(fail('accounts', 'warn', `the check itself failed: ${reason(e)}`, `run ${cmd(rt, 'account list --as <your-name>')}`)); }
       } else checks.push(fail('accounts', 'warn', 'not checked: the database check failed', opened.check.fix ?? ''));
       checks.push(guarded('secrets', 'warn', () => secretsCheck(rt, opened.ok ? opened.raw : null)), guarded('dev_endpoints', 'warn', () => devEndpointsCheck(rt)), guarded('mcp', 'warn', () => mcpCheck(rt)));
     } finally {
@@ -395,7 +443,9 @@ interface Ran { ok: boolean; out: string; err: string }
 
 /** Runs a program with its arguments as an array (no shell). Never rejects. */
 function run(rt: Runtime, file: string, args: string[], timeout = GIT_TIMEOUT_MS): Promise<Ran> {
-  const env = { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...Object.fromEntries(Object.entries(rt.env).filter((e): e is [string, string] => e[1] !== undefined)), GIT_TERMINAL_PROMPT: '0' };
+  // No GIT_* variable of the caller (GIT_DIR, GIT_WORK_TREE, GIT_INDEX_FILE ...) may point git at some other repository.
+  const inherited = Object.entries(rt.env).filter((e): e is [string, string] => e[1] !== undefined && !e[0].startsWith('GIT_'));
+  const env = { ...(process.env.PATH ? { PATH: process.env.PATH } : {}), ...Object.fromEntries(inherited), GIT_TERMINAL_PROMPT: '0' };
   return new Promise((done) => {
     execFile(file, args, { env, timeout, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
       const missing = (error as { code?: string } | null)?.code === 'ENOENT';

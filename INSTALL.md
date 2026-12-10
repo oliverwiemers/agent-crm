@@ -42,10 +42,10 @@ Rules for the whole install:
    5a. The app is not installed yet. Use the repository URL the person gave you. If they gave you a folder on this machine instead, use that folder's path in its place, which also works.
 
    ```
-   git clone <repo-url> ~/.agent-crm/app
+   mkdir -p -m 700 ~/.agent-crm && git clone <repo-url> ~/.agent-crm/app
    ```
 
-   Then check that the launcher exists:
+   The folder `~/.agent-crm` will hold the person's contacts and email, so it is created readable by their user only. Then check that the launcher exists:
 
    ```
    test -x ~/.agent-crm/app/bin/acrm && echo ok
@@ -77,6 +77,7 @@ Rules for the whole install:
 7. Make future sessions know about the CRM. Look at `data.skill.status` from step 6.
 
    - `written` or `unchanged`: the skill file is in place at `data.skill.path`. Nothing more to do. Tell the person at the end that a session already running may need a restart or a skill reload.
+   - `kept`: a skill file is already at `data.skill.path` and setup did not replace it, because it was written for another agent, was not written by setup, or is behind a symlink. `data.skill.reason` says which. Store the text in `data.skill.text` in your own persistent instructions or memory instead. Only if that file is really yours, run setup again with `--skill write` to replace it.
    - `skipped` and `data.skill.reason` says the harness is unknown (the usual case for a harness other than `claude-code`, `codex` and `hermes`): store the text in `data.skill.text` in your own persistent instructions or memory, under the name `agent-crm`, or as a skill file if your harness has skills. It already contains your name and the full launcher path. Do this now; it is the only way a later session learns that the CRM exists.
    - `skipped` and `data.skill.reason` says the harness folder does not exist: your harness keeps its settings somewhere else or is not installed under that name. Run setup again with the skill written anyway:
 
@@ -133,6 +134,6 @@ Rules for the whole install:
 
 ## Later
 
-- To update the app: `~/.agent-crm/app/bin/acrm update --as <name>`. Expect `ok` `true`. It runs `git pull --ff-only` and refuses when the folder has local changes.
+- To update the app: `~/.agent-crm/app/bin/acrm update --as <name>`. Expect `ok` `true`. It runs `git pull --ff-only` and refuses when the folder has local changes. If a command fails with `schema_changed` because the database is newer than the code, `update` cannot start either: run the `git -C ... pull --ff-only` command from the error's `hint`, then run the failed command again.
 - To see every command: `~/.agent-crm/app/bin/acrm help`. To see one command's arguments: `~/.agent-crm/app/bin/acrm help person upsert`.
 - The person's security notes are in `docs/security.md`. Do not change the permission settings of your harness for the CRM yourself.

@@ -9,9 +9,20 @@ The CRM is one command, `{{ACRM_BIN}}`. Every call prints one JSON object: `ok`,
 
 ## Who you are
 
-Your name in the CRM is `{{AGENT_NAME}}`. Put `--as {{AGENT_NAME}}` after the command (never before it, never as an environment prefix), so every command starts with `{{ACRM_BIN}} <group> <verb>`.
+{{#PRIVATE}}
+Your name in the CRM is `{{AGENT_NAME}}`. It belongs to the agent running in {{HARNESS}}, which registered it. Put `--as {{AGENT_NAME}}` after the command (never before it, never as an environment prefix).
 
-If that name looks like a placeholder (`<your-agent-name>`) or you are a different agent, find your name with `{{ACRM_BIN}} agent list --as <any-name>` or register with `{{ACRM_BIN}} setup --agent-name <your-harness-name> --harness <your-harness-name>`. Setup changes nothing if you already exist.
+If you are a different agent that also loads this file (some harnesses read other harnesses' skill folders), do not use that name. Register your own, once, as shown below, and use it instead of `{{AGENT_NAME}}` in every example.
+{{/PRIVATE}}
+{{#SHARED}}
+Several harnesses read this file, so no name is written in it. Choose your name once: your harness's name, for example `codex`. Register it as shown below, then put `--as <that name>` after every command (never before it, never as an environment prefix). In the examples, `{{AGENT_NAME}}` stands for that name.
+{{/SHARED}}
+
+To register (safe to repeat: it changes nothing if the name already exists, and `--skill skip` keeps it from touching any skill file):
+
+```
+{{ACRM_BIN}} setup --agent-name <your-harness-name> --harness <your-harness-name> --skill skip
+```
 
 ## Start of any CRM work
 
@@ -57,13 +68,13 @@ For an import of many rows use `batch`: JSON lines on stdin or from a file, one 
 Sending needs the person's approval. Never invent their words.
 
 1. Draft: `email draft` (above). It returns the email id.
-2. Ask to send. This does not send; it returns `approval_required` with a preview and a code:
+2. Ask to send. In `ask` mode (the default) this does not send: it returns `approval_required` with a preview and a code. In `auto` mode the first call sends, so show the person the draft and get their agreement before you call it:
 
 ```
 {{ACRM_BIN}} email send eml_<id> --reason "quote requested" --as {{AGENT_NAME}}
 ```
 
-3. Show the person the preview (recipients, subject, body) and ask. If they agree, send again with the code and their own words:
+3. In `ask` mode, show the person the preview (recipients, subject, body) and ask. If they agree, send again with the code and their own words:
 
 ```
 {{ACRM_BIN}} email send eml_<id> --approval-code <code> --attest-human "<the person's words>" --reason "quote requested" --as {{AGENT_NAME}}
@@ -97,8 +108,8 @@ Lifting a block takes the person's words and nothing else does it (no other comm
 {{ACRM_BIN}} audit revert op_<id> --reason "deleted by mistake" --as {{AGENT_NAME}}
 ```
 
-`audit log` lists operations (filter by `--agent`, `--command`, `--entity`), `audit history` shows one record's changes, `audit verify` checks the log was not altered. Revert undoes one operation. It cannot undo sends, policy or permission changes, or an address added to the never-email list.
+`audit log` lists operations (filter by `--agent`, `--command`, `--entity`), `audit history` shows one record's changes, `audit verify` checks the log was not altered. Revert undoes one operation. It cannot undo sends, policy or permission changes, or an address added to the never-email list, and a few others; the refusal's hint says why.
 
 ## Health and tools
 
-`{{ACRM_BIN}} doctor` checks the install and says how to fix each problem. If the CRM was registered as an MCP server (`{{ACRM_BIN}} mcp`), the same commands are the tools `acrm_help`, `acrm_run` and `acrm_send_email`; the server already knows your name.
+`{{ACRM_BIN}} doctor` checks the install and says how to fix each problem. If the CRM was registered as an MCP server (the launcher's `mcp` argument), the same commands are the tools `acrm_help`, `acrm_run` and `acrm_send_email`; the server already knows your name.

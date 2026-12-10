@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { HARNESSES, renderSkill, SHARED_AGENT_NAME, shellWord } from '../src/commands/install.ts';
@@ -19,10 +19,18 @@ function filesUnder(dir: string, prefix = ''): string[] {
   return readdirSync(dir, { withFileTypes: true }).flatMap((e) => (e.isDirectory() ? filesUnder(join(dir, e.name), `${prefix}${e.name}/`) : [`${prefix}${e.name}`])).sort();
 }
 
-test('renderSkill fills both placeholders and leaves none', () => {
-  const out = renderSkill(SKILL_TEMPLATE, { agentName: 'wendy', acrmBin: '/opt/acrm/bin/acrm' });
-  assert.ok(!/\{\{[A-Z_]+\}\}/.test(out), 'a placeholder is left');
+test('renderSkill fills every placeholder, keeps one identity variant, and leaves none', () => {
+  const vars = { agentName: 'wendy', acrmBin: '/opt/acrm/bin/acrm', harness: 'claude-code' };
+  const out = renderSkill(SKILL_TEMPLATE, vars);
+  assert.ok(!/\{\{[#/]?[A-Z_]+\}\}/.test(out), 'a placeholder or block marker is left');
   assert.ok(out.includes('--as wendy') && out.includes('/opt/acrm/bin/acrm brief'));
+  assert.match(out, /belongs to the agent running in claude-code/);
+  assert.doesNotMatch(out, /Several harnesses read this file/);
+  const shared = renderSkill(SKILL_TEMPLATE, { ...vars, agentName: SHARED_AGENT_NAME, shared: true });
+  assert.match(shared, /Several harnesses read this file/);
+  assert.doesNotMatch(shared, /belongs to the agent running in/);
+  assert.ok(!/\{\{[#/]?[A-Z_]+\}\}/.test(shared));
+  for (const text of [out, shared]) assert.ok(text.includes('setup --agent-name <your-harness-name> --harness <your-harness-name> --skill skip'));
   // A replacement text that looks like a replacement pattern is inserted literally.
   assert.equal(renderSkill('{{AGENT_NAME}}', { agentName: "$&$1'", acrmBin: 'x' }), "$&$1'");
   assert.ok(SKILL_TEMPLATE.split('\n').length < 120, 'the skill stays under 120 lines');
@@ -51,48 +59,83 @@ function words(line: string): string[] {
   return out;
 }
 
-test('every command line in skill/SKILL.md runs against a seeded environment without a usage or validation error', async (t) => {
-  const mail = fakeMail();
-  const env = makeEnv({ overrides: { mail } });
-  t.after(env.dispose);
-  await addAccount(env);
-  const dir = mkdtempSync(join(tmpdir(), 'acrm-skill-'));
-  t.after(() => rmSync(dir, { recursive: true, force: true }));
-  const people = join(dir, 'people.jsonl');
-  writeFileSync(people, `${JSON.stringify({ command: 'person upsert', args: { email: 'bo@example.com', name: 'Bo' } })}\n`);
-  const stdinFor: Record<string, string> = { 'draft.json': JSON.stringify({ to: ['ada@example.com'], subject: 'Quote', body_text: 'Hi Ada, the quote is attached.' }) };
+/** Command lines of the skill that are expected to be refused, by exact text (after the launcher), with the error code. */
+const EXPECTED_REFUSALS: Record<string, string> = {
+  'email send eml_<id> --reason "quote requested" --as tester': 'approval_required',
+  'email send eml_<id> --approval-code <code> --attest-human "<the person\'s words>" --reason "quote requested" --as tester': 'approval_required',
+  'email resolve eml_<id> --outcome sent --reason "found in Sent" --attest-human "<the person\'s words>" --as tester': 'conflict',
+  'suppression remove ada@example.com --reason "she asked to hear from us again" --attest-human "<the person\'s words>" --as tester': 'not_found',
+};
 
-  const rendered = renderSkill(SKILL_TEMPLATE, { agentName: 'tester', acrmBin: '{{BIN}}' });
-  const fenced: string[] = [];
-  let inside = false;
-  for (const line of rendered.split('\n')) {
-    if (line.startsWith('```')) { inside = !inside; continue; }
-    if (inside && line.startsWith('{{BIN}} ')) fenced.push(line.slice('{{BIN}} '.length));
-  }
-  assert.ok(fenced.length >= 15, `only ${fenced.length} example lines were found`);
+for (const shared of [false, true]) {
+  test(`every command in the ${shared ? 'shared' : 'private'} skill that starts with the launcher runs against a seeded environment and succeeds, except the listed refusals`, async (t) => {
+    const mail = fakeMail();
+    const env = makeEnv({ overrides: { mail } });
+    t.after(env.dispose);
+    await addAccount(env);
+    const dir = mkdtempSync(join(tmpdir(), 'acrm-skill-'));
+    t.after(() => rmSync(dir, { recursive: true, force: true }));
+    const people = join(dir, 'people.jsonl');
+    writeFileSync(people, `${JSON.stringify({ command: 'person upsert', args: { email: 'bo@example.com', name: 'Bo' } })}\n`);
+    const stdinFor: Record<string, string> = { 'draft.json': JSON.stringify({ to: ['ada@example.com'], subject: 'Quote', body_text: 'Hi Ada, the quote is attached.' }) };
 
-  const ids: Record<string, string> = {};
-  let ran = 0;
-  for (const line of fenced) {
-    let text = line;
-    let stdin = '';
-    const redirect = /\s<\s(\S+)$/.exec(text);
-    if (redirect) { stdin = stdinFor[redirect[1]!] ?? assert.fail(`no stdin for ${redirect[1]}`); text = text.slice(0, redirect.index); }
-    const argv = words(text).map((w) => w
-      .replace('people.jsonl', people)
-      .replace(/^(per|eml|op)_<id>$/, (m, p: string) => ids[p] ?? m)
-      .replace(/^<code>$/, 'not-a-code'));
-    const res = await env.cli(argv, stdin);
-    const body = JSON.parse(res.stdout) as { ok: boolean; op?: string; data?: { id?: string }; error?: { code: string; message: string } };
-    if (!body.ok) assert.ok(!['usage', 'validation'].includes(body.error!.code), `${line}\n=> ${res.stdout}`);
-    const id = body.data?.id;
-    if (typeof id === 'string') ids[id.split('_')[0]!] = id;
-    if (argv[0] === 'person' && body.op) ids.op = body.op;
-    ran++;
+    const rendered = renderSkill(SKILL_TEMPLATE, { agentName: 'tester', acrmBin: '{{BIN}}', harness: 'claude-code', shared });
+    const lines: string[] = [];
+    let fenced = false;
+    for (const line of rendered.split('\n')) {
+      if (line.startsWith('```')) { fenced = !fenced; continue; }
+      if (fenced) { if (line.startsWith('{{BIN}} ')) lines.push(line.slice('{{BIN}} '.length)); continue; }
+      for (const span of line.matchAll(/`\{\{BIN\}\} ([^`]+)`/g)) lines.push(span[1]!);
+    }
+    assert.ok(lines.length >= 16, `only ${lines.length} command lines were found`);
+    assert.ok(lines.some((l) => l.startsWith('setup --agent-name')), 'the registration command is run');
+    assert.ok(lines.includes('doctor'), 'an inline command is run too');
+
+    const seeded = await env.run('person upsert', { email: 'seed@example.com', name: 'Seed' }, { reason: 'seed' });
+    assert.ok(seeded.ok);
+    const ids: Record<string, string> = { per: (seeded.data as { id: string }).id, op: (await env.run('company upsert', { domain: 'seed.example', name: 'Seed Co' }, { reason: 'seed' })).op! };
+    const refused = new Set<string>();
+    for (const line of lines) {
+      let text = line;
+      let stdin = '';
+      const redirect = /\s<\s(\S+)$/.exec(text);
+      if (redirect) { stdin = stdinFor[redirect[1]!] ?? assert.fail(`no stdin for ${redirect[1]}`); text = text.slice(0, redirect.index); }
+      const argv = words(text).map((w) => w
+        .replace('people.jsonl', people)
+        .replaceAll('<your-harness-name>', 'harness-x')
+        .replace(/^(per|eml|op)_<id>$/, (m, p: string) => ids[p] ?? m)
+        .replace(/^<code>$/, 'not-a-code'));
+      const res = await env.cli(argv, stdin);
+      const body = JSON.parse(res.stdout) as { ok: boolean; op?: string; data?: { id?: string }; error?: { code: string; message: string } };
+      const expected = EXPECTED_REFUSALS[line];
+      if (expected === undefined) assert.equal(body.ok, true, `${line}\n=> ${res.stdout}`);
+      else {
+        assert.equal(body.ok, false, `${line} was expected to be refused with ${expected}`);
+        assert.equal(body.error!.code, expected, `${line}\n=> ${res.stdout}`);
+        refused.add(line);
+      }
+      const id = body.data?.id;
+      if (typeof id === 'string') ids[id.split('_')[0]!] = id;
+    }
+    assert.deepEqual([...refused].sort(), Object.keys(EXPECTED_REFUSALS).sort(), 'every listed refusal occurs in the skill');
+    assert.equal(mail.calls.length, 0, 'no example sends an email');
+    assert.ok(ids.eml && ids.per && ids.op, `the examples did not seed ${JSON.stringify(ids)}`);
+  });
+}
+
+test('the Claude Code and Codex MCP snippets are exact, and a POSIX shell splits them into the expected arguments (launcher path with a space)', () => {
+  const bin = '/opt/my app/bin/acrm';
+  const cases: [string, string, string[]][] = [
+    ['claude-code', "claude mcp add --scope user acrm --env ACRM_AGENT=wendy -- '/opt/my app/bin/acrm' mcp", ['claude', 'mcp', 'add', '--scope', 'user', 'acrm', '--env', 'ACRM_AGENT=wendy', '--', bin, 'mcp']],
+    ['codex', "codex mcp add acrm --env ACRM_AGENT=wendy -- '/opt/my app/bin/acrm' mcp", ['codex', 'mcp', 'add', 'acrm', '--env', 'ACRM_AGENT=wendy', '--', bin, 'mcp']],
+  ];
+  for (const [name, exact, args] of cases) {
+    const snippet = HARNESSES[name]!.mcpSnippet(bin, 'wendy');
+    assert.equal(snippet, exact, name);
+    const split = spawnSync('sh', ['-c', `printf '%s\\n' ${snippet}`], { encoding: 'utf8' });
+    assert.equal(split.status, 0, split.stderr);
+    assert.deepEqual(split.stdout.split('\n').slice(0, -1), args, name);
   }
-  assert.equal(ran, fenced.length);
-  assert.equal(mail.calls.length, 0, 'no example sends an email');
-  assert.ok(ids.eml && ids.per && ids.op, `the examples did not seed ${JSON.stringify(ids)}`);
 });
 
 const setupArgs = (harness: string, extra: Record<string, unknown> = {}) => ({ agent_name: 'alpha', harness, no_link: true, ...extra });
@@ -108,7 +151,7 @@ test('setup writes the skill for claude-code when ~/.claude exists, and only ret
   assert.ok(!/\{\{/.test(absent.skill.text));
   assert.deepEqual(filesUnder(home), [], 'nothing is written without the harness directory');
   assert.ok(absent.next_steps.some((s: string) => /skill\.text/.test(s) && /persistent instructions/.test(s)));
-  assert.match(absent.mcp.snippet, /^claude mcp add --scope user --env ACRM_AGENT=alpha --transport stdio acrm --\S+ mcp$/);
+  assert.match(absent.mcp.snippet, /^claude mcp add --scope user acrm --env ACRM_AGENT=alpha -- \S+ mcp$/);
 
   mkdirSync(join(home, '.claude'));
   const present = await env.ok('setup', setupArgs('claude-code'));
@@ -138,7 +181,7 @@ test('I15: second setup reports skill unchanged and rewrites nothing', async (t)
   assert.equal(after.ino, before.ino);
   assert.deepEqual(filesUnder(join(home, '.claude')), ['skills/agent-crm/SKILL.md']);
   // A changed file is put right.
-  writeFileSync(path, 'stale');
+  writeFileSync(path, first.skill.text.replace(/<!-- acrm skill [0-9a-f]{12} /, '<!-- acrm skill 000000000000 ').replace('belongs to the agent', 'belonged to the agent'));
   assert.equal((await env.ok('setup', { agent_name: 'alpha', harness: 'claude-code' })).skill.status, 'written');
   assert.equal(readFileSync(path, 'utf8'), first.skill.text);
 });
@@ -226,14 +269,13 @@ test('a harness directory that is a file, or read-only, is reported as skipped w
 
   if (process.getuid?.() === 0) return; // root can write anywhere
   const env2 = makeEnv({ setup: false });
-  t.after(() => { chmodSync(join(userHome(env2), '.codex'), 0o700); env2.dispose(); });
-  mkdirSync(join(userHome(env2), '.hermes'));
-  chmodSync(join(userHome(env2), '.hermes'), 0o500);
+  const hermes = join(userHome(env2), '.hermes');
+  t.after(() => { chmodSync(hermes, 0o700); env2.dispose(); });
+  mkdirSync(hermes);
+  chmodSync(hermes, 0o500);
   const readOnly = await env2.ok('setup', setupArgs('hermes'));
   assert.equal(readOnly.skill.status, 'skipped');
   assert.match(readOnly.next_steps.join('\n'), /could not write/);
-  chmodSync(join(userHome(env2), '.hermes'), 0o700);
-  mkdirSync(join(userHome(env2), '.codex'));
 });
 
 test('a home with a space in its path: next steps and the skill quote the launcher', async (t) => {
@@ -458,4 +500,164 @@ test('update: a pull that fails is provider_error with git\'s message', async (t
   assert.equal(out.ok, false);
   assert.equal((out as { error: { code: string } }).error.code, 'provider_error');
   assert.match((out as { error: { message: string } }).error.message, /^git said: .*(fatal|error)/is);
+});
+
+// ---- a skill file that is not this agent's ----
+
+const skillFile = (env: TestEnv, ...parts: string[]): string => join(userHome(env), ...parts);
+const claudePath = (env: TestEnv): string => skillFile(env, '.claude', 'skills', 'agent-crm', 'SKILL.md');
+
+test('setup for a second agent keeps the first agent\'s skill file; --skill write replaces it', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  mkdirSync(skillFile(env, '.claude'));
+  const first = await env.ok('setup', setupArgs('claude-code'));
+  assert.equal(first.skill.status, 'written');
+  const kept = await env.ok('setup', { agent_name: 'beta', harness: 'claude-code', no_link: true });
+  assert.equal(kept.skill.status, 'kept');
+  assert.equal(kept.skill.path, claudePath(env));
+  assert.match(kept.skill.reason, /written for the agent "alpha", not "beta"/);
+  assert.match(kept.skill.reason, /--skill write/);
+  assert.match(kept.skill.text, /--as beta/, 'the text is still returned');
+  assert.equal(readFileSync(claudePath(env), 'utf8'), first.skill.text);
+  assert.ok(kept.next_steps.some((s: string) => /left as it is/.test(s) && /--skill write/.test(s)));
+  const replaced = await env.ok('setup', { agent_name: 'beta', harness: 'claude-code', no_link: true, skill: 'write' });
+  assert.equal(replaced.skill.status, 'written');
+  assert.match(readFileSync(claudePath(env), 'utf8'), /--as beta/);
+});
+
+test('a skill file with no acrm marker is kept in auto mode and replaced by write', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  mkdirSync(join(skillFile(env, '.hermes'), 'skills', 'agent-crm'), { recursive: true });
+  const path = skillFile(env, '.hermes', 'skills', 'agent-crm', 'SKILL.md');
+  writeFileSync(path, 'my own notes');
+  const kept = await env.ok('setup', setupArgs('hermes'));
+  assert.equal(kept.skill.status, 'kept');
+  assert.match(kept.skill.reason, /no acrm marker/);
+  assert.equal(readFileSync(path, 'utf8'), 'my own notes');
+  assert.equal((await env.ok('setup', setupArgs('hermes', { skill: 'write' }))).skill.status, 'written');
+  assert.match(readFileSync(path, 'utf8'), /--as alpha/);
+});
+
+test('a symlinked skill file or skill directory is kept in auto mode; write goes through it and leaves the link', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  const elsewhere = mkdtempSync(join(tmpdir(), 'acrm-link-'));
+  t.after(() => rmSync(elsewhere, { recursive: true, force: true }));
+  const dir = skillFile(env, '.claude', 'skills', 'agent-crm');
+  mkdirSync(dir, { recursive: true });
+  const target = join(elsewhere, 'shared-skill.md');
+  writeFileSync(target, 'shared by someone');
+  symlinkSync(target, claudePath(env));
+  const file = await env.ok('setup', setupArgs('claude-code'));
+  assert.equal(file.skill.status, 'kept');
+  assert.match(file.skill.reason, /symlink/);
+  assert.equal(readFileSync(target, 'utf8'), 'shared by someone');
+  const forced = await env.ok('setup', setupArgs('claude-code', { skill: 'write' }));
+  assert.equal(forced.skill.status, 'written');
+  assert.equal(lstatSync(claudePath(env)).isSymbolicLink(), true, 'the link stays');
+  assert.equal(readFileSync(target, 'utf8'), forced.skill.text);
+  // The same with the directory a link.
+  const env2 = makeEnv({ setup: false });
+  t.after(env2.dispose);
+  mkdirSync(skillFile(env2, '.claude', 'skills'), { recursive: true });
+  const realDir = join(elsewhere, 'real-dir');
+  mkdirSync(realDir);
+  symlinkSync(realDir, skillFile(env2, '.claude', 'skills', 'agent-crm'));
+  const dirKept = await env2.ok('setup', setupArgs('claude-code'));
+  assert.equal(dirKept.skill.status, 'kept');
+  assert.deepEqual(readdirSync(realDir), []);
+  const dirForced = await env2.ok('setup', setupArgs('claude-code', { skill: 'write' }));
+  assert.equal(dirForced.skill.status, 'written');
+  assert.equal(lstatSync(skillFile(env2, '.claude', 'skills', 'agent-crm')).isSymbolicLink(), true);
+  assert.equal(readFileSync(join(realDir, 'SKILL.md'), 'utf8'), dirForced.skill.text);
+});
+
+test('the same agent running setup again after the template changed gets written; the shared location is unchanged for any agent', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  mkdirSync(skillFile(env, '.claude'));
+  mkdirSync(skillFile(env, '.codex'));
+  const real = env.rt.paths.appDir;
+  assert.equal((await env.ok('setup', setupArgs('claude-code'))).skill.status, 'written');
+  const codex = await env.ok('setup', setupArgs('codex'));
+  assert.equal(codex.skill.status, 'written');
+  const other = await env.ok('setup', { agent_name: 'beta', harness: 'codex', no_link: true });
+  assert.equal(other.skill.status, 'unchanged', 'the shared skill names no agent');
+  // A newer template.
+  const app = mkdtempSync(join(tmpdir(), 'acrm-app-'));
+  t.after(() => rmSync(app, { recursive: true, force: true }));
+  mkdirSync(join(app, 'skill'));
+  writeFileSync(join(app, 'skill', 'SKILL.md'), `${SKILL_TEMPLATE}\nOne more line.\n`);
+  env.rt.paths.appDir = app;
+  const again = await env.ok('setup', setupArgs('claude-code'));
+  assert.equal(again.skill.status, 'written');
+  assert.match(readFileSync(claudePath(env), 'utf8'), /One more line/);
+  assert.equal((await env.ok('setup', { agent_name: 'beta', harness: 'codex', no_link: true })).skill.status, 'written', 'a changed template is written to the shared file too');
+  assert.notEqual(real, app);
+});
+
+test('--skill skip does not read the skill template, writes nothing and returns no text', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  mkdirSync(skillFile(env, '.claude'));
+  const empty = mkdtempSync(join(tmpdir(), 'acrm-noskill-'));
+  t.after(() => rmSync(empty, { recursive: true, force: true }));
+  env.rt.paths.appDir = empty; // no skill/SKILL.md here
+  const out = await env.ok('setup', setupArgs('claude-code', { skill: 'skip' }));
+  assert.deepEqual(out.skill, { status: 'skipped', text: null, reason: 'skill is skip' });
+  assert.deepEqual(filesUnder(userHome(env)), []);
+  assert.ok(out.next_steps.some((s: string) => /skipped as asked/.test(s)));
+});
+
+test('a relocation variable that is not an absolute path is mentioned in the skill result\'s reason', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  env.rt.env.CLAUDE_CONFIG_DIR = 'relative/dir';
+  const out = await env.ok('setup', setupArgs('claude-code'));
+  assert.equal(out.skill.status, 'skipped');
+  assert.match(out.skill.reason, /CLAUDE_CONFIG_DIR is set but is not an absolute path, so it was ignored/);
+});
+
+test('a fresh setup creates the home 0700 and the database 0600', async (t) => {
+  const env = makeEnv({ setup: false });
+  t.after(env.dispose);
+  await env.ok('setup', setupArgs('generic'));
+  assert.equal(statSync(env.home).mode & 0o777, 0o700);
+  assert.equal(statSync(env.rt.paths.dbPath).mode & 0o777, 0o600);
+});
+
+test('update ignores GIT_* variables of the caller', async (t) => {
+  const { upstream, app } = appRepo(t);
+  const other = mkdtempSync(join(tmpdir(), 'acrm-other-'));
+  t.after(() => rmSync(other, { recursive: true, force: true }));
+  git(other, 'init', '-q');
+  const env = makeEnv({ env: { GIT_DIR: join(other, '.git'), GIT_WORK_TREE: other, GIT_INDEX_FILE: join(other, 'nope') } });
+  t.after(env.dispose);
+  env.rt.paths.appDir = app;
+  newUpstreamCommit(upstream, 1);
+  const out = await env.ok('update');
+  assert.equal(out.changed, true);
+  assert.equal(git(app, 'rev-parse', 'HEAD'), git(upstream, 'rev-parse', 'HEAD'));
+});
+
+test('update on a detached HEAD or a branch with no upstream is a clear provider_error and changes nothing', async (t) => {
+  for (const kind of ['detached', 'no-upstream'] as const) {
+    const { upstream, app } = appRepo(t);
+    const env = makeEnv();
+    t.after(env.dispose);
+    env.rt.paths.appDir = app;
+    newUpstreamCommit(upstream, 1);
+    if (kind === 'detached') git(app, 'checkout', '-q', '--detach');
+    else git(app, 'checkout', '-q', '-b', 'feature');
+    const before = git(app, 'rev-parse', 'HEAD');
+    const out = await env.run('update');
+    assert.equal(out.ok, false, kind);
+    const error = (out as { error: { code: string; message: string; hint: string } }).error;
+    assert.equal(error.code, 'provider_error', kind);
+    assert.match(error.message, /^git said: .+/, kind);
+    assert.match(error.hint, /upstream|network/, kind);
+    assert.equal(git(app, 'rev-parse', 'HEAD'), before, kind);
+  }
 });

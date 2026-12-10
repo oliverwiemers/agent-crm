@@ -59,7 +59,7 @@ const setup: CommandDef = {
       agent_name: { type: 'string', pattern: AGENT_NAME_PATTERN, description: 'the name this agent will pass as --as' },
       harness: { type: 'string', minLength: 1, maxLength: 100, default: 'generic', description: 'which agent harness this is, for example claude-code' },
       no_link: { type: 'boolean', description: 'do not link acrm into ~/.local/bin' },
-      skill: { type: 'string', enum: ['auto', 'write', 'skip'], default: 'auto', description: 'auto writes the skill file for a known harness whose config directory exists; write creates the directory too; skip writes nothing' },
+      skill: { type: 'string', enum: ['auto', 'write', 'skip'], default: 'auto', description: 'auto writes the skill file for a known harness whose config directory exists, and keeps a file that was written for another agent; write creates the directory too and replaces any file; skip writes nothing and returns no text' },
     },
   },
   examples: ['acrm setup --agent-name wendy --harness claude-code'],
@@ -94,6 +94,10 @@ const setup: CommandDef = {
 };
 
 function skillSteps(skill: SkillResult): string[] {
+  if (skill.status === 'kept') {
+    return [`${skill.path} was left as it is (${skill.reason}). Store skill.text in your own persistent instructions, or replace the file with --skill write if it is yours`];
+  }
+  if (skill.status === 'skipped' && skill.text === null) return ['The skill file was skipped as asked; nothing was written'];
   if (skill.status === 'skipped') {
     return [`No skill file was written${skill.reason ? ` (${skill.reason})` : ''}. So that later sessions know about the CRM, store skill.text in your own persistent instructions or memory, as a skill named agent-crm if your harness has skills`];
   }
