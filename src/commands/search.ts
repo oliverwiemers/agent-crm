@@ -6,6 +6,7 @@ import { dealSpec } from './deals.ts';
 import { getPolicy } from './policy.ts';
 import { ensureLowerFunction, present, requireRow, tableForId } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
+import { cutText } from '../core/validate.ts';
 
 type Row = Record<string, unknown>;
 
@@ -115,7 +116,7 @@ const contextCommand: CommandDef = {
     const id: string = args.id;
     const table = tableForId(id);
     if (!table || !TYPES.some((t) => t.table === table)) {
-      throw new AcrmError('validation', `"${id.slice(0, 100)}" is not the id of a person, company, deal, activity, task or email`, 'find an id with `acrm search "<words>"`, then run `acrm context <id>`');
+      throw new AcrmError('validation', `"${cutText(id, 100)}" is not the id of a person, company, deal, activity, task or email`, 'find an id with `acrm search "<words>"`, then run `acrm context <id>`');
     }
     let record: Row;
     try { record = requireRow(ctx.db, table, id); } catch (e) {

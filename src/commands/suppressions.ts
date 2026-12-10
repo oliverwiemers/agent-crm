@@ -1,6 +1,6 @@
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
-import { addressForm } from '../core/validate.ts';
+import { addressForm, cutText } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { addressProblem } from '../email/mime.ts';
 
@@ -17,9 +17,9 @@ const addressArg = (what: string): Schema => ({ type: 'string', minLength: 1, ma
 
 function suppressionAddress(address: string): string {
   const form = addressForm(address);
-  if (!form.ok) throw refusal(`address "${address.slice(0, 60)}" ${form.message}`, 'give one plain address with no hidden characters, for example ada@example.com');
+  if (!form.ok) throw refusal(`address "${cutText(address, 60)}" ${form.message}`, 'give one plain address with no hidden characters, for example ada@example.com');
   const problem = addressProblem(form.value);
-  if (problem) throw refusal(`address "${address.slice(0, 60)}" ${problem.message}`, problem.hint);
+  if (problem) throw refusal(`address "${cutText(address, 60)}" ${problem.message}`, problem.hint);
   return form.value;
 }
 

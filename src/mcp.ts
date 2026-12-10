@@ -21,7 +21,7 @@ import { execute, refuse } from './core/pipeline.ts';
 import { mcpToolFor } from './core/registry.ts';
 import type { McpTool, Registry } from './core/registry.ts';
 import type { Envelope, Globals, Invocation, Runtime } from './core/types.ts';
-import { validate } from './core/validate.ts';
+import { cutText, validate } from './core/validate.ts';
 import type { Schema } from './core/validate.ts';
 import { VERSION } from './version.ts';
 
@@ -143,8 +143,8 @@ const rpcError = (code: number, message: string, data?: unknown): { error: { cod
 function clientInfoOf(value: unknown): ClientInfo | undefined {
   if (!isObject(value)) return undefined;
   const info: ClientInfo = {};
-  if (typeof value.name === 'string') info.name = value.name.slice(0, MAX_CLIENT_FIELD_CHARS);
-  if (typeof value.version === 'string') info.version = value.version.slice(0, MAX_CLIENT_FIELD_CHARS);
+  if (typeof value.name === 'string') info.name = cutText(value.name, MAX_CLIENT_FIELD_CHARS);
+  if (typeof value.version === 'string') info.version = cutText(value.version, MAX_CLIENT_FIELD_CHARS);
   return info.name === undefined && info.version === undefined ? undefined : info;
 }
 
@@ -267,7 +267,7 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
   const toolCall = async (params: Json | undefined, modern: Modern | null): Promise<Outcome> => {
     if (params === undefined || typeof params.name !== 'string') return rpcError(INVALID_PARAMS, 'tools/call needs params.name (a string)');
     const tool = TOOLS.find((t) => t.name === params.name);
-    if (tool === undefined) return rpcError(INVALID_PARAMS, `Unknown tool: ${params.name.slice(0, 100)}`);
+    if (tool === undefined) return rpcError(INVALID_PARAMS, `Unknown tool: ${cutText(params.name, 100)}`);
     // `arguments` must be an object when present (the schema says so), so anything else is a malformed request, not a tool misfit.
     if (params.arguments !== undefined && !isObject(params.arguments)) return rpcError(INVALID_PARAMS, 'arguments must be an object');
     const envelope = await runTool(rt, registry, tool, params.arguments, modern === null ? client : modern.clientInfo);
@@ -292,7 +292,7 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
 
   const handleRequest = (id: string | number, method: string, rawParams: unknown): void => {
     if (!['ping', 'initialize', 'server/discover', 'tools/list', 'tools/call'].includes(method)) {
-      answer(id, rpcError(METHOD_NOT_FOUND, `Method not found: ${method.slice(0, 100)}`));
+      answer(id, rpcError(METHOD_NOT_FOUND, `Method not found: ${cutText(method, 100)}`));
       return;
     }
     if (method === 'ping') { answer(id, { result: {} }); return; }

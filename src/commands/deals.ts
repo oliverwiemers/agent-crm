@@ -5,13 +5,14 @@ import { crudCommands, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { line } from '../core/hint.ts';
 import { DAY_MS } from '../core/clock.ts';
+import { cutText } from '../core/validate.ts';
 
 const CLOSED = ['won', 'lost'];
 
 function checkStage(ctx: HandlerCtx, stage: unknown): string {
   const stages = getPolicy<string[]>(ctx.db, 'deals.stages');
   if (typeof stage !== 'string' || !stages.includes(stage)) {
-    throw new AcrmError('validation', `"${String(stage).slice(0, 100)}" is not a deal stage`, `use one of: ${stages.join(', ')}; with the person's approval an admin can change them with \`${line('policy set', `deals.stages '${JSON.stringify([...stages, '<new stage>'])}'`)}\``, { stages });
+    throw new AcrmError('validation', `"${cutText(String(stage), 100)}" is not a deal stage`, `use one of: ${stages.join(', ')}; with the person's approval an admin can change them with \`${line('policy set', `deals.stages '${JSON.stringify([...stages, '<new stage>'])}'`)}\``, { stages });
   }
   return stage;
 }

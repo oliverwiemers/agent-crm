@@ -416,3 +416,25 @@ test('failed commands leave audited tables untouched', async () => {
     });
   }), params);
 });
+
+// Text around every place where stored text is cut (names 100, refusals 200, sessions and keys 200, reasons 2000): an astral
+// character or a lone surrogate sits just before, on or just after the cut, in each text field a caller controls.
+const CUTS = [100, 200, 2000];
+const SPECIALS = ['🎉', '\ud83c', '\udc00', '\udc00\ud83c', 'é'];
+const awkwardText = fc.record({ cut: fc.constantFrom(...CUTS), offset: fc.integer({ min: -2, max: 1 }), special: fc.constantFrom(...SPECIALS), tail: fc.integer({ min: 0, max: 3 }) })
+  .map(({ cut, offset, special, tail }) => `${'a'.repeat(Math.max(0, cut + offset))}${special}${'b'.repeat(tail)}`);
+const FIELDS = ['reason', 'session', 'idempotencyKey', 'attestHuman', 'as', 'command', 'arg name', 'arg value'] as const;
+
+test('I3: a refused or accepted call with awkward text in any caller field leaves audit verify ok', async () => {
+  await fc.assert(fc.asyncProperty(fc.constantFrom(...FIELDS), awkwardText, fc.boolean(), async (field, text, short) => {
+    await withEnv(async (env, db) => {
+      await env.ok('agent whoami');
+      const value = short ? text.slice(-3) : text;
+      const command = field === 'command' ? `person ${value}` : 'person add';
+      const args: Record<string, unknown> = field === 'arg name' ? { name: 'Ada', [value]: 1 } : { name: field === 'arg value' ? value : 'Ada' };
+      const globals = field === 'command' || field.startsWith('arg') ? {} : { [field]: value };
+      await env.run(command, args, globals);
+      assert.deepEqual(verifyChain(db).problems, [], `${field} ${JSON.stringify(value.slice(-6))}`);
+    });
+  }), params);
+});

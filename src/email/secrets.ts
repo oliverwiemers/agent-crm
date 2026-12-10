@@ -3,6 +3,7 @@ import { chmodSync, mkdirSync, readFileSync, renameSync, rmSync, writeFileSync }
 import { join } from 'node:path';
 import { AcrmError } from '../core/errors.ts';
 import type { Runtime } from '../core/types.ts';
+import { cutText } from '../core/validate.ts';
 
 /**
  * Tokens and pending sign-ins live as one JSON file per secret in `<home>/secrets/` (0700), each file 0600, never in the database.
@@ -11,7 +12,7 @@ import type { Runtime } from '../core/types.ts';
 const NAME = /^[a-z0-9_-]{1,200}$/;
 
 function secretPath(rt: Runtime, name: string): string {
-  if (!NAME.test(name)) throw new AcrmError('internal', `invalid secret name "${name.slice(0, 60)}"`, 'secret names are lower-case letters, digits, _ and - only');
+  if (!NAME.test(name)) throw new AcrmError('internal', `invalid secret name "${cutText(name, 60)}"`, 'secret names are lower-case letters, digits, _ and - only');
   return join(rt.paths.secretsDir, `${name}.json`);
 }
 

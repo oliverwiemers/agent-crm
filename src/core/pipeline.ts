@@ -12,7 +12,7 @@ import { unknownCommand } from './suggest.ts';
 import { ROLE_RANK } from './registry.ts';
 import type { CommandDef, HandlerCtx, Registry } from './registry.ts';
 import type { Actor, Envelope, Globals, Invocation, Role, Runtime, SendMode } from './types.ts';
-import { isWellFormed, validate } from './validate.ts';
+import { cutText, isWellFormed, validate } from './validate.ts';
 
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
@@ -29,7 +29,7 @@ const MAX_SESSION_CHARS = 200;
 const MAX_IDEMPOTENCY_KEY_CHARS = 200;
 const REFUSAL_TEXT_CHARS = 200;
 const BUSY_AFTER_EFFECT_HINT = "the effect may already have happened; check the record's state with the matching get command before doing anything again";
-const cut = (text: string): string => (text.length > MAX_NAME_CHARS ? text.slice(0, MAX_NAME_CHARS) : text);
+const cut = (text: string): string => cutText(text, MAX_NAME_CHARS);
 
 /** Maps anything thrown (handlers, SQLite, openDb) onto an AcrmError. */
 export function toAcrmError(rt: Runtime, e: unknown): AcrmError {
@@ -100,7 +100,7 @@ function boundValue(value: unknown): unknown {
 /** Free text from the caller. Unidentified callers and oversize values are stored cut short. */
 function boundedText(text: string | undefined, limit: number, identified: boolean): string | null {
   if (text === undefined) return null;
-  return identified && text.length <= limit ? text : text.slice(0, REFUSAL_TEXT_CHARS);
+  return identified && text.length <= limit ? text : cutText(text, REFUSAL_TEXT_CHARS);
 }
 
 function project(data: unknown, fields: string[] | undefined): unknown {

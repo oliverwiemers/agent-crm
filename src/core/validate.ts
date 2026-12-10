@@ -109,6 +109,15 @@ export const MAX_DEPTH = 32;
 
 /** Node 22 has String.prototype.isWellFormed; the ES2023 type library does not declare it. */
 export const isWellFormed = (s: string): boolean => (s as unknown as { isWellFormed(): boolean }).isWellFormed();
+/** The text with every lone surrogate replaced by U+FFFD: exactly what SQLite stores for it. */
+export const wellFormed = (s: string): string => (s as unknown as { toWellFormed(): string }).toWellFormed();
+
+/** At most `max` UTF-16 units of `text`, cut on a code point boundary: a character split in two is left out whole. */
+export function cutText(text: string, max: number): string {
+  if (text.length <= max) return text;
+  const splitsPair = max > 0 && /[\ud800-\udbff]/.test(text[max - 1]!) && /[\udc00-\udfff]/.test(text[max]!);
+  return text.slice(0, splitsPair ? max - 1 : max);
+}
 
 /**
  * What no argument may be, whatever its schema: nested deeper than MAX_DEPTH, or holding a string (a value or a property name) that is not

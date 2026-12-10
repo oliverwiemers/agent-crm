@@ -12,6 +12,7 @@ import { MIGRATIONS } from '../core/migrations.ts';
 import { shellWord } from '../core/shell.ts';
 import type { CommandDef } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
+import { cutText } from '../core/validate.ts';
 import type { AccountRow, Runtime } from '../core/types.ts';
 import { accessToken, accountSecretName, endpoints } from '../email/oauth.ts';
 
@@ -176,8 +177,8 @@ export function installSkill(rt: Runtime, harnessName: string, agentName: string
   const harness = HARNESSES[harnessName];
   const text = skillText(rt, agentName, harnessName, harness?.shared === true);
   if (!harness) {
-    if (mode === 'write') throw new AcrmError('validation', `skill write needs a known harness, and "${harnessName.slice(0, 100)}" is not one`, `use --harness ${Object.keys(HARNESSES).join(', ')}; for any other harness store skill.text in your own instructions`);
-    return { status: 'skipped', text, reason: `no known skill location for harness "${harnessName.slice(0, 100)}"` };
+    if (mode === 'write') throw new AcrmError('validation', `skill write needs a known harness, and "${cutText(harnessName, 100)}" is not one`, `use --harness ${Object.keys(HARNESSES).join(', ')}; for any other harness store skill.text in your own instructions`);
+    return { status: 'skipped', text, reason: `no known skill location for harness "${cutText(harnessName, 100)}"` };
   }
   const home = userHome(rt);
   const path = harness.skillPath(home, rt.env);
@@ -217,7 +218,7 @@ const pass = (name: string, level: Check['level'], detail: string): Check => ({ 
 const fail = (name: string, level: Check['level'], detail: string, fix: string): Check => ({ name, ok: false, level, detail, fix });
 /** A command line for a doctor fix: the absolute launcher, shell-quoted, so nothing depends on PATH. */
 const cmd = (rt: Runtime, rest: string): string => `${shellWord(launcherPath(rt))} ${rest}`;
-const reason = (e: unknown): string => (e instanceof Error ? e.message : String(e)).slice(0, 200);
+const reason = (e: unknown): string => cutText(e instanceof Error ? e.message : String(e), 200);
 
 const MIN_NODE = [22, 18];
 const newestSchema = (): number => Math.max(...MIGRATIONS.map((m) => m.version));
@@ -484,7 +485,7 @@ function run(rt: Runtime, file: string, args: string[], timeout = GIT_TIMEOUT_MS
   return new Promise((done) => {
     execFile(file, args, { env, timeout, maxBuffer: 1 << 20 }, (error, stdout, stderr) => {
       const missing = (error as { code?: string } | null)?.code === 'ENOENT';
-      done({ ok: error === null, out: String(stdout).trim(), err: missing ? `${file} was not found` : (String(stderr).trim() || (error?.message ?? '')).slice(0, 300) });
+      done({ ok: error === null, out: String(stdout).trim(), err: missing ? `${file} was not found` : cutText(String(stderr).trim() || (error?.message ?? ''), 300) });
     });
   });
 }

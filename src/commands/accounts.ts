@@ -6,7 +6,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { ErrorCode } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx, StageOutcome } from '../core/registry.ts';
 import type { Runtime } from '../core/types.ts';
-import { addressForm } from '../core/validate.ts';
+import { addressForm, cutText } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { consentUrl, exchangeGmailCode } from '../email/gmail.ts';
 import type { PendingGmail } from '../email/gmail.ts';
@@ -53,7 +53,7 @@ function readCredentialsFile(path: string): { clientId: string; secret?: string 
   try {
     json = JSON.parse(readFileSync(resolve(path), 'utf8'));
   } catch {
-    throw refusal(`credentials_file "${path.slice(0, 200)}" cannot be read as JSON`, where);
+    throw refusal(`credentials_file "${cutText(path, 200)}" cannot be read as JSON`, where);
   }
   const client = json?.installed ?? json?.web;
   if (typeof client?.client_id !== 'string' || !CLIENT_ID.test(client.client_id)) {
@@ -137,7 +137,7 @@ async function connectEffect(rt: Runtime, plan: ConnectPlan): Promise<ConnectEff
   try {
     return plan.provider === 'gmail' ? await connectGmail(rt, plan) : await connectOutlook(rt, plan);
   } catch (e) {
-    return { ok: false, message: `the sign-in could not be started: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300), hint: `run \`${line('account connect', `${plan.provider} ...`)}\` again with the same client arguments` };
+    return { ok: false, message: cutText(`the sign-in could not be started: ${e instanceof Error ? e.message : String(e)}`, 300), hint: `run \`${line('account connect', `${plan.provider} ...`)}\` again with the same client arguments` };
   }
 }
 
@@ -192,7 +192,7 @@ function connectedEffect(provider: Provider, given: string, tokens: { access_tok
   const form = addressForm(given);
   const address = form.ok ? form.value : given;
   const problem = form.ok ? addressProblem(address) : { message: form.message };
-  if (problem) return refused('provider_error', 'failed', `the provider gave an address acrm cannot send from ("${given.slice(0, 100)}" ${problem.message})`, connectHint(provider), keyOf(p));
+  if (problem) return refused('provider_error', 'failed', `the provider gave an address acrm cannot send from ("${cutText(given, 100)}" ${problem.message})`, connectHint(provider), keyOf(p));
   const secret: TokenSecret = p.provider === 'gmail'
     ? { provider: 'gmail', client_id: p.client_id, ...(p.client_secret ? { client_secret: p.client_secret } : {}), ...tokens }
     : { provider: 'outlook', client_id: p.client_id, tenant: p.tenant, ...tokens };
@@ -229,7 +229,7 @@ async function finishGmail(rt: Runtime, args: FinishArgs): Promise<FinishEffect>
       const url = new URL(args.redirect_url);
       if (url.searchParams.get('state') !== p.state) return refused('validation', 'failed', 'the redirect URL\'s state does not match the sign-in in progress', connectHint('gmail'), null);
       const error = url.searchParams.get('error');
-      if (error !== null) return refused('provider_error', 'denied', `the sign-in was not allowed (${error.slice(0, 100)})`, connectHint('gmail'), key);
+      if (error !== null) return refused('provider_error', 'denied', `the sign-in was not allowed (${cutText(error, 100)})`, connectHint('gmail'), key);
       const code = url.searchParams.get('code');
       if (!code) return refused('validation', 'failed', 'the redirect URL has no code', 'paste the full address from the browser\'s address bar, including everything after the ?', null);
       const result = await exchangeGmailCode(rt, p, code);
@@ -300,7 +300,7 @@ async function finishEffect(rt: Runtime, _begun: unknown, args: FinishArgs): Pro
   try {
     return args.provider === 'gmail' ? await finishGmail(rt, args) : await finishOutlook(rt, args);
   } catch (e) {
-    return refused('provider_error', 'failed', `the sign-in could not be finished: ${e instanceof Error ? e.message : String(e)}`.slice(0, 300), `run \`${line('account finish', args.provider)}\` again`, null);
+    return refused('provider_error', 'failed', cutText(`the sign-in could not be finished: ${e instanceof Error ? e.message : String(e)}`, 300), `run \`${line('account finish', args.provider)}\` again`, null);
   }
 }
 

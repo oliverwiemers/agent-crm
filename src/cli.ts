@@ -10,6 +10,7 @@ import { createRuntime } from './core/runtime.ts';
 import { COMMAND_WORD, nearest, unknownCommand } from './core/suggest.ts';
 import type { Envelope, Globals, Runtime } from './core/types.ts';
 import type { Schema } from './core/validate.ts';
+import { cutText } from './core/validate.ts';
 
 export interface Io { stdout(s: string): void; stderr(s: string): void; readStdin(): Promise<string> }
 
@@ -19,7 +20,7 @@ const NOT_A_COMMAND = '(none)';
 const NUMBER = /^-?(\d+\.?\d*|\.\d+)([eE][+-]?\d+)?$/;
 
 const usage = (message: string, hint: string): AcrmError => new AcrmError('usage', message, hint);
-const clip = (text: string): string => (text.length > 60 ? `${text.slice(0, 60)}...` : text);
+const clip = (text: string): string => (text.length > 60 ? `${cutText(text, 60)}...` : text);
 const flagOf = (name: string): string => `--${name.replaceAll('_', '-')}`;
 
 function typesOf(schema: Schema): string[] {

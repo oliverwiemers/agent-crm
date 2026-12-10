@@ -2,7 +2,7 @@ import { AcrmError } from '../core/errors.ts';
 import { canonicalJson, sha256Hex } from '../core/json.ts';
 import type { CommandDef, HandlerCtx, StageOutcome } from '../core/registry.ts';
 import type { AccountRow, OutboundMessage, Runtime, SendMode, SendResult } from '../core/types.ts';
-import { addressForm } from '../core/validate.ts';
+import { addressForm, cutText } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { addressProblem, hasLoneSurrogate } from '../email/mime.ts';
 import { endpoints } from '../email/oauth.ts';
@@ -65,9 +65,9 @@ function checkAddresses(field: string, value: string[], minimum: number): string
   const out: string[] = [];
   value.forEach((address, i) => {
     const form = addressForm(address);
-    if (!form.ok) throw refusal(`${field}[${i}] "${address.slice(0, 60)}" ${form.message}`, 'give plain addresses with no hidden characters, for example ["ada@example.com"]');
+    if (!form.ok) throw refusal(`${field}[${i}] "${cutText(address, 60)}" ${form.message}`, 'give plain addresses with no hidden characters, for example ["ada@example.com"]');
     const problem = addressProblem(form.value);
-    if (problem) throw refusal(`${field}[${i}] "${address.slice(0, 60)}" ${problem.message}`, problem.hint);
+    if (problem) throw refusal(`${field}[${i}] "${cutText(address, 60)}" ${problem.message}`, problem.hint);
     if (!out.includes(form.value)) out.push(form.value);
   });
   return out;
@@ -76,7 +76,7 @@ function checkAddresses(field: string, value: string[], minimum: number): string
 function checkRef(ctx: HandlerCtx, field: string, table: string, group: string, id: unknown): void {
   if (id === null || id === undefined) return;
   if (!ctx.db.prepare(`SELECT 1 FROM ${table} WHERE id = ?`).get(String(id))) {
-    throw refusal(`${field} "${String(id).slice(0, 100)}" does not exist`, `run \`acrm ${group} list\` to find the right id, or create it first`);
+    throw refusal(`${field} "${cutText(String(id), 100)}" does not exist`, `run \`acrm ${group} list\` to find the right id, or create it first`);
   }
 }
 
@@ -344,8 +344,8 @@ export function sendTimeoutMs(rt: Runtime): number {
   return Math.min(Number.isFinite(n) && n > 0 ? n : DEFAULT_SEND_TIMEOUT_MS, STALE_SENDING_MS / 2);
 }
 
-const clip = (text: unknown): string => String(text ?? '').slice(0, MAX_ERROR_CHARS);
-const idOrNull = (v: unknown): string | null => (typeof v === 'string' ? v.slice(0, MAX_ERROR_CHARS) : null);
+const clip = (text: unknown): string => cutText(String(text ?? ''), MAX_ERROR_CHARS);
+const idOrNull = (v: unknown): string | null => (typeof v === 'string' ? cutText(v, MAX_ERROR_CHARS) : null);
 
 /**
  * Calls the gateway once. Whatever goes wrong (a throw, silence past the limit, an answer of the wrong shape) is `unknown`: the request may have left.
@@ -399,7 +399,7 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
       // Edited after this attempt was given up on, and not claimed again: the provider took an earlier version, so what it holds is not what the row says.
       updateRow(ctx, 'emails', begun.id, { status: 'unknown', error: 'an earlier version of this email was accepted by the provider before it was edited' });
       return { ok: false, summary: { provider_result: 'sent', parked: 'unknown' }, error: new AcrmError('provider_error', 'the provider accepted an earlier version of this email, which has since been edited',
-        `do not send it again: ask the person to check their Sent folder for "${begun.message.subject.slice(0, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
+        `do not send it again: ask the person to check their Sent folder for "${cutText(begun.message.subject, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
     }
     return { ok: false, summary: { provider_result: outcome.kind }, error: new AcrmError('conflict', `email ${begun.id} changed while it was being sent (it is now ${row === undefined ? 'gone' : String(row.status)}), so the result was not recorded`,
       `the provider answered "${outcome.kind}"; check the email's state with \`acrm email get ${begun.id}\` and the person's Sent folder`, { provider_result: outcome.kind }) };
@@ -415,7 +415,7 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
   }
   updateRow(ctx, 'emails', begun.id, { status: 'unknown', error: outcome.message });
   return { ok: false, error: new AcrmError('provider_error', `the provider did not confirm the email: ${outcome.message}`,
-    `do not send it again: it may have been delivered. Ask the person to check their Sent folder for "${begun.message.subject.slice(0, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
+    `do not send it again: it may have been delivered. Ask the person to check their Sent folder for "${cutText(begun.message.subject, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
 }
 
 const send: CommandDef = {

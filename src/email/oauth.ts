@@ -8,6 +8,7 @@ import { createHash, randomBytes } from 'node:crypto';
 import { readFileSync } from 'node:fs';
 import { AcrmError } from '../core/errors.ts';
 import type { AccountRow, Runtime, SendResult } from '../core/types.ts';
+import { cutText } from '../core/validate.ts';
 import { readSecret, writeSecret } from './secrets.ts';
 
 export interface Endpoints { googleAuth: string; googleToken: string; gmailSend: string; msDeviceCode(tenant: string): string; msToken(tenant: string): string; graphMe: string; graphSendMail: string }
@@ -50,7 +51,7 @@ export function endpoints(rt: Runtime): Endpoints {
     try { over = JSON.parse(readFileSync(file, 'utf8')); } catch { throw devRefusal('does not name a readable JSON file'); }
     if (typeof over !== 'object' || over === null || Array.isArray(over)) throw devRefusal('names a file that is not a JSON object');
     for (const [key, value] of Object.entries(over)) {
-      if (!Object.hasOwn(REAL, key)) throw devRefusal(`names an unknown endpoint "${key.slice(0, 40)}"`);
+      if (!Object.hasOwn(REAL, key)) throw devRefusal(`names an unknown endpoint "${cutText(key, 40)}"`);
       const problem = loopbackProblem(value);
       if (problem) throw devRefusal(`sets ${key} to a value that ${problem}`);
       urls[key as keyof typeof REAL] = value as string;
@@ -124,7 +125,7 @@ export function describeFailure(e: unknown): string {
   if (isAbort(e)) return 'stopped at the send time limit';
   const code = systemCode(e);
   if (code) return code;
-  return (e instanceof Error ? e.message : String(e)).slice(0, MAX_DETAIL_CHARS) || 'the request failed';
+  return cutText(e instanceof Error ? e.message : String(e), MAX_DETAIL_CHARS) || 'the request failed';
 }
 
 /** True when the request certainly never reached the provider (the name did not resolve, or the connection was refused). */
@@ -134,7 +135,7 @@ export const neverLeft = (e: unknown): boolean => UNREACHABLE.has(systemCode(e) 
 export function providerDetail(body: any): string {
   const error = body?.error;
   const text = typeof error === 'object' && error !== null ? error.message ?? error.code : typeof body?.error_description === 'string' ? `${error}: ${body.error_description}` : error;
-  return typeof text === 'string' ? text.slice(0, MAX_DETAIL_CHARS) : '';
+  return typeof text === 'string' ? cutText(text, MAX_DETAIL_CHARS) : '';
 }
 
 /** A send's result, plus whether the provider rejected the access token (401): the gateway then refreshes once and retries. */

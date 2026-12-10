@@ -4,7 +4,7 @@ import { ROLE_RANK, isBatchable } from '../core/registry.ts';
 import type { CommandDef, Registry } from '../core/registry.ts';
 import { nearest } from '../core/suggest.ts';
 import type { Role } from '../core/types.ts';
-import { validate } from '../core/validate.ts';
+import { cutText, validate } from '../core/validate.ts';
 import { commandLine, line } from '../core/hint.ts';
 
 export const MAX_BATCH_ENTRIES = 1000;
@@ -59,7 +59,7 @@ const batch: CommandDef = {
     const commands = args.commands.map((entry: unknown): unknown => {
       if (!isObject(entry)) return '[invalid entry]';
       const def = typeof entry.command === 'string' ? registry.get(entry.command) : undefined;
-      return { command: typeof entry.command === 'string' ? entry.command.slice(0, 100) : '[invalid]', args: loggableArgs(isObject(entry.args) ? entry.args : {}, def, true, failed, registry) };
+      return { command: typeof entry.command === 'string' ? cutText(entry.command, 100) : '[invalid]', args: loggableArgs(isObject(entry.args) ? entry.args : {}, def, true, failed, registry) };
     });
     return { ...args, commands };
   },
@@ -88,7 +88,7 @@ function checkEntry(registry: Registry, role: Role, reason: string | undefined, 
   const def = registry.get(entry.command);
   if (def === undefined) {
     const close = nearest(entry.command, registry.list().filter(isBatchable).map((d) => d.name));
-    throw new AcrmError('usage', `unknown command: ${entry.command.slice(0, 60)}`, close ? `did you mean "${close}"? \`acrm help\` lists the commands` : 'run `acrm help` to list the commands');
+    throw new AcrmError('usage', `unknown command: ${cutText(entry.command, 60)}`, close ? `did you mean "${close}"? \`acrm help\` lists the commands` : 'run `acrm help` to list the commands');
   }
   if (!isBatchable(def)) throw notBatchable(def);
   if (def.role !== 'none' && ROLE_RANK[role] < ROLE_RANK[def.role]) {

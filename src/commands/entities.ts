@@ -2,7 +2,7 @@ import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
-import { addressForm } from '../core/validate.ts';
+import { addressForm, cutText } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
 import { q } from '../core/triggers.ts';
@@ -82,7 +82,7 @@ export function getRow(db: DatabaseSync, table: string, id: string): Row | undef
 
 export function requireRow(db: DatabaseSync, table: string, id: string): Row {
   const row = getRow(db, table, id);
-  if (!row) throw new AcrmError('not_found', `no ${groupOf(table)} with id "${id.slice(0, 100)}"`, `run \`acrm ${groupOf(table)} list\` to find the id`);
+  if (!row) throw new AcrmError('not_found', `no ${groupOf(table)} with id "${cutText(id, 100)}"`, `run \`acrm ${groupOf(table)} list\` to find the id`);
   return row;
 }
 
@@ -215,7 +215,7 @@ function normalize(f: FieldSpec, value: unknown): unknown {
   if (typeof value !== 'string') return value;
   if (f.lower) {
     const form = addressForm(value);
-    if (!form.ok) throw new AcrmError('validation', `${f.name} "${value.slice(0, 100)}" ${form.message}`, `give ${f.name} as plain text with no hidden characters, for example ${f.name === 'domain' ? 'example.com' : 'ada@example.com'}`);
+    if (!form.ok) throw new AcrmError('validation', `${f.name} "${cutText(value, 100)}" ${form.message}`, `give ${f.name} as plain text with no hidden characters, for example ${f.name === 'domain' ? 'example.com' : 'ada@example.com'}`);
     return form.value;
   }
   if (f.format === 'date-time') {
@@ -230,7 +230,7 @@ function checkRef(ctx: HandlerCtx, f: FieldSpec, value: unknown): void {
   if (f.ref === undefined || value === null || value === undefined) return;
   const column = f.ref === 'agents' ? 'name' : 'id';
   if (!ctx.db.prepare(`SELECT 1 FROM ${q(f.ref)} WHERE ${column} = ?`).get(String(value))) {
-    throw new AcrmError('validation', `${f.name} "${String(value).slice(0, 100)}" does not exist`, `run \`acrm ${groupOf(f.ref)} list\` to find the right ${f.ref === 'agents' ? 'name' : 'id'}, or create it first`);
+    throw new AcrmError('validation', `${f.name} "${cutText(String(value), 100)}" does not exist`, `run \`acrm ${groupOf(f.ref)} list\` to find the right ${f.ref === 'agents' ? 'name' : 'id'}, or create it first`);
   }
 }
 
@@ -439,7 +439,7 @@ export function upsertCommand(spec: EntitySpec, key: string): CommandDef {
       if (!hit) {
         const missing = spec.fields.filter((f) => f.required && f.settable !== false && args[f.name] === undefined).map((f) => f.name);
         if (missing.length > 0) {
-          throw new AcrmError('validation', `no ${spec.name} has ${key} "${String(value).slice(0, 100)}", and ${missing.join(', ')} is needed to create one`,
+          throw new AcrmError('validation', `no ${spec.name} has ${key} "${cutText(String(value), 100)}", and ${missing.join(', ')} is needed to create one`,
             `add --${missing[0]!.replaceAll('_', '-')} to create the ${spec.name}, or check the ${key}`);
         }
         return { ...createEntity(ctx, spec, args), created: true };

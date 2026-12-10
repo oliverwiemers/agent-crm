@@ -1,6 +1,7 @@
 import { AcrmError } from './errors.ts';
 import type { Registry } from './registry.ts';
 import { line } from './hint.ts';
+import { cutText } from './validate.ts';
 
 /** Levenshtein distance between two strings. */
 export function editDistance(a: string, b: string): number {
@@ -34,7 +35,7 @@ export function nearest(word: string, candidates: string[]): string | null {
 
 /** One command word: the shape every token of a command name must have, before any registry lookup. */
 export const COMMAND_WORD = /^[a-z][a-z0-9-]*$/;
-const clip = (text: string): string => (text.length > 60 ? `${text.slice(0, 60)}...` : text);
+const clip = (text: string): string => (text.length > 60 ? `${cutText(text, 60)}...` : text);
 
 /** The command-line hint for an unknown command: the nearest name, or the verbs of a group. */
 function commandHint(registry: Registry, first: string, second: string | undefined): string {

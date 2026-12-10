@@ -14,6 +14,7 @@ import { AGENT_NAME_PATTERN } from './agents.ts';
 import { shellWord } from '../core/shell.ts';
 import { genericMcpSnippet, HARNESSES, installSkill, launcherPath, lstatOk, mcpServer } from './install.ts';
 import type { SkillResult } from './install.ts';
+import { cutText } from '../core/validate.ts';
 
 type LinkStatus = 'created' | 'exists' | 'skipped' | 'foreign';
 
@@ -163,7 +164,7 @@ const help: CommandDef = {
     const def = m.registry.get(name);
     if (!def) {
       const close = nearest(name, m.registry.list().map((d) => d.name));
-      throw new AcrmError('not_found', `no command named "${name.slice(0, 100)}"`, close ? `did you mean \`acrm help ${close}\`? \`acrm help\` lists every command` : 'run `acrm help` to list the commands');
+      throw new AcrmError('not_found', `no command named "${cutText(name, 100)}"`, close ? `did you mean \`acrm help ${close}\`? \`acrm help\` lists every command` : 'run `acrm help` to list the commands');
     }
     return {
       name: def.name, summary: def.summary, kind: def.kind, role: def.role, usage: usageLine(def), args: def.args, positional: def.positional ?? [],

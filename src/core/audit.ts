@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { canonicalJson, sha256Hex } from './json.ts';
+import { wellFormed } from './validate.ts';
 
 export interface OpInput {
   id: string; ts: string; agentId: string | null; agentName: string | null; session: string | null;
@@ -15,7 +16,9 @@ export interface OpRow {
   schema_version: number; change_count: number; prev_hash: string | null; hash: string;
 }
 
-const storeJson = (value: unknown): string | null => (value === null || value === undefined ? null : canonicalJson(value));
+/** Text as SQLite will store it: a lone surrogate becomes U+FFFD there, so the hash must be taken over the same text. */
+const text = <T extends string | null>(value: T): T => (value === null ? value : wellFormed(value) as T);
+const storeJson = (value: unknown): string | null => (value === null || value === undefined ? null : wellFormed(canonicalJson(value)));
 
 /**
  * The hash commits to the stored values exactly, not to a reading of them: every column as stored (JSON columns as their text,
@@ -34,16 +37,21 @@ export function chainHash(prevHash: string | null, op: OpRow, changes: ChangeRow
 }
 
 const changesOf = (db: DatabaseSync, opId: string): ChangeRow[] =>
-  db.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[];
+  (db.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[])
+    .map((c) => ({ ...c, tbl: text(c.tbl), row_id: text(c.row_id), kind: text(c.kind), before: text(c.before), after: text(c.after) }));
 
-/** Writes the audit_op row for the changes captured under op.id. The caller holds BEGIN IMMEDIATE. */
+/**
+ * Writes the audit_op row for the changes captured under op.id. The caller holds BEGIN IMMEDIATE. Every text value is made
+ * well-formed before it is hashed, so the hash is over exactly what SQLite stores, whatever text reaches this point.
+ * (The changes are read back from SQLite, which wrote them, so they are already as stored.)
+ */
 export function appendOp(db: DatabaseSync, op: OpInput): { seq: number; hash: string; changeCount: number } {
   const last = db.prepare('SELECT seq, hash FROM audit_op ORDER BY seq DESC LIMIT 1').get() as { seq: number; hash: string } | undefined;
   const changes = changesOf(db, op.id);
   const row: OpRow = {
-    seq: (last?.seq ?? 0) + 1, id: op.id, ts: op.ts, agent_id: op.agentId, agent_name: op.agentName, session: op.session,
-    interface: op.interface, command: op.command, args: storeJson(op.args), reason: op.reason, attest_human: op.attestHuman,
-    ok: op.ok ? 1 : 0, error_code: op.errorCode, result_summary: storeJson(op.resultSummary), parent_op: op.parentOp,
+    seq: (last?.seq ?? 0) + 1, id: text(op.id), ts: text(op.ts), agent_id: text(op.agentId), agent_name: text(op.agentName), session: text(op.session),
+    interface: op.interface, command: text(op.command), args: storeJson(op.args), reason: text(op.reason), attest_human: text(op.attestHuman),
+    ok: op.ok ? 1 : 0, error_code: text(op.errorCode), result_summary: storeJson(op.resultSummary), parent_op: text(op.parentOp),
     evidence: storeJson(op.evidence), schema_version: op.schemaVersion, change_count: changes.length,
     prev_hash: last?.hash ?? null, hash: '',
   };

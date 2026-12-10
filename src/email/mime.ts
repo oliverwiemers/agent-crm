@@ -1,5 +1,6 @@
 import { sha256Hex } from '../core/json.ts';
 import type { OutboundMessage } from '../core/types.ts';
+import { cutText } from '../core/validate.ts';
 
 const MAX_ADDRESS_CHARS = 254;
 const MAX_LOCAL_CHARS = 64;
@@ -40,14 +41,14 @@ export function addressProblem(address: unknown): { message: string; hint: strin
 
 function formatDate(iso: string): string {
   const t = new Date(iso);
-  if (Number.isNaN(t.getTime())) throw new TypeError(`date "${iso.slice(0, 40)}" is not a real time`);
+  if (Number.isNaN(t.getTime())) throw new TypeError(`date "${cutText(iso, 40)}" is not a real time`);
   const two = (n: number): string => String(n).padStart(2, '0');
   return `${DAYS[t.getUTCDay()]}, ${two(t.getUTCDate())} ${MONTHS[t.getUTCMonth()]} ${t.getUTCFullYear()} ${two(t.getUTCHours())}:${two(t.getUTCMinutes())}:${two(t.getUTCSeconds())} +0000`;
 }
 
 /** An address list, one address per physical line, so no line grows with the number of recipients. */
 function addressHeader(name: string, addresses: string[]): string {
-  for (const a of addresses) if (addressProblem(a) !== null) throw new TypeError(`"${String(a).slice(0, 60)}" is not a valid address`);
+  for (const a of addresses) if (addressProblem(a) !== null) throw new TypeError(`"${cutText(String(a), 60)}" is not a valid address`);
   return `${name}: ${addresses.join(',\r\n ')}`;
 }
 

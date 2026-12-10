@@ -2,7 +2,8 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { chainHash, verifyChain } from '../src/core/audit.ts';
 import { openDb } from '../src/core/db.ts';
-import { rawConnection, tempRuntime, withOp } from './helpers.ts';
+import { makeEnv, mcpSession, rawConnection, tempRuntime, withOp } from './helpers.ts';
+import type { TestEnv } from './helpers.ts';
 import type { Db } from '../src/core/db.ts';
 import type { Runtime } from '../src/core/types.ts';
 
@@ -213,4 +214,40 @@ test('head is the hash of the last op', () => {
     const last = s.db.raw.prepare('SELECT hash FROM audit_op WHERE id = ?').get(opId) as { hash: string };
     assert.equal(verifyChain(s.db.raw).head, last.hash);
   } finally { s.done(); }
+});
+
+const chainOk = async (env: TestEnv, label: string): Promise<void> => {
+  const v = await env.ok('audit verify');
+  assert.equal(v.chain_ok, true, `${label}: ${JSON.stringify(v.problems)}`);
+};
+
+test('a refused call whose stored text is cut leaves audit verify ok: the cut never splits a character', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent whoami');
+  const reason = `${'a'.repeat(199)}🎉${'b'.repeat(2000)}`;
+  const refused = await env.cli(['person', 'add', '--name', 'Ada', '--reason', reason]);
+  assert.equal(JSON.parse(refused.stdout).ok, false, 'the reason is too long');
+  await chainOk(env, 'registered agent, long reason');
+  const raw = rawConnection(env.rt);
+  try {
+    const stored = raw.prepare('SELECT reason FROM audit_op ORDER BY seq DESC LIMIT 1').get() as { reason: string };
+    assert.equal(stored.reason, 'a'.repeat(199), 'cut before the emoji, not through it');
+  } finally { raw.close(); }
+  const ghost = await env.cli(['person', 'add', '--name', 'Ada', '--as', 'ghost', '--reason', `${'a'.repeat(199)}🎉`]);
+  assert.equal(JSON.parse(ghost.stdout).ok, false, 'the agent is not registered');
+  await chainOk(env, 'unregistered --as');
+});
+
+test('over MCP a lone surrogate in the reason or the command name leaves audit verify ok', async (t) => {
+  const env = makeEnv({ env: { ACRM_AGENT: 'tester' } });
+  await env.ok('agent whoami');
+  const mcp = mcpSession(env);
+  t.after(async () => { await mcp.end(); env.dispose(); });
+  await mcp.request('tools/call', { name: 'acrm_run', arguments: { command: 'person add', args: { name: 'Ada' }, reason: 'half \ud83c of an emoji' } });
+  await chainOk(env, 'lone surrogate in reason');
+  await mcp.request('tools/call', { name: 'acrm_run', arguments: { command: 'person \udc00add', args: { name: 'Ada' } } });
+  await chainOk(env, 'lone surrogate in the command name');
+  await mcp.request('tools/call', { name: 'acrm_run', arguments: { command: 'person add', args: { name: 'Ada' }, session: '\ud800s' } });
+  await chainOk(env, 'lone surrogate in session');
 });

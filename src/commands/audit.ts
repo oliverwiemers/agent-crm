@@ -7,7 +7,7 @@ import type { CommandDef } from '../core/registry.ts';
 import { diffAudited, replayInto } from '../core/replay.ts';
 import { revertOp } from '../core/revert.ts';
 import type { Schema } from '../core/validate.ts';
-import { validate } from '../core/validate.ts';
+import { cutText, validate } from '../core/validate.ts';
 import { commandLine } from '../core/hint.ts';
 import { DAY_MS } from '../core/clock.ts';
 
@@ -27,7 +27,7 @@ function boundOf(name: string, value: string, now: string): string {
   const rel = RELATIVE.exec(value);
   if (rel) return new Date(Date.parse(now) - Number(rel[1]) * UNIT_MS[rel[2] as keyof typeof UNIT_MS]).toISOString();
   if (!validate({ type: 'string', format: 'date-time' }, value).ok) {
-    throw new AcrmError('validation', `${name} "${value.slice(0, 100)}" is not a real time`, TIME_HINT);
+    throw new AcrmError('validation', `${name} "${cutText(value, 100)}" is not a real time`, TIME_HINT);
   }
   return new Date(Date.parse(value)).toISOString();
 }
@@ -155,7 +155,7 @@ const show: CommandDef = {
   examples: ['acrm audit show op_<id> --as me'],
   handler(ctx, args) {
     const r = ctx.db.prepare('SELECT * FROM audit_op WHERE id = ?').get(args.op) as Row | undefined;
-    if (!r) throw new AcrmError('not_found', `no operation ${String(args.op).slice(0, 100)}`, 'list operations with `acrm audit log`');
+    if (!r) throw new AcrmError('not_found', `no operation ${cutText(String(args.op), 100)}`, 'list operations with `acrm audit log`');
     return {
       op: r.id, seq: r.seq, ts: r.ts, agent_id: r.agent_id, agent: r.agent_name, session: r.session, interface: r.interface, command: r.command,
       args: parseJson(r.args), reason: r.reason, attest_human: r.attest_human, ok: r.ok === 1, error_code: r.error_code,
@@ -175,7 +175,7 @@ const history: CommandDef = {
       `SELECT o.id AS op, o.seq, o.ts, o.agent_name, o.command, o.reason, c.tbl, c.kind, c."before" AS before, c."after" AS after
        FROM audit_change c JOIN audit_op o ON o.id = c.op_id WHERE c.row_id = ? ORDER BY o.seq, c.id`,
     ).all(args.id) as Row[];
-    if (rows.length === 0) throw new AcrmError('not_found', `no change to a record ${String(args.id).slice(0, 100)} is logged`, 'check the id; `acrm audit log --entity <id>` also searches by id');
+    if (rows.length === 0) throw new AcrmError('not_found', `no change to a record ${cutText(String(args.id), 100)} is logged`, 'check the id; `acrm audit log --entity <id>` also searches by id');
     return {
       items: rows.map((r) => ({ op: r.op, seq: r.seq, ts: r.ts, agent: r.agent_name, command: r.command, reason: r.reason, tbl: r.tbl, kind: r.kind, diff: diffOf(r.kind, r.before, r.after) })),
     };

@@ -1,7 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
-import { validate } from '../core/validate.ts';
+import { cutText, validate } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 
 const STAGE = '^[a-z0-9][a-z0-9_-]{0,39}$';
@@ -23,7 +23,7 @@ const listKeysHint = 'run `acrm policy get` to list the keys';
 
 function knownKey(key: string): { schema: Schema; default: unknown } {
   const entry = Object.hasOwn(POLICY_KEYS, key) ? POLICY_KEYS[key] : undefined;
-  if (!entry) throw new AcrmError('internal', `unknown policy key: ${key.slice(0, 100)}`, listKeysHint);
+  if (!entry) throw new AcrmError('internal', `unknown policy key: ${cutText(key, 100)}`, listKeysHint);
   return entry;
 }
 
@@ -52,7 +52,7 @@ const getPolicyCommand: CommandDef = {
   examples: ['acrm policy get --as me', 'acrm policy get email.send_mode --as me'],
   handler(ctx, args) {
     if (args.key !== undefined) {
-      if (!Object.hasOwn(POLICY_KEYS, args.key)) throw new AcrmError('not_found', `no policy key "${String(args.key).slice(0, 100)}"`, listKeysHint);
+      if (!Object.hasOwn(POLICY_KEYS, args.key)) throw new AcrmError('not_found', `no policy key "${cutText(String(args.key), 100)}"`, listKeysHint);
       return { key: args.key, value: getPolicy(ctx.db, args.key) };
     }
     return { items: Object.keys(POLICY_KEYS).map((key) => ({ key, value: getPolicy(ctx.db, key) })) };
@@ -72,7 +72,7 @@ const setPolicyCommand: CommandDef = {
   ],
   handler(ctx, args) {
     const key: string = args.key;
-    if (!Object.hasOwn(POLICY_KEYS, key)) throw new AcrmError('validation', `no policy key "${key.slice(0, 100)}"`, listKeysHint);
+    if (!Object.hasOwn(POLICY_KEYS, key)) throw new AcrmError('validation', `no policy key "${cutText(key, 100)}"`, listKeysHint);
     const entry = POLICY_KEYS[key]!;
     const checked = validate(entry.schema, args.value);
     if (!checked.ok) throw new AcrmError('validation', `${key}: ${checked.errors[0]!.message}`, `${key} must be ${entry.schema.description}`, checked.errors);

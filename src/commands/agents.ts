@@ -3,6 +3,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
 import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
+import { cutText } from '../core/validate.ts';
 
 export const AGENT_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]{0,62}$';
 const SYSTEM_AGENT_ID = 'agt_system';
@@ -16,7 +17,7 @@ const view = (row: AgentRow) => ({
 
 function findAgent(db: DatabaseSync, name: string): AgentRow {
   const row = db.prepare('SELECT * FROM agents WHERE name = ?').get(name) as AgentRow | undefined;
-  if (!row) throw new AcrmError('not_found', `no agent named "${name.slice(0, 100)}"`, 'run `acrm agent list` to see the registered agents');
+  if (!row) throw new AcrmError('not_found', `no agent named "${cutText(name, 100)}"`, 'run `acrm agent list` to see the registered agents');
   return row;
 }
 

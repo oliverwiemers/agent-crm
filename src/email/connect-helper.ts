@@ -11,6 +11,7 @@ import { createRuntime } from '../core/runtime.ts';
 import { exchangeGmailCode } from './gmail.ts';
 import type { PendingGmail } from './gmail.ts';
 import { readSecret, writeSecret } from './secrets.ts';
+import { cutText } from '../core/validate.ts';
 
 const LIFETIME_MS = 10 * 60_000;
 const CHECK_MS = 500;
@@ -61,7 +62,7 @@ async function handle(path: string, res: ServerResponse): Promise<void> {
   busy = true;
   const error = url.searchParams.get('error');
   if (error !== null) {
-    writeSecret(rt, PENDING, { ...pending, status: 'denied', error: error.slice(0, 100) });
+    writeSecret(rt, PENDING, { ...pending, status: 'denied', error: cutText(error, 100) });
     answer(res, 200, 'The sign-in was not completed. You can close this tab and tell your agent.', stop);
     return;
   }

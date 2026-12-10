@@ -2,6 +2,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
 import { crudCommands, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
+import { cutText } from '../core/validate.ts';
 
 const STATUSES = ['open', 'done', 'cancelled'];
 
@@ -38,7 +39,7 @@ export const taskSpec: EntitySpec = {
       schema: { type: 'string', format: 'date-time', description: 'only tasks due before this time' },
       clause(_ctx, at: string) {
         const t = Date.parse(at);
-        if (Number.isNaN(t)) throw new AcrmError('validation', `due_before "${at.slice(0, 100)}" is not a real time`, 'give due_before as an ISO-8601 time such as 2026-03-01T09:00:00Z');
+        if (Number.isNaN(t)) throw new AcrmError('validation', `due_before "${cutText(at, 100)}" is not a real time`, 'give due_before as an ISO-8601 time such as 2026-03-01T09:00:00Z');
         return { sql: 'due_at < ?', params: [new Date(t).toISOString()] };
       },
     },
