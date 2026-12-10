@@ -1512,8 +1512,8 @@ try:
     real_db = Path(real_ext_dir) / "hand_real.db"
     real_genesis = hashlib.sha256(b"agent-crm-audit/1|11111111111111111111111111111111|real").hexdigest()
     real_conn = sqlite3.connect(str(real_db))
-    real_conn.executescript(
-        f"""
+    # Hand-written schema v4 DDL (no audit_head view, no data triggers); audit.older_db_readonly reuses it.
+    hand_v4_real_sql = f"""
         CREATE TABLE tiers (
             id INTEGER PRIMARY KEY,
             name TEXT NOT NULL UNIQUE
@@ -1619,14 +1619,14 @@ try:
         INSERT INTO contacts (id, kind, name, email, created_at)
         VALUES (1, 'person', 'Real Contact', 'real@example.com', '2026-01-01T00:00:00Z');
         """
-    )
+    real_conn.executescript(hand_v4_real_sql)
     real_conn.commit()
     real_conn.close()
     real_bytes = real_db.read_bytes()
     rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"], db_env=str(real_db))
     check_error(rc, res, 1, "refused", "reset", current_step)
     check(real_db.read_bytes() == real_bytes, "real-mode DB bytes changed after refused reset")
-    # The hand-built file is schema v4: every command except status reports that it needs migration.
+    # The hand-built file is schema v4: write commands (init here) report that it needs migration.
     rc_init_v4, res_init_v4 = run_crm(current_step, "init-create-and-idempotent", ["init"], db_env=str(real_db))
     check_error(rc_init_v4, res_init_v4, 1, "db_error", "init", "plain init on hand-built v4 real DB")
     check("needs migration" in res_init_v4["error"]["message"], f"v4 real DB lacks a migration hint: {res_init_v4}")
@@ -3984,6 +3984,81 @@ try:
         f"demo DBs (seed rows without audit entries) must report reconcile skipped: {res['data']}",
     )
     record_step(current_step, current_feature, current_entry, True, "demo verify-audit with seed rows and CLI writes reported reconcile status skipped")
+
+    current_step, current_feature, current_entry = "audit.older_db_readonly", "audit-older-readonly", "./crm backup"
+    # A schema v4 real file (hand-written v4 DDL) with one hashed audit entry: read commands open it
+    # read-only (backup, verify-audit with anchor append, contact list); writes are refused naming crm migrate.
+    older_dir = Path(real_ext_dir) / "older_v4_real"
+    (older_dir / "out").mkdir(parents=True)
+    older_db = older_dir / "crm.db"
+    older_id = "11111111111111111111111111111111"
+    older_ts = "2026-01-01T00:00:00Z"
+    older_changes = json.dumps({
+        "id": 1, "kind": "person", "name": "Real Contact", "email": "real@example.com", "created_at": older_ts, "tier": None,
+    })
+    older_chash = _va_changes_digest(older_changes)
+    older_head = _va_audit_hash(real_genesis, 1, "triage-agent", "contact.add", "contact", 1, older_chash, older_ts)
+    oconn = sqlite3.connect(str(older_db))
+    try:
+        oconn.executescript(hand_v4_real_sql)
+        oconn.execute(
+            "INSERT INTO audit_entries (id, actor, action, entity_type, entity_id, changes, created_at, "
+            "changes_hash, prev_hash, hash) VALUES (1, 'triage-agent', 'contact.add', 'contact', 1, ?, ?, ?, ?, ?)",
+            (older_changes, older_ts, older_chash, real_genesis, older_head),
+        )
+        oconn.commit()
+    finally:
+        oconn.close()
+    older_bytes = older_db.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["status"], db_env=str(older_db))
+    check(
+        rc == 0 and (res["data"]["kind"], res["data"]["mode"], res["data"]["schema_version"]) == ("older", "real", 4),
+        f"hand-built v4 real file must classify as older real v4: {res}",
+    )
+    older_out = older_dir / "out" / "backup.db"
+    rc, res = run_crm(current_step, current_feature, ["backup", "--out", str(older_out)], db_env=str(older_db))
+    check(rc == 0 and res.get("ok") is True and res.get("mode") == "real", f"backup of an older v4 real DB failed: {res}")
+    bdata = res["data"]
+    check(
+        (bdata["db_id"], bdata["contacts"], bdata["audit_entries"], bdata["head_hash"], bdata["chain_ok"])
+        == (older_id, 1, 1, older_head, True),
+        f"older backup reported wrong data: {bdata}",
+    )
+    rc, res = run_crm(current_step, current_feature, ["status"], db_env=str(older_out))
+    check(
+        rc == 0 and (res["data"]["kind"], res["data"]["schema_version"], res["data"]["db_id"]) == ("older", 4, older_id),
+        f"backup of a v4 file must be the same v4 database: {res}",
+    )
+    older_anchor = older_dir / "out" / "anchor.txt"
+    rc, res = run_crm(
+        current_step, current_feature, ["verify-audit", "--anchor-file", str(older_anchor), "--anchor-new"], db_env=str(older_db),
+    )
+    check(rc == 0 and res.get("ok") is True, f"verify-audit on an older v4 real DB failed: {res}")
+    check(
+        (res["data"]["entries"], res["data"]["head_hash"], res["data"]["bad_count"]) == (1, older_head, 0),
+        f"older verify-audit reported a wrong chain: {res['data']}",
+    )
+    check(
+        res["data"]["reconcile"] == {"status": "skipped", "reason": "schema_older", "checked": 0, "unverifiable": 0, "problems": []},
+        f"older real DBs must report reconcile skipped with reason schema_older: {res['data']}",
+    )
+    check(
+        older_anchor.read_text(encoding="utf-8") == f"{older_id}:1:{older_head}:0:0\n",
+        f"older verify-audit did not anchor the head: {older_anchor.read_text(encoding='utf-8')!r}",
+    )
+    rc, res = run_crm(current_step, current_feature, ["contact", "list"], db_env=str(older_db))
+    check(
+        rc == 0 and [c["name"] for c in res["data"]["contacts"]] == ["Real Contact"],
+        f"contact list on an older v4 real DB failed: {res}",
+    )
+    rc, res = run_crm(
+        current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Blocked", "--actor", "triage-agent"],
+        db_env=str(older_db),
+    )
+    check_error(rc, res, 1, "db_error", "contact.add", "contact add on an older v4 real DB")
+    check("crm migrate" in res["error"]["message"], f"older write refusal must name crm migrate: {res}")
+    check(older_db.read_bytes() == older_bytes, "older v4 real DB bytes changed during read-only commands")
+    record_step(current_step, current_feature, current_entry, True, "hand-built v4 real DB: backup kept v4 with the same head, verify-audit checked the chain, anchored the head, and skipped reconcile (schema_older), contact list read it, contact add was refused naming crm migrate; bytes unchanged")
 
     current_step, current_feature, current_entry = "audit.noncanonical_changes", "audit-verify-chain", "./crm verify-audit"
     for label, text in (

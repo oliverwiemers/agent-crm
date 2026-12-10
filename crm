@@ -33,6 +33,9 @@ BACKUP_BUSY_SLEEP_S = 0.05
 SQLITE_DONE = getattr(sqlite3, "SQLITE_DONE", 101)
 SQLITE_MAX_INT = (1 << 63) - 1
 SCHEMA_VERSION = 5
+# Older schemas that read commands open read-only (they carry the hash-chained audit table); writes
+# refuse them until `crm migrate` ships. v2 predates the hash chain and stays refused for every command.
+READ_ONLY_OLDER_VERSIONS: Tuple[int, ...] = (3, 4)
 AUDIT_VERSION_TAG = "agent-crm-audit/1"
 TOMBSTONE_CHANGES = '{"redacted":true}'
 BAD_IDS_CAP = 100
@@ -1169,16 +1172,22 @@ def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) ->
         )
     if kind == "older":
         info = read_db_info(conn)
+        reads = (
+            "; read commands (list, show, due, audit, verify-audit, backup) still open it read-only"
+            if info.schema_version in READ_ONLY_OLDER_VERSIONS else ""
+        )
         if info.mode == "demo":
             return CrmError(
                 "db_error",
-                f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION}. "
-                f"Run './crm reset --yes --actor <name>' to rebuild: {db_path}",
+                f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration; "
+                f"writes need 'crm migrate' (ships in the next release), or run "
+                f"'./crm reset --yes --actor <name>' to rebuild this demo database{reads}: {db_path}",
             )
         return CrmError(
             "db_error",
             f"Database schema v{info.schema_version} is older than v{SCHEMA_VERSION} and needs migration; "
-            f"'crm migrate' ships in the next release, and real databases are never reset: {db_path}",
+            f"writes need 'crm migrate', which ships in the next release, and real databases are never reset"
+            f"{reads}: {db_path}",
         )
     if kind == "newer":
         return CrmError(
@@ -1194,6 +1203,21 @@ def db_error_for_kind(kind: FileKind, conn: sqlite3.Connection, db_path: str) ->
         "db_error",
         f"Target file is not an agent-crm database: {db_path}",
     )
+
+
+def _make_older_read_only(conn: sqlite3.Connection, schema_version: int) -> None:
+    """Read commands on a v3/v4 file: the connection can no longer write any database file.
+
+    v3 predates tiers, so TEMP objects (connection-local, never written to the file) present it as v4
+    with no tiers and every contact untiered; the read queries then run unchanged.
+    """
+    if schema_version == 3:
+        conn.execute("CREATE TEMP TABLE tiers (id INTEGER PRIMARY KEY, name TEXT, cadence_days INTEGER)")
+        conn.execute(
+            "CREATE TEMP VIEW contacts AS "
+            "SELECT id, kind, name, email, created_at, NULL AS tier_id FROM main.contacts"
+        )
+    conn.execute("PRAGMA query_only = ON")
 
 
 @contextmanager
@@ -1217,7 +1241,11 @@ def open_db(target: Target, write: bool, read_tx: bool = False) -> Iterator[Tupl
             in_tx = True
         kind = classify(conn)
         if kind != "current":
-            raise db_error_for_kind(kind, conn, target.path)
+            # Writes never open an older file; reads open v3/v4 files read-only.
+            older_version = read_db_info(conn).schema_version if kind == "older" else None
+            if write or older_version is None or older_version not in READ_ONLY_OLDER_VERSIONS:
+                raise db_error_for_kind(kind, conn, target.path)
+            _make_older_read_only(conn, older_version)
         info = read_db_info(conn)
         if info.mode == "real":
             _require_path_ok_for_real(target)
@@ -2797,6 +2825,9 @@ def reconcile(conn: sqlite3.Connection, rows: Sequence[RawAuditRow]) -> Reconcil
 
 
 def reconcile_report(info: DbInfo, result: Optional[ReconcileResult]) -> Dict[str, Any]:
+    if info.schema_version < SCHEMA_VERSION:
+        # v3/v4 files predate the licence triggers, so their tables were never bound to the audit trail.
+        return {"status": "skipped", "reason": "schema_older", "checked": 0, "unverifiable": 0, "problems": []}
     if info.mode != "real" or result is None:
         # Demo seed rows are loaded without audit entries by design, so a demo DB cannot be reconciled.
         return {"status": "skipped", "checked": 0, "unverifiable": 0, "problems": []}
@@ -2859,8 +2890,9 @@ def handle_verify_audit(args: Dict[str, Any], _actor: Optional[str], target: Tar
     reconciled: Optional[ReconcileResult] = None
     with open_db(target, write=False, read_tx=True) as (conn, info):
         rows = fetch_audit_chain_rows(conn)
-        if info.mode == "real":
-            # Mandatory for real DBs, in the same read transaction as the chain rows.
+        if info.mode == "real" and info.schema_version == SCHEMA_VERSION:
+            # Mandatory for current real DBs, in the same read transaction as the chain rows.
+            # Older (read-only) files are reported as skipped with reason "schema_older".
             reconciled = reconcile(conn, rows)
 
     if anchor_path is not None and info.mode == "real" and not outside_repo(anchor_path):
@@ -2977,9 +3009,12 @@ def handle_backup(args: Dict[str, Any], _actor: Optional[str], target: Target) -
 
             verify_conn = connect_sqlite_uri(out_path, "ro", immutable=True)
             dst_kind = classify(verify_conn)
-            if dst_kind != "current":
+            src_kind = "current" if info.schema_version == SCHEMA_VERSION else "older"
+            if dst_kind != src_kind:
                 raise CrmError("db_error", f"Backup destination verification failed ({dst_kind}): {out_path}")
             dst_info = read_db_info(verify_conn)
+            if dst_info != info:
+                raise CrmError("db_error", f"Backup destination verification failed (metadata differs): {out_path}")
             counts = query_counts(verify_conn)
             dst_rows = fetch_audit_chain_rows(verify_conn)
             dst_gen = genesis_hash(dst_info.db_id, dst_info.mode)

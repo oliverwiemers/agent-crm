@@ -101,6 +101,7 @@ REQUIRED_MUTANT_NAMES: FrozenSet[str] = frozenset({
     "backup_head_hash_from_source",
     "backup_in_repo_check_removed",
     "backup_raw_file_copy",
+    "backup_refuses_older",
     "backup_same_dir_check_removed",
     "bare_group_prints_help",
     "blank_email_accepted",

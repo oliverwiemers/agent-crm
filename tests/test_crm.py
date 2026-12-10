@@ -9,6 +9,7 @@ from pathlib import Path
 import re
 import shutil
 import sqlite3
+import stat
 import statistics
 import subprocess
 import sys
@@ -5874,7 +5875,7 @@ class CrmCliTest(unittest.TestCase):
 
         seed = json.loads(DEMO_JSON.read_text(encoding="utf-8"))
 
-        # Older demo v3: status says older, reads/init fail with a reset hint, reset rebuilds to v4 with tiers.
+        # Older demo v3: status says older, reads open read-only, init fails with a reset hint, reset rebuilds.
         demo_v3 = os.path.join(self.tmpdir.name, "older_demo_v3.db")
         self._create_v3_db(demo_v3, "demo", "c" * 32)
         before = Path(demo_v3).read_bytes()
@@ -5883,11 +5884,13 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(st["data"]["kind"], "older")
         self.assertEqual(st["data"]["schema_version"], 3)
         self.assertIsNone(st["data"]["tiers"])
-        for argv in (("contact", "list"), ("tier", "list"), ("init",)):
-            code, err, _ = self.run_crm(*argv, db_path=demo_v3)
-            self.assertEqual(code, 1, f"argv={argv}: {err}")
-            self.assertEqual(err["error"]["code"], "db_error")
-            self.assertIn("reset --yes", err["error"]["message"])
+        for argv in (("contact", "list"), ("tier", "list")):
+            code, res, _ = self.run_crm(*argv, db_path=demo_v3)
+            self.assertEqual(code, 0, f"argv={argv}: {res}")
+        code, err, _ = self.run_crm("init", db_path=demo_v3)
+        self.assertEqual((code, err["error"]["code"]), (1, "db_error"), err)
+        self.assertIn("reset --yes", err["error"]["message"])
+        self.assertIn("crm migrate", err["error"]["message"])
         self.assertEqual(Path(demo_v3).read_bytes(), before)
         code, res, _ = self.run_crm("reset", "--yes", "--actor", "ops", db_path=demo_v3)
         self.assertEqual(code, 0, res)
@@ -5895,7 +5898,7 @@ class CrmCliTest(unittest.TestCase):
         code, st, _ = self.run_crm("status", db_path=demo_v3)
         self.assertEqual((st["data"]["kind"], st["data"]["schema_version"]), ("current", 5))
 
-        # Older real v4 (v5 minus view and data triggers): needs `crm migrate`, never resettable.
+        # Older real v4 (v5 minus view and data triggers): writes need `crm migrate`, never resettable.
         real_v4 = os.path.join(self.tmpdir.name, "older_real_v4.db")
         conn = crm_mod.connect_sqlite(real_v4)
         conn.execute("BEGIN IMMEDIATE")
@@ -5909,7 +5912,7 @@ class CrmCliTest(unittest.TestCase):
         before = Path(real_v4).read_bytes()
         code, st, _ = self.run_crm("status", db_path=real_v4)
         self.assertEqual((st["data"]["kind"], st["data"]["mode"], st["data"]["schema_version"]), ("older", "real", 4))
-        for argv in (("contact", "list"), ("verify-audit",), ("init",)):
+        for argv in (("contact", "add", "--kind", "person", "--name", "X", "--actor", "ops"), ("init",)):
             code, err, _ = self.run_crm(*argv, db_path=real_v4)
             self.assertEqual((code, err["error"]["code"]), (1, "db_error"), f"argv={argv}: {err}")
             self.assertIn("needs migration", err["error"]["message"])
@@ -5918,16 +5921,18 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual((code, err["error"]["code"]), (1, "refused"))
         self.assertEqual(Path(real_v4).read_bytes(), before)
 
-        # Older real v3: needs migration, never resettable, bytes unchanged.
+        # Older real v3: reads open read-only, writes need migration, never resettable, bytes unchanged.
         real_v3 = os.path.join(self.tmpdir.name, "older_real_v3.db")
         self._create_v3_db(real_v3, "real", "d" * 32)
         before = Path(real_v3).read_bytes()
         code, st, _ = self.run_crm("status", db_path=real_v3)
         self.assertEqual((st["data"]["kind"], st["data"]["mode"], st["data"]["schema_version"]), ("older", "real", 3))
-        code, err, _ = self.run_crm("tier", "list", db_path=real_v3)
-        self.assertEqual(code, 1)
-        self.assertEqual(err["error"]["code"], "db_error")
+        code, res, _ = self.run_crm("tier", "list", db_path=real_v3)
+        self.assertEqual((code, res["data"]["tiers"]), (0, []), res)
+        code, err, _ = self.run_crm("tier", "add", "--name", "x", "--cadence-days", "3", "--actor", "ops", db_path=real_v3)
+        self.assertEqual((code, err["error"]["code"]), (1, "db_error"), err)
         self.assertIn("needs migration", err["error"]["message"])
+        self.assertIn("crm migrate", err["error"]["message"])
         code, err, _ = self.run_crm("reset", "--yes", "--actor", "ops", db_path=real_v3)
         self.assertEqual(code, 1)
         self.assertEqual(err["error"]["code"], "refused")
@@ -5940,6 +5945,146 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(st["data"]["kind"], "legacy_v1")
         self.assertEqual(st["data"]["contacts"], 1)
         self.assertIsNone(st["data"]["tiers"])
+
+    def _create_v4_db(self, db_path: str, mode: str, db_id: str) -> None:
+        """Build a schema v4 file (v5 minus the audit_head view and data triggers) with one audited contact."""
+        crm_mod = self._load_crm_module()
+        conn = crm_mod.connect_sqlite(db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            crm_mod.create_schema(conn, mode, db_id)
+            ts = "2026-01-01T00:00:00Z"
+            changes = {"id": 1, "kind": "person", "name": "V4 Person", "email": None, "created_at": ts, "tier": None}
+            crm_mod._append_audit(conn, "ops", "contact.add", "contact", 1, changes, ts)
+            conn.execute(
+                "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (1, 'person', 'V4 Person', NULL, ?)", (ts,),
+            )
+            conn.execute("DROP VIEW audit_head")
+            for name in crm_mod.DATA_TRIGGER_NAMES:
+                conn.execute(f"DROP TRIGGER {name}")
+            conn.execute("UPDATE crm_meta SET schema_version = 4")
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def test_older_v3_v4_files_open_read_only_for_reads(self) -> None:
+        read_cmds = (
+            ("contact", "list"), ("contact", "show", "1"), ("tier", "list"), ("note", "list"),
+            ("followup", "due"), ("cadence", "due"), ("audit",), ("verify-audit",),
+        )
+        write_cmds = (
+            ("contact", "add", "--kind", "person", "--name", "X", "--actor", "ops"),
+            ("note", "add", "--contact", "1", "--body", "x", "--actor", "ops"),
+            ("followup", "add", "--contact", "1", "--summary", "x", "--due", "2026-12-31", "--actor", "ops"),
+            ("tier", "add", "--name", "x", "--cadence-days", "3", "--actor", "ops"),
+            ("contact", "tier", "1", "--clear", "--actor", "ops"),
+            ("init",),
+        )
+        for version, mode in ((4, "real"), (4, "demo"), (3, "real"), (3, "demo")):
+            with self.subTest(version=version, mode=mode):
+                sub = Path(self.tmpdir.name) / f"older-v{version}-{mode}"
+                (sub / "out").mkdir(parents=True)
+                db = str(sub / "crm.db")
+                db_id = ("a" if mode == "real" else "b") * 31 + str(version)
+                if version == 4:
+                    self._create_v4_db(db, mode, db_id)
+                else:
+                    self._create_v3_db(db, mode, db_id)
+                before = Path(db).read_bytes()
+
+                for argv in read_cmds:
+                    code, res, _ = self.run_crm(*argv, db_path=db)
+                    self.assertEqual((code, res["ok"], res["mode"]), (0, True, mode), f"argv={argv}: {res}")
+                self.assertEqual(Path(db).read_bytes(), before)
+
+                code, res, _ = self.run_crm("contact", "list", db_path=db)
+                self.assertEqual(
+                    [(c["id"], c["tier"]) for c in res["data"]["contacts"]], [(1, None)], res,
+                )
+                code, res, _ = self.run_crm("cadence", "due", "--tier", "weekly", db_path=db)
+                self.assertEqual((code, res["error"]["code"]), (1, "not_found"), res)
+
+                # verify-audit: chain checked, reconcile skipped (no licence triggers before v5).
+                code, res, _ = self.run_crm("verify-audit", db_path=db)
+                self.assertEqual(
+                    res["data"]["reconcile"],
+                    {"status": "skipped", "reason": "schema_older", "checked": 0, "unverifiable": 0, "problems": []},
+                )
+                self.assertEqual(res["data"]["entries"], 1 if version == 4 else 0)
+                # The head can be anchored before migration, and the anchor re-verifies.
+                anchor = sub / "out" / "anchor.txt"
+                code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(anchor), "--anchor-new", db_path=db)
+                self.assertEqual(code, 0, res)
+                head = res["data"]["head_hash"]
+                self.assertEqual(anchor.read_text().splitlines(), [f"{db_id}:{res['data']['entries']}:{head}:0:0"])
+                code, res, _ = self.run_crm("verify-audit", "--anchor-file", str(anchor), db_path=db)
+                self.assertEqual((code, res["data"]["head_hash"]), (0, head), res)
+
+                # backup works exactly as for current files and yields the same older file.
+                out = sub / "out" / "backup.db"
+                code, res, _ = self.run_crm("backup", "--out", str(out), db_path=db)
+                self.assertEqual(code, 0, res)
+                self.assertEqual((res["data"]["mode"], res["data"]["db_id"], res["data"]["chain_ok"]), (mode, db_id, True))
+                self.assertEqual(res["data"]["contacts"], 1)
+                self.assertEqual(res["data"]["tiers"], 0 if version == 4 else None)
+                self.assertEqual(res["data"]["head_hash"], head)
+                self.assertEqual(stat.S_IMODE(out.stat().st_mode), 0o400)
+                code, st, _ = self.run_crm("status", db_path=str(out))
+                self.assertEqual((st["data"]["kind"], st["data"]["schema_version"], st["data"]["db_id"]), ("older", version, db_id))
+                self.assertEqual(Path(db).read_bytes(), before)
+
+                for argv in write_cmds:
+                    code, err, _ = self.run_crm(*argv, db_path=db)
+                    self.assertEqual((code, err["error"]["code"]), (1, "db_error"), f"argv={argv}: {err}")
+                    self.assertIn("crm migrate", err["error"]["message"])
+                    self.assertIn("read-only", err["error"]["message"])
+                self.assertEqual(Path(db).read_bytes(), before)
+
+                # EXPECT_MODE and (for real files) the path rule still apply to read-only opens.
+                other = "demo" if mode == "real" else "real"
+                code, err, _ = self.run_crm("contact", "list", db_path=db, env_extra={"AGENT_CRM_EXPECT_MODE": other})
+                self.assertEqual((code, err["error"]["code"]), (1, "refused"), err)
+                if mode == "real":
+                    link = sub / "hardlink.db"
+                    os.link(db, link)
+                    for argv in (("contact", "list"), ("backup", "--out", str(sub / "out" / "b2.db"))):
+                        code, err, _ = self.run_crm(*argv, db_path=db)
+                        self.assertEqual((code, err["error"]["code"]), (1, "refused"), f"argv={argv}: {err}")
+                    os.unlink(link)
+                self.assertEqual(Path(db).read_bytes(), before)
+
+    def test_open_db_older_connection_cannot_write(self) -> None:
+        crm_mod = self._load_crm_module()
+        for version in (3, 4):
+            with self.subTest(version=version):
+                db = os.path.join(self.tmpdir.name, f"ro-v{version}.db")
+                (self._create_v4_db if version == 4 else self._create_v3_db)(db, "demo", "c" * 32)
+                before = Path(db).read_bytes()
+                target = crm_mod.Target(path=db, explicit=True, path_ok_for_real=False)
+                with crm_mod.open_db(target, write=False) as (conn, info):
+                    self.assertEqual((info.mode, info.schema_version), ("demo", version))
+                    with self.assertRaises(sqlite3.OperationalError):
+                        conn.execute("INSERT INTO main.notes (id, contact_id, channel, body, created_at) "
+                                     "VALUES (1, 1, 'note', 'x', '2026-01-01T00:00:00Z')")
+                with self.assertRaises(crm_mod.CrmError) as ctx:
+                    with crm_mod.open_db(target, write=True):
+                        pass
+                self.assertEqual(ctx.exception.code, "db_error")
+                self.assertIn("crm migrate", str(ctx.exception))
+                self.assertEqual(Path(db).read_bytes(), before)
+
+    def test_v2_files_stay_refused_for_reads(self) -> None:
+        crm_mod = self._load_crm_module()
+        self.assertEqual(crm_mod.READ_ONLY_OLDER_VERSIONS, (3, 4))
+        for mode in ("demo", "real"):
+            db = os.path.join(self.tmpdir.name, f"v2-{mode}.db")
+            self._create_v2_db_with_mode(db, mode, db_id="f" * 32)
+            for argv in (("contact", "list"), ("verify-audit",), ("audit",)):
+                code, err, _ = self.run_crm(*argv, db_path=db)
+                self.assertEqual((code, err["error"]["code"]), (1, "db_error"), f"{mode} argv={argv}: {err}")
+                self.assertNotIn("read-only", err["error"]["message"])
+            code, err, _ = self.run_crm("backup", "--out", os.path.join(self.tmpdir.name, f"v2-{mode}-out", "b.db"), db_path=db)
+            self.assertEqual((code, err["error"]["code"]), (1, "db_error"), err)
 
     def test_tier_check_constraints_are_typed(self) -> None:
         self.init_db()

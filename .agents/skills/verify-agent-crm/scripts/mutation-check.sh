@@ -704,14 +704,21 @@ def mut_legacy_check_skipped(src: str) -> str:
         src,
         '        kind = classify(conn)\n'
         '        if kind != "current":\n'
-        '            raise db_error_for_kind(kind, conn, target.path)\n'
+        '            # Writes never open an older file; reads open v3/v4 files read-only.\n'
+        '            older_version = read_db_info(conn).schema_version if kind == "older" else None\n'
+        '            if write or older_version is None or older_version not in READ_ONLY_OLDER_VERSIONS:\n'
+        '                raise db_error_for_kind(kind, conn, target.path)\n'
+        '            _make_older_read_only(conn, older_version)\n'
         '        info = read_db_info(conn)',
         '        kind = classify(conn)\n'
         '        if kind == "legacy_v1":\n'
         '            info = DbInfo(mode="demo", schema_version=1, db_id="")\n'
         '        else:\n'
         '            if kind != "current":\n'
-        '                raise db_error_for_kind(kind, conn, target.path)\n'
+        '                older_version = read_db_info(conn).schema_version if kind == "older" else None\n'
+        '                if write or older_version is None or older_version not in READ_ONLY_OLDER_VERSIONS:\n'
+        '                    raise db_error_for_kind(kind, conn, target.path)\n'
+        '                _make_older_read_only(conn, older_version)\n'
         '            info = read_db_info(conn)',
     )
 
@@ -1329,8 +1336,8 @@ def mut_reconcile_tombstone_matches(src: str) -> str:
 def mut_reconcile_skipped_for_real(src: str) -> str:
     return replace_once(
         src,
-        '        if info.mode == "real":\n            # Mandatory for real DBs',
-        '        if False:\n            # Mandatory for real DBs',
+        '        if info.mode == "real" and info.schema_version == SCHEMA_VERSION:\n            # Mandatory for current real DBs',
+        '        if False:\n            # Mandatory for current real DBs',
     )
 
 
@@ -1347,6 +1354,18 @@ def mut_canonical_check_skipped(src: str) -> str:
         src,
         "                elif not is_tombstone and not is_canonical_changes(changes):",
         "                elif False:",
+    )
+
+
+def mut_backup_refuses_older(src: str) -> str:
+    return replace_once(
+        src,
+        '    with open_db(target, write=False) as (conn, info):\n'
+        '        if info.mode == "real" and not outside_repo(out_path):',
+        '    with open_db(target, write=False) as (conn, info):\n'
+        '        if info.schema_version != SCHEMA_VERSION:\n'
+        '            raise CrmError("db_error", f"Database schema v{info.schema_version} needs migration: {target.path}")\n'
+        '        if info.mode == "real" and not outside_repo(out_path):',
     )
 
 
@@ -1761,6 +1780,7 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("audit-p1", "reconcile_skipped_for_real", "audit.reconcile_clean", mut_reconcile_skipped_for_real),
     ("audit-p1", "demo_reconcile_reported_ok", "audit.reconcile_demo_skipped", mut_demo_reconcile_reported_ok),
     ("audit-p1", "canonical_check_skipped", "audit.noncanonical_changes", mut_canonical_check_skipped),
+    ("audit-p1", "backup_refuses_older", "audit.older_db_readonly", mut_backup_refuses_older),
 ]
 
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
