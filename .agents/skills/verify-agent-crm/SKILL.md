@@ -35,6 +35,8 @@ To verify mutant detection after changing `verify-loop.sh` or `crm` (also accept
 
 - `VERIFY_EVIDENCE_DIR` (`verify-loop.sh`): parent directory for evidence. When set, each run writes `transcript.log`, `summary.json`, `evidence.md`, and `evidence.json` into a fresh `run.<timestamp>.XXXXXX` subdirectory (otherwise `/tmp/verify-agent-crm-evidence.<timestamp>.XXXXXX`) and prints the exact paths on both pass and fail. `mutation-check.sh` sets this internally to a temp directory it removes on exit.
 - `VERIFY_PYTHON` (`verify-loop.sh`, `mutation-check.sh`): Python 3.9+ executable for the driver scripts (default: `python3`).
+- `MUTANT_SHARD` (`mutation-check.sh`): `k/n` (1-based, `1 <= k <= n`) runs only the mutants at index `i` with `i % n == k-1` in the script's fixed order, prints `shard k/n: X of Y mutants`, and the summary counts only that shard. The unmutated control run still runs in every shard. Unset or empty runs all mutants; an invalid value exits 2 before anything runs. CI's `mutants` job sets it from the `shard` matrix in `.github/workflows/verify.yml`.
+- `MUTANT_LIST_ONLY` (`mutation-check.sh`): `1` prints the selected mutant names (one per line, respecting `MUTANT_SHARD`) and exits 0 without running the control or any mutant.
 
 ## Evidence
 

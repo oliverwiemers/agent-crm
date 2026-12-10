@@ -1783,6 +1783,55 @@ MUTANTS: List[Tuple[str, str, str, Callable[[str], str]]] = [
     ("audit-p1", "backup_refuses_older", "audit.older_db_readonly", mut_backup_refuses_older),
 ]
 
+def parse_shard(raw: str) -> Optional[Tuple[int, int]]:
+    """Parse MUTANT_SHARD=k/n (1-based, 1 <= k <= n). Empty/unset means no sharding."""
+    if raw == "":
+        return None
+    parts = raw.split("/")
+    if (
+        len(parts) != 2
+        or not all(p.isascii() and p.isdigit() for p in parts)
+        or any(p.startswith("0") for p in parts)
+    ):
+        print(
+            f"FAIL: invalid MUTANT_SHARD={raw!r}: expected k/n with integers 1 <= k <= n (e.g. 1/3)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    k, n = int(parts[0]), int(parts[1])
+    if not 1 <= k <= n:
+        print(
+            f"FAIL: invalid MUTANT_SHARD={raw!r}: expected k/n with integers 1 <= k <= n (e.g. 1/3)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return k, n
+
+
+shard = parse_shard(os.environ.get("MUTANT_SHARD", ""))
+list_only_raw = os.environ.get("MUTANT_LIST_ONLY", "")
+if list_only_raw not in ("", "0", "1"):
+    print(f"FAIL: invalid MUTANT_LIST_ONLY={list_only_raw!r}: expected 0 or 1", file=sys.stderr)
+    sys.exit(2)
+list_only = list_only_raw == "1"
+
+# Select by index in the fixed MUTANTS order; skipped mutants never enter the run loop,
+# so they cannot be counted as caught, missed, or wrong-step.
+if shard is None:
+    selected_mutants = list(MUTANTS)
+else:
+    selected_mutants = [m for i, m in enumerate(MUTANTS) if i % shard[1] == shard[0] - 1]
+    print(
+        f"shard {shard[0]}/{shard[1]}: {len(selected_mutants)} of {len(MUTANTS)} mutants",
+        file=sys.stderr if list_only else sys.stdout,
+        flush=True,
+    )
+
+if list_only:
+    for _group, name, _expected_step, _mutator in selected_mutants:
+        print(name)
+    sys.exit(0)
+
 orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
 orig_demo = (source_dir / "demo.json").read_text(encoding="utf-8")
 
@@ -1828,7 +1877,7 @@ try:
     wrong_step: List[str] = []
     group_counts: dict[str, List[int]] = {}
 
-    for group, name, expected_step, mutator in MUTANTS:
+    for group, name, expected_step, mutator in selected_mutants:
         counts = group_counts.setdefault(group, [0, 0])
         counts[1] += 1
         patched = mutator(orig_crm)
@@ -1856,7 +1905,7 @@ try:
 
     print("")
     breakdown = ", ".join(f"{c[0]}/{c[1]} {g}" for g, c in group_counts.items())
-    print(f"Mutation check summary: {caught}/{len(MUTANTS)} caught on expected step ({breakdown})")
+    print(f"Mutation check summary: {caught}/{len(selected_mutants)} caught on expected step ({breakdown})")
     if missed:
         print(f"Uncaught mutants: {', '.join(missed)}", file=sys.stderr)
     if wrong_step:
