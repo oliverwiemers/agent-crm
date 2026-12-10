@@ -67,6 +67,12 @@ test('I12: for any action sequence, the CLI and MCP produce identical envelopes 
       });
       const viaMcp = await runCalls(mcpEnv, actions, { run: (command, args, globals) => mcp.call(command, args, globals) });
       assert.equal(viaCli.length, viaMcp.length);
+      // only a sensitive command or a send may ask for an attestation: no other handler raises attestation_required
+      for (const c of viaCli) {
+        const def = registry.get(c.command);
+        if (def === undefined || def.sensitive || def.sends || c.envelope.ok) continue;
+        assert.notEqual(c.envelope.error.code, 'attestation_required', `${c.command} ${JSON.stringify(c.args)} ${JSON.stringify(c.globals)}`);
+      }
       for (const [i, c] of viaCli.entries()) {
         assert.deepEqual(viaMcp[i]!.envelope, c.envelope, `call ${i}: ${c.command} ${JSON.stringify(c.args)} ${JSON.stringify(c.globals)}`);
       }

@@ -710,3 +710,40 @@ test('update over MCP: acrm_run refuses it and names acrm_run_sensitive; acrm_ru
   assert.equal(ok.ok, true, JSON.stringify(ok));
   assert.equal(ok.data.to, to);
 });
+
+test('every hint an install command gives that runs a sensitive command shows --attest-human and says the person approves', async (t) => {
+  const sensitive = makeEnv().registry.list().filter((d) => d.sensitive).map((d) => d.name);
+  const texts: string[] = [];
+  const keep = (e: unknown): void => {
+    const err = (e as { error?: { hint?: string }; next?: string }).error;
+    if (err?.hint) texts.push(err.hint);
+  };
+  // not a git checkout, local changes, a failed pull
+  const { upstream, app } = appRepo(t);
+  const env = makeEnv();
+  t.after(env.dispose);
+  env.rt.paths.appDir = app;
+  newUpstreamCommit(upstream, 1);
+  git(app, 'checkout', '-q', '--detach');
+  keep(await env.run('update', {}, ATTEST));
+  git(app, 'checkout', '-q', '-');
+  writeFileSync(join(app, 'a.txt'), 'edited');
+  keep(await env.run('update', {}, ATTEST));
+  const plain = mkdtempSync(join(tmpdir(), 'acrm-nogit-'));
+  t.after(() => rmSync(plain, { recursive: true, force: true }));
+  env.rt.paths.appDir = plain;
+  keep(await env.run('update', {}, ATTEST));
+  // an install whose skill template cannot be read
+  keep(await env.run('setup', setupArgs('claude-code')));
+  assert.ok(texts.length >= 4, JSON.stringify(texts));
+  let checked = 0;
+  for (const text of texts) {
+    for (const name of sensitive) {
+      if (!new RegExp(`(?:\\bacrm |\\brun |\`acrm )${name}\\b`).test(text)) continue;
+      checked++;
+      assert.match(text, /--attest-human/, text);
+      assert.match(text, /person/, text);
+    }
+  }
+  assert.ok(checked >= 3, `${checked}: ${JSON.stringify(texts)}`);
+});

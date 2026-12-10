@@ -103,7 +103,7 @@ const ATTESTED = { attestHuman: 'the owner said so' };
 const policySet = fc.constantFrom(...POLICY_VALUES).map((v) => action('policy set', () => ({ key: v[0], value: v[1] }), { ...ATTESTED, reason: 'tune the pipeline' }));
 
 const agentRegister = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4'), role: fc.constantFrom('reader', 'writer', 'admin') })
-  .map((r) => action('agent register', () => ({ name: r.name, kind: 'claude-code', role: r.role }), ATTESTED));
+  .map((r) => action('agent register', () => ({ name: r.name, kind: 'claude-code', role: r.role })));
 const agentUpdate = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4', 'wrt', 'rdr'), role: maybe(fc.constantFrom('reader', 'writer')), disabled: maybe(fc.boolean()) })
   .map((r) => action('agent update', () => strip({ name: r.name, role: r.role, disabled: r.disabled }), ATTESTED));
 

@@ -215,7 +215,9 @@ const verify: CommandDef = {
       const matches = at.hash !== null && at.hash === args.anchor_hash;
       anchor = {
         seq: args.anchor_seq, ok: chainOk && matches, found_hash: at.hash,
-        detail: !at.found ? `the log has been cut short: it ends at seq ${at.last ?? 0}, before the anchor at seq ${args.anchor_seq}`
+        detail: !at.found ? ((at.last ?? 0) >= args.anchor_seq
+          ? `the anchored operation at seq ${args.anchor_seq} is missing from the log: the log goes on to seq ${at.last} but has no operation at that seq`
+          : `the log has been cut short: it ends at seq ${at.last ?? 0}, before the anchor at seq ${args.anchor_seq}`)
           : at.hash === null ? `the operation at seq ${args.anchor_seq} cannot be hashed from its stored values`
             : !matches ? `the operation at seq ${args.anchor_seq} has recomputed hash ${at.hash}, not the anchor hash: the log was rewritten or altered`
               : !chainOk ? `the operation at seq ${args.anchor_seq} matches the anchor, but the chain has problems (see problems)`

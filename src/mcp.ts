@@ -45,8 +45,11 @@ const INVALID_PARAMS = -32602;
 const INTERNAL_ERROR = -32603;
 const UNSUPPORTED_VERSION = -32022;
 
-const INSTRUCTIONS = 'Call acrm_help first: it lists the CRM commands and names the tool that runs each (mcp_tool). Your identity is the server\'s ACRM_AGENT setting; it cannot be passed in a call. '
-  + 'Commands that need the person\'s approval (policy, agents, accounts, lifting an email block) run only with acrm_run_sensitive, and emails are sent only with acrm_send_email; acrm_run refuses both.';
+/** The commands acrm_run_sensitive runs, read from the registry so the texts below cannot fall behind it. */
+const sensitiveList = (registry: Registry): string => registry.list().filter((d) => mcpToolFor(d) === 'acrm_run_sensitive').map((d) => d.name).sort().join(', ');
+
+const instructionsFor = (registry: Registry): string => 'Call acrm_help first: it lists the CRM commands and names the tool that runs each (mcp_tool). Your identity is the server\'s ACRM_AGENT setting; it cannot be passed in a call. '
+  + `Commands that need the person's approval run only with acrm_run_sensitive: ${sensitiveList(registry)}. Emails are sent only with acrm_send_email. acrm_run refuses both. acrm_help shows mcp_tool for every command.`;
 
 const helpArgs: Schema = {
   type: 'object', additionalProperties: false,
@@ -60,7 +63,7 @@ const runArgs: Schema = {
     reason: { type: 'string', description: 'why this change is made; the log keeps it. Some commands require it' },
     session: { type: 'string', description: 'a label that groups related calls in the log' },
     idempotency_key: { type: 'string', description: 'repeat a write safely: the same key and arguments run once and return the first answer' },
-    attest_human: { type: 'string', description: 'the person\'s own words approving a sensitive command; ask them first' },
+    attest_human: { type: 'string', description: 'the person\'s own words, recorded in the log; no ordinary command needs it (a sensitive command goes through acrm_run_sensitive)' },
     fields: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 }, description: 'keep only these fields of each record in the answer' },
   },
 };
@@ -92,7 +95,7 @@ const sendArgs: Schema = {
  */
 interface Tool { name: McpTool | 'acrm_help'; description: string; inputSchema: Schema; annotations: Record<string, boolean>; optional?: string[] }
 
-const TOOLS: Tool[] = [
+const toolsFor = (registry: Registry): Tool[] => [
   {
     name: 'acrm_help',
     description: 'Describe the CRM commands. With no command it lists every command ({name, summary, kind, role}); with a command such as "person add" '
@@ -104,13 +107,13 @@ const TOOLS: Tool[] = [
     name: 'acrm_run',
     description: 'Run one CRM command, for example command "person add" with args {"name":"Ada","email":"ada@example.com"}. The answer is an envelope: '
       + '{ok:true,data,op} or {ok:false,error:{code,message,hint,details}}; on an error follow the hint. Every change is logged under your agent identity and can be undone with "audit revert". '
-      + 'Give a reason with writes. Use the "batch" command for many writes as one all-or-nothing operation. Sensitive commands (policy, agents, accounts) run with acrm_run_sensitive and emails are sent with acrm_send_email; this tool refuses both. Call acrm_help first.',
+      + 'Give a reason with writes. Use the "batch" command for many writes as one all-or-nothing operation. Sensitive commands run with acrm_run_sensitive (' + sensitiveList(registry) + ') and emails are sent with acrm_send_email; this tool refuses both. Call acrm_help first.',
     inputSchema: runArgs,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
   },
   {
     name: 'acrm_run_sensitive',
-    description: 'Run a command that changes what the CRM may do: policy set, agent update, suppression remove, email resolve, account connect, finish or disconnect. acrm_help marks them (mcp_tool). '
+    description: 'Run a command that needs the person\'s approval: ' + sensitiveList(registry) + '. acrm_help shows mcp_tool for every command. '
       + 'attest_human holds the person\'s own words approving this exact action; ask the person, quote them, never invent it. Your harness may ask the person to confirm this call. '
       + 'The answer is the envelope acrm_run gives. Other commands are refused: use acrm_run.',
     inputSchema: sensitiveArgs,
@@ -243,6 +246,8 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
   };
   const answer = (id: string | number | null, outcome: Outcome): void => send({ id, ...outcome });
 
+  const TOOLS = toolsFor(registry);
+  const INSTRUCTIONS = instructionsFor(registry);
   const tools = (modern: Modern | null): Json => withModern({ tools: TOOLS }, modern, modern === null ? {} : { ttlMs: TOOLS_TTL_MS, cacheScope: 'public' });
 
   const initialize = (params: Json | undefined): Outcome => {

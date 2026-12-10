@@ -387,5 +387,5 @@ export function validationError(def: CommandDef, errors: { path: string; message
   const first = errors[0]!;
   const where = first.path === '' ? 'arguments' : first.path;
   return new AcrmError('validation', `${where}: ${first.message}${errors.length > 1 ? ` (and ${errors.length - 1} more)` : ''}`,
-    `run \`acrm help ${def.name}\` to see the arguments`, errors);
+    def.argHints?.[first.path] ?? `run \`acrm help ${def.name}\` to see the arguments`, errors);
 }

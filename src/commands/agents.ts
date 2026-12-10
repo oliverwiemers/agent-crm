@@ -23,15 +23,15 @@ const nameArg: Schema = { type: 'string', maxLength: 100 };
 const kindArg: Schema = { type: 'string', minLength: 1, maxLength: 100, description: 'what the agent is, for example claude-code or codex' };
 
 const register: CommandDef = {
-  name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin', revertible: false, batchable: false,
+  name: 'agent register', summary: 'Register a new agent as a reader or writer (default writer). An admin is made in two steps: register, then `agent update <name> --role admin` with the person\'s attestation', kind: 'write', role: 'admin', revertible: false, batchable: false,
   notRevertibleHint: 'agents are never deleted, so a registration stays; make the opposite change with the original command (`acrm agent update` disables an agent), with the person\'s approval',
   args: {
     type: 'object', required: ['name', 'kind'], additionalProperties: false,
-    properties: { name: { type: 'string', pattern: AGENT_NAME_PATTERN }, kind: kindArg, role: { type: 'string', enum: ['reader', 'writer', 'admin'], default: 'writer' } },
+    properties: { name: { type: 'string', pattern: AGENT_NAME_PATTERN }, kind: kindArg, role: { type: 'string', enum: ['reader', 'writer'], default: 'writer', description: 'reader or writer; an admin is made afterwards with `agent update <name> --role admin`' } },
   },
-  examples: ['acrm agent register --name wendy --kind claude-code --as me', 'acrm agent register --name boss --kind codex --role admin --as me --attest-human "<the person\'s words>"'],
+  argHints: { role: 'register the agent as a reader or writer, then make it an admin with `acrm agent update <name> --role admin --attest-human "<the person\'s words>"` after the person approves' },
+  examples: ['acrm agent register --name wendy --kind claude-code --as me', 'acrm agent register --name boss --kind codex --role reader --as me', 'acrm agent update boss --role admin --as me --attest-human "<the person\'s words>"   (an admin is made by update, not by register)'],
   handler(ctx, args) {
-    if (args.role === 'admin' && !ctx.globals.attestHuman) throw new AcrmError('attestation_required', 'registering an admin needs a human attestation', 'ask the person, then add --attest-human "<the person\'s words>" quoting what they said');
     const taken = ctx.db.prepare('SELECT id FROM agents WHERE name = ?').get(args.name);
     if (taken) throw new AcrmError('conflict', `an agent named "${args.name}" already exists`, 'pick another name, or run `acrm agent show` to see the existing one');
     const id = ctx.newId('agt');

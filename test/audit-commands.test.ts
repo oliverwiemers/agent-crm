@@ -549,3 +549,24 @@ test('audit verify with only one of anchor_seq and anchor_hash is validation', a
     assert.match(`${help.summary} ${help.examples.join(' ')}`, /anchor/, name);
   }
 });
+
+test('audit verify says the anchored operation is missing when it was removed from the middle of the log', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await busy(env);
+  for (let i = 0; i < 4; i++) await env.ok('company add', { name: `Mid ${i}` });
+  const anchor = await env.ok('audit head');
+  const middle = anchor.seq - 2;
+  const tamper = rawConnection(env.rt);
+  try {
+    DROP_AUDIT_TRIGGERS(tamper);
+    tamper.prepare('DELETE FROM audit_change WHERE op_id IN (SELECT id FROM audit_op WHERE seq = ?)').run(middle);
+    tamper.prepare('DELETE FROM audit_op WHERE seq = ?').run(middle);
+  } finally { tamper.close(); }
+  const gone = await env.ok('audit verify', { anchor_seq: middle, anchor_hash: 'a'.repeat(64) });
+  assert.equal(gone.ok, false);
+  assert.equal(gone.anchor.ok, false);
+  assert.equal(gone.anchor.found_hash, null);
+  assert.match(gone.anchor.detail, /anchored operation .*missing from the log/);
+  assert.doesNotMatch(gone.anchor.detail, /cut short|ends at/);
+});

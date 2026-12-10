@@ -101,7 +101,7 @@ const userHome = (rt: Runtime): string => rt.env.HOME || homedir();
 
 function readTemplate(rt: Runtime): string {
   try { return readFileSync(templatePath(rt), 'utf8'); } catch {
-    throw new AcrmError('internal', `the skill template ${templatePath(rt)} cannot be read`, 'the install is incomplete: run `acrm update`, or clone the repository again');
+    throw new AcrmError('internal', `the skill template ${templatePath(rt)} cannot be read`, 'the install is incomplete: with the person\'s approval run `acrm update --attest-human "<the person\'s words>"`, or clone the repository again');
   }
 }
 
@@ -459,13 +459,13 @@ type UpdateEffect = { kind: 'refused'; message: string; hint: string } | { kind:
 async function updateEffect(rt: Runtime): Promise<UpdateEffect> {
   const dir = rt.paths.appDir;
   const git = (...args: string[]): Promise<Ran> => run(rt, 'git', ['-C', dir, ...args]);
-  const notGit = { kind: 'refused', message: `${dir} is not a git checkout of acrm`, hint: 'install acrm by cloning the repository to ~/.agent-crm/app, then run update again' } as const;
+  const notGit = { kind: 'refused', message: `${dir} is not a git checkout of acrm`, hint: 'install acrm by cloning the repository to ~/.agent-crm/app, then run `acrm update --attest-human "<the person\'s words>"` again (it needs the person\'s approval)' } as const;
   const top = await git('rev-parse', '--show-toplevel');
   if (!top.ok) return notGit;
   try { if (realpathSync(top.out) !== realpathSync(dir)) return notGit; } catch { return notGit; }
   const dirty = await git('status', '--porcelain', '--untracked-files=no');
   if (!dirty.ok) return { kind: 'failed', message: dirty.err };
-  if (dirty.out !== '') return { kind: 'refused', message: `${dir} has local changes`, hint: `commit or discard them first (git -C ${shellWord(dir)} status shows them), then run update again` };
+  if (dirty.out !== '') return { kind: 'refused', message: `${dir} has local changes`, hint: `commit or discard them first (git -C ${shellWord(dir)} status shows them), then run \`acrm update --attest-human "<the person's words>"\` again (it needs the person's approval)` };
   const before = await git('rev-parse', 'HEAD');
   if (!before.ok) return { kind: 'failed', message: before.err };
   const pull = await git('pull', '--ff-only');
@@ -492,7 +492,7 @@ const update: CommandDef = {
     effect: (rt) => updateEffect(rt),
     end(ctx, _begun, effect: UpdateEffect): ReturnType<NonNullable<CommandDef['stages']>['end']> {
       if (effect.kind === 'refused') return { ok: false, error: new AcrmError('conflict', effect.message, effect.hint), summary: { status: 'refused' } };
-      if (effect.kind === 'failed') return { ok: false, error: new AcrmError('provider_error', `git said: ${effect.message}`, 'fix what git reports (a network problem, or a branch with no upstream), then run `acrm update` again'), summary: { status: 'failed' } };
+      if (effect.kind === 'failed') return { ok: false, error: new AcrmError('provider_error', `git said: ${effect.message}`, 'fix what git reports (a network problem, or a branch with no upstream), then run `acrm update --attest-human "<the person\'s words>"` again (it needs the person\'s approval)'), summary: { status: 'failed' } };
       const changed = effect.from !== effect.to;
       const data = {
         from: effect.from, to: effect.to, changed, schema_changed: effect.newSchema === null ? null : effect.newSchema > ctx.schemaVersion,

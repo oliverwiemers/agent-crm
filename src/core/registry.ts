@@ -34,6 +34,8 @@ export interface CommandDef {
   batchable?: boolean;
   // Logged as "[redacted]" and left out of the idempotency args hash: two calls that differ only in a secret arg count as the same call.
   secretArgs?: string[];
+  // A hint for a validation error on one argument (keyed by the argument's name), in place of the generic "run help" hint.
+  argHints?: Record<string, string>;
   // true: a call with --idempotency-key is refused with `usage` before anything runs or is stored. For commands whose result must
   // never be replayed or kept in the idempotency table, such as a sign-in whose answer holds a one-time URL, state and code.
   refusesIdempotencyKey?: boolean;

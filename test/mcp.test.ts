@@ -5,6 +5,8 @@ import { mkdtempSync, rmSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { VERSION } from '../src/version.ts';
+import { buildRegistry } from '../src/commands/index.ts';
+import { mcpToolFor } from '../src/core/registry.ts';
 import { addAccount, fakeMail, makeEnv, mcpSession } from './helpers.ts';
 import type { McpSession, TestEnv } from './helpers.ts';
 
@@ -91,7 +93,7 @@ test('tools/list returns exactly acrm_help, acrm_run, acrm_run_sensitive, acrm_s
     assert.equal(tool.inputSchema.type, 'object');
     assert.equal(tool.inputSchema.additionalProperties, false);
     assert.equal(tool.outputSchema, undefined);
-    assert.ok(tool.description.length > 100 && tool.description.length <= 600, `${tool.name}: ${tool.description.length}`);
+    assert.ok(tool.description.length > 100 && tool.description.length <= 800, `${tool.name}: ${tool.description.length}`);
     assert.match(tool.name, /^[A-Za-z0-9_.-]{1,128}$/);
   }
   assert.deepEqual(Object.keys(help.inputSchema.properties), ['command']);
@@ -559,4 +561,23 @@ test('help <command> reports mcp_tool for an ordinary, a sensitive and a sending
   for (const [command, tool] of [['person add', 'acrm_run'], ['batch', 'acrm_run'], ['policy set', 'acrm_run_sensitive'], ['account connect', 'acrm_run_sensitive'], ['email send', 'acrm_send_email']]) {
     assert.equal(envelopeOf(await callTool(mcp, 'acrm_help', { command })).data.mcp_tool, tool, command);
   }
+});
+
+test('the model-facing texts list every sensitive command, built from the registry; acrm_run no longer calls attest_human an approval of sensitive commands', async (t) => {
+  const { mcp } = await started(t);
+  const list = (await mcp.request('tools/list', { _meta: MODERN_META })).result.tools as { name: string; description: string; inputSchema: { properties: Record<string, { description?: string }> } }[];
+  const init = (await mcp.request('initialize', { protocolVersion: '2025-06-18', capabilities: {}, clientInfo: CLIENT })).result.instructions as string;
+  const sensitive = buildRegistry().list().filter((d) => mcpToolFor(d) === 'acrm_run_sensitive').map((d) => d.name);
+  assert.ok(sensitive.includes('update') && sensitive.includes('email resolve') && sensitive.includes('agent update'));
+  const sensitiveTool = list.find((x) => x.name === 'acrm_run_sensitive')!;
+  const runTool = list.find((x) => x.name === 'acrm_run')!;
+  for (const name of sensitive) {
+    assert.ok(sensitiveTool.description.includes(name), `acrm_run_sensitive description lacks ${name}`);
+    assert.ok(init.includes(name), `instructions lack ${name}`);
+    assert.ok(runTool.description.includes(name), `acrm_run description lacks ${name}`);
+  }
+  for (const text of [sensitiveTool.description, init]) assert.match(text, /acrm_help shows mcp_tool for every command/);
+  const attest = runTool.inputSchema.properties.attest_human!.description!;
+  assert.doesNotMatch(attest, /approving a sensitive command/);
+  assert.match(attest, /no ordinary command needs it/);
 });

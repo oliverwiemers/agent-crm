@@ -207,7 +207,7 @@ What the design does give:
 - The real human gate is the agent harness's own permission prompt on `acrm email send` (or the `acrm_send_email` MCP tool). The install guide tells agents not to allowlist it. For that gate to hold against ordinary use, a send has exactly one spelling: the group and verb are always the first two words after `acrm`, global flags are rejected before them, `--json` carries args only and never the command, and neither `batch` nor `acrm_run` will send. Over MCP the same holds for the sensitive commands: they run only through `acrm_run_sensitive`, so a harness that can gate only by tool name can ask the person for sends and for sensitive commands and allow the rest. The skill tells agents to pass identity as `--as` after the verb and not as an environment prefix, so the command always starts with `acrm email send`. `docs/security.md` gives the exact rule to configure per harness, checked against that harness's documentation, and says what it does not stop (an agent deliberately wrapping the command in another shell).
 - Sensitive commands need `--attest-human "<the person's words>"`, recorded verbatim: sends in `ask` mode, `policy set`, role or send-mode changes on agents, connecting or disconnecting an email account, `email resolve`, `suppression remove`, `update`.
 
-Roles: `reader` reads; `writer` also changes CRM data, drafts, and sends subject to the send mode; `admin` also manages agents, policy, email accounts, and reverts. The first agent registered by `setup` is admin; later ones default to writer.
+Roles: `reader` reads; `writer` also changes CRM data, drafts, and sends subject to the send mode; `admin` also manages agents, policy, email accounts, and reverts. The first agent registered by `setup` is admin; later ones default to writer. `agent register` grants `reader` or `writer` only: admin is granted only by `agent update --role admin` (sensitive, with the person's attestation) and by being the first agent `setup` registers.
 
 ## 10. Invariants
 
@@ -231,7 +231,7 @@ Each is a named property test. Random command sequences are generated with fast-
 | I14 | Token and secret values never appear in the database, stdout, the log, or exports |
 | I15 | Running `setup` twice changes nothing the second time |
 | I16 | Every command prints exactly one JSON object on stdout, on success and on failure |
-| I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb. A sensitive command is likewise reachable over MCP only through `acrm_run_sensitive`, and `acrm_run` refuses it, so a harness can require approval per tool |
+| I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb. A sensitive command is likewise reachable over MCP only through `acrm_run_sensitive`, and `acrm_run` refuses it, so a harness can require approval per tool. Admin is granted only by `agent update` and by being the first agent `setup` registers; no other command grants a role. |
 | I18 | I1, I2, and I3 still hold across a schema migration that adds a column and rebuilds a table |
 | I19 | A suppression is removed only by `suppression remove` with an attestation |
 
