@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { existsSync, readdirSync, readFileSync } from 'node:fs';
+import { spawnSync } from 'node:child_process';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { parseArgv } from '../src/cli.ts';
@@ -26,7 +28,7 @@ const LAUNCHER = String.raw`(?:acrm|~\/\.agent-crm\/app\/bin\/acrm|\/[\w./-]*\/b
 const FENCED_LINE = new RegExp(`^(?:\\$ )?(${LAUNCHER})(?: (.*))?$`);
 const INLINE_SPAN = new RegExp(`^(${LAUNCHER}) ([a-z][a-z-]*(?: .*)?)$`);
 
-interface Found { file: string; line: string; launcher: string; rest: string }
+interface Found { file: string; line: string; launcher: string; rest: string; fenced: boolean }
 
 /** Every command line in a document: lines inside fenced code blocks, and inline `code` spans, that start with the launcher. */
 function commandLines(path: string): Found[] {
@@ -36,12 +38,12 @@ function commandLines(path: string): Found[] {
     if (/^\s*```/.test(raw)) { fenced = !fenced; continue; }
     if (fenced) {
       const m = FENCED_LINE.exec(raw.trim());
-      if (m) found.push({ file: path, line: raw.trim(), launcher: m[1]!, rest: m[2] ?? '' });
+      if (m) found.push({ file: path, line: raw.trim(), launcher: m[1]!, rest: m[2] ?? '', fenced: true });
       continue;
     }
     for (const span of raw.matchAll(/`([^`]+)`/g)) {
       const m = INLINE_SPAN.exec(span[1]!);
-      if (m) found.push({ file: path, line: span[1]!, launcher: m[1]!, rest: m[2]! });
+      if (m) found.push({ file: path, line: span[1]!, launcher: m[1]!, rest: m[2]!, fenced: false });
     }
   }
   return found;
@@ -79,7 +81,10 @@ function sample(type: string | undefined): string {
 
 function parseLine(found: Found): string[] {
   const tokens = words(found.rest);
-  if (tokens[0] === 'mcp') return [];
+  if (tokens[0] === 'mcp') {
+    assert.deepEqual(tokens, ['mcp'], `${found.file}: "${found.line}": acrm mcp takes no arguments`);
+    return [];
+  }
   const first = tokens[0] ?? '';
   const def = registry.get(`${first} ${tokens[1] ?? ''}`) ?? registry.get(first);
   const props = def?.args.properties ?? {};
@@ -109,18 +114,28 @@ function parseLine(found: Found): string[] {
   return out;
 }
 
-test('every `acrm ...` command line in INSTALL.md, README.md, the docs and skill/SKILL.md names a registered command and only flags it declares', () => {
+test('every `acrm ...` command line in INSTALL.md, README.md, the docs and skill/SKILL.md names a registered command, only flags it declares, and carries the flags it requires', () => {
   let checked = 0;
   for (const path of COMMAND_DOCS) {
     for (const found of commandLines(path)) {
       const argv = parseLine(found);
-      if (argv.length === 0) continue;
+      if (argv.length === 0) { checked++; continue; }
+      let parsed: ReturnType<typeof parseArgv>;
       try {
-        parseArgv(argv, registry);
+        parsed = parseArgv(argv, registry);
       } catch (e) {
         assert.fail(`${path}: "${found.line}" does not parse: ${e instanceof Error ? e.message : String(e)}`);
       }
       checked++;
+      if (!found.fenced) continue;
+      const { def, args, globals, stdinJson } = parsed;
+      const where = `${path}: "${found.line}"`;
+      if (!stdinJson && !(def.name === 'batch' && args.file !== undefined)) {
+        for (const name of def.args.required ?? []) assert.ok(args[name] !== undefined, `${where} leaves out the required --${name.replaceAll('_', '-')}`);
+      }
+      if (def.requiresReason) assert.ok(globals.reason !== undefined, `${where} leaves out the required --reason`);
+      if (def.sensitive) assert.ok(globals.attestHuman !== undefined, `${where} leaves out the required --attest-human`);
+      if (def.role !== 'none' && def.kind !== 'meta') assert.ok(globals.as !== undefined, `${where} leaves out --as`);
     }
   }
   assert.ok(checked > 60, `only ${checked} command lines were found; the extraction is probably broken`);
@@ -210,26 +225,113 @@ test('every command or file named in a hint, next step or summary in src/ exists
   assert.ok(commands > 20 && paths >= 3, `only ${commands} commands and ${paths} paths were found`);
 });
 
-test('docs/security.md gives permission rules that parse, name real commands, and keep every sensitive command on ask', () => {
+/** The commands whose use needs the person: every sensitive command, and the send. */
+const GATED = registry.list().filter((d) => d.sensitive === true || d.sends === true).map((d) => d.name).sort();
+const SPELLINGS = ['acrm', '~/.agent-crm/app/bin/acrm', '/home/you/.agent-crm/app/bin/acrm', '~/.local/bin/acrm', '/home/you/.local/bin/acrm'];
+
+test('docs/security.md gives permission rules that parse and keep exactly the sensitive commands and the send on ask, in every spelling', () => {
   const text = read('docs/security.md');
   const blocks = [...text.matchAll(/```json\n([\s\S]*?)```/g)].map((m) => JSON.parse(m[1]!) as { permissions?: { allow?: string[]; ask?: string[] } });
   assert.ok(blocks.length >= 1, 'security.md has no JSON settings block');
-  const rules = blocks.flatMap((b) => b.permissions?.ask ?? []);
+  const asks = blocks.flatMap((b) => b.permissions?.ask ?? []);
   const allows = blocks.flatMap((b) => b.permissions?.allow ?? []);
-  const MUST_ASK = ['email send', 'email resolve', 'suppression remove', 'policy set', 'agent update', 'account connect', 'account finish', 'account disconnect', 'audit revert'];
-  for (const command of MUST_ASK) {
-    assert.ok(registry.get(command), `${command} is not a command`);
-    assert.ok(rules.some((r) => r === `Bash(acrm ${command} *)`), `no ask rule for acrm ${command}`);
-    assert.ok(rules.some((r) => /^Bash\(\/.*\/bin\/acrm /.test(r) && r.includes(` ${command} *)`)), `no ask rule for the absolute path spelling of ${command}`);
+  // The commands the ask rules name, per spelling, must be the live set of sensitive commands and the send (audit revert is an optional extra).
+  for (const spelling of SPELLINGS) {
+    const prefix = `Bash(${spelling} `;
+    const named = asks.filter((r) => r.startsWith(prefix) && r.endsWith(' *)')).map((r) => r.slice(prefix.length, -3)).filter((c) => c !== 'audit revert').sort();
+    assert.deepEqual(named, GATED, `the ask rules for ${spelling} differ from the sensitive commands and the send of the live registry`);
   }
-  assert.ok(rules.includes('mcp__acrm__acrm_send_email'), 'no ask rule for the send tool');
-  for (const a of allows) assert.doesNotMatch(a, /^Bash\((acrm|\/.*\/bin\/acrm)( \*)?\)$/, `a blanket allow defeats the approval step: ${a}`);
-  assert.ok(!allows.includes('mcp__acrm__acrm_send_email') && !allows.includes('mcp__acrm'), 'the send tool is allowed');
-  // Everything the ask rules name is something that really needs the person: sensitive, or the send.
-  for (const command of MUST_ASK) {
-    const def = registry.get(command)!;
-    assert.ok(def.sensitive || def.sends || command === 'audit revert' || command === 'email send', `${command} is neither sensitive nor a send`);
+  for (const r of asks) {
+    const m = /^Bash\((.+?) ([a-z]+(?: [a-z]+)?) \*\)$/.exec(r);
+    if (m) assert.ok(registry.get(m[2]!) && SPELLINGS.includes(m[1]!), `ask rule ${r} names no command or an unknown spelling`);
   }
+  assert.ok(asks.includes('mcp__acrm__acrm_send_email') && asks.includes('mcp__acrm__acrm_run_sensitive'), 'both gated MCP tools need an ask rule');
+  assert.ok(allows.includes('mcp__acrm__acrm_help') && allows.includes('mcp__acrm__acrm_run'));
+  for (const a of allows) {
+    assert.doesNotMatch(a, /^Bash\((acrm|\S*\/bin\/acrm)( \*)?\)$/, `a blanket allow defeats the approval step: ${a}`);
+    assert.doesNotMatch(a, /acrm_send_email|acrm_run_sensitive|^mcp__acrm(__\*)?$/, `${a} allows a gated tool or the whole server`);
+    const m = /^Bash\((.+?) ([a-z]+(?: [a-z]+)?) \*\)$/.exec(a);
+    if (m) assert.ok(!GATED.includes(m[2]!) && m[2] !== 'audit revert', `${a} allows a gated command`);
+  }
+  // No document recommends allowing a gated tool or the whole server.
+  for (const path of DOCS) assert.doesNotMatch(read(path), /"mcp__acrm(__\*)?"/, `${path} shows an allow-everything MCP rule`);
+});
+
+test('the documents name the four MCP tools of the real server and no other', () => {
+  const lines = ['{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-06-18","capabilities":{},"clientInfo":{"name":"t","version":"1"}}}', '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'];
+  const home = mkdtempSync(join(tmpdir(), 'acrm-docs-'));
+  try {
+    const out = spawnSync(join(ROOT, 'bin/acrm'), ['mcp'], { input: `${lines.join('\n')}\n`, env: { PATH: process.env.PATH, HOME: home, ACRM_HOME: join(home, 'h'), ACRM_AGENT: 'docs' }, encoding: 'utf8' });
+    const tools = (JSON.parse(out.stdout.trim().split('\n')[1]!) as { result: { tools: { name: string }[] } }).result.tools.map((t) => t.name).sort();
+    assert.deepEqual(tools, ['acrm_help', 'acrm_run', 'acrm_run_sensitive', 'acrm_send_email']);
+    for (const path of COMMAND_DOCS) {
+      for (const m of read(path).matchAll(/\bacrm_[a-z_]+\b/g)) assert.ok(tools.includes(m[0]), `${path} names the MCP tool ${m[0]}, which the server does not have`);
+    }
+  } finally { rmSync(home, { recursive: true, force: true }); }
+});
+
+/** `data.x.y` paths as one throwaway home really prints them. Arrays are leaves. */
+function paths(value: unknown, prefix: string, out: Set<string>): void {
+  out.add(prefix);
+  if (value !== null && typeof value === 'object' && !Array.isArray(value)) for (const [k, v] of Object.entries(value)) paths(v, `${prefix}.${k}`, out);
+}
+
+test('JSON fields and error codes that the documents quote exist in the product', () => {
+  const root = mkdtempSync(join(tmpdir(), 'acrm-docs-'));
+  const found = new Set<string>();
+  const run = (home: string, args: string[], extra: Record<string, string> = {}): void => {
+    const out = spawnSync(join(ROOT, 'bin/acrm'), args, { env: { PATH: process.env.PATH, HOME: join(root, home), ACRM_HOME: join(root, home, 'h'), CLAUDE_CONFIG_DIR: join(root, home, '.claude'), ...extra }, encoding: 'utf8' });
+    const envelope = JSON.parse(out.stdout) as { ok: boolean; data?: unknown };
+    assert.ok(envelope.ok, `${args.join(' ')} failed: ${out.stdout.slice(0, 300)}`);
+    paths(envelope.data, 'data', found);
+  };
+  try {
+    mkdirSync(join(root, 'a', '.claude'), { recursive: true });
+    mkdirSync(join(root, 'b'), { recursive: true });
+    run('a', ['setup', '--agent-name', 'claude-code', '--harness', 'claude-code']);
+    run('b', ['setup', '--agent-name', 'docs', '--harness', 'generic']);
+    for (const args of [['doctor'], ['agent', 'whoami', '--as', 'docs'], ['brief', '--as', 'docs'], ['audit', 'head', '--as', 'docs'], ['audit', 'log', '--as', 'docs'], ['account', 'list', '--as', 'docs'], ['policy', 'get', '--as', 'docs']]) run('b', args);
+    const head = spawnSync(join(ROOT, 'bin/acrm'), ['audit', 'head', '--as', 'docs'], { env: { PATH: process.env.PATH, HOME: join(root, 'b'), ACRM_HOME: join(root, 'b', 'h') }, encoding: 'utf8' });
+    const { seq, hash } = (JSON.parse(head.stdout) as { data: { seq: number; hash: string } }).data;
+    run('b', ['audit', 'verify', '--anchor-seq', String(seq), '--anchor-hash', hash, '--as', 'docs']);
+  } finally { rmSync(root, { recursive: true, force: true }); }
+  // What only a live sign-in prints is checked against the source that builds it.
+  const accounts = read('src/commands/accounts.ts');
+  const signIn = new Set(['status', 'authorize_url', 'user_code', 'browser_opened', 'expires_at', 'next', 'instructions', 'account', 'address']);
+  let checked = 0;
+  for (const path of COMMAND_DOCS) {
+    for (const m of read(path).matchAll(/`(data\.[a-z_]+(?:\.[a-z_]+)*)`/g)) {
+      const field = m[1]!;
+      const last = field.split('.').at(-1)!;
+      assert.ok(found.has(field) || (signIn.has(last) && (field.startsWith('data.account.') || field.split('.').length === 2) && accounts.includes(last)), `${path} quotes ${field}, which no command prints`);
+      checked++;
+    }
+  }
+  assert.ok(checked >= 30, `only ${checked} field names were found`);
+  // Error codes, written in the documents as "code `x`", "`error.code` is `x`" or "`error.code` is `x` or `y`".
+  const codes = new Set([...read('src/core/errors.ts').split('\n')[0]!.matchAll(/'([a-z_]+)'/g), ...read('src/core/errors.ts').split('\n')[1]!.matchAll(/'([a-z_]+)'/g), ...read('src/core/errors.ts').split('\n')[2]!.matchAll(/'([a-z_]+)'/g), ...read('src/core/errors.ts').split('\n')[3]!.matchAll(/'([a-z_]+)'/g)].map((m) => m[1]!));
+  assert.ok(codes.has('usage') && codes.has('schema_changed') && codes.size >= 18, 'the error code list was not read');
+  let cited = 0;
+  for (const path of COMMAND_DOCS) {
+    for (const m of read(path).matchAll(/(?:\bcode `|`error\.code` is `|`error\.code` is `[a-z_]+` or `|`code` of `)([a-z_]+)`/g)) {
+      assert.ok(codes.has(m[1]!), `${path} cites the error code ${m[1]}, which does not exist`);
+      cited++;
+    }
+  }
+  assert.ok(cited >= 3, 'no error codes were found in the documents');
+});
+
+test('the documents do not promise more undo, or a weaker anchor check, than the product has', () => {
+  for (const path of [...DOCS, 'skill/SKILL.md']) {
+    const text = read(path);
+    assert.doesNotMatch(text, /any change can be undone|anything (an agent did|wrong in the CRM)[^.]*can be undone|everything in the CRM is revertible/i, `${path} promises that everything can be undone`);
+  }
+  const security = read('docs/security.md');
+  for (const needle of ['policy set', 'agent update', 'agent registration', 'never-email list', 'later operation', 'older database layout']) assert.ok(security.includes(needle), `security.md does not list the undo exception ${needle}`);
+  assert.match(security, /audit verify --anchor-seq <seq> --anchor-hash <hash>/);
+  assert.match(security, /anchor\.ok/);
+  assert.doesNotMatch(security, /audit show <op>[^.]*(must be|equal|same)/i, 'security.md still compares a stored hash by eye');
+  for (const path of ['README.md', 'INSTALL.md']) assert.match(read(path), /most changes|docs\/security\.md/, `${path} points to the undo exceptions`);
 });
 
 test('the email guides state the scopes, the token location and the two-call commands', () => {

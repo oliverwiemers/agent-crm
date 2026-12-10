@@ -8,11 +8,11 @@ acrm runs on your computer, as you. Every AI agent you let use it also runs as y
 
 - Nothing in the CRM changes without a log entry that says which agent did it, when, and why.
 - Emails are not sent until you approve the exact text, unless you turn that off.
-- Anything an agent did to your data can be undone, except sending email.
+- Most changes an agent makes to your data can be undone. The exceptions (sent email, policy and permission changes, and a few more) are listed under "Undo".
 - Your Gmail or Outlook sign-in stays in a folder only your user can read, never in the database or the log.
 - Tampering with the log is detected, with one limit explained below: someone who rewrites the whole log and database cannot be caught by the software alone.
 
-The real gate in front of "send an email" is your agent's own permission prompt, not acrm. That is the most important setting on this page.
+The only gate where a person really has to click is your agent's own permission prompt, not acrm: acrm itself can require the person's words, but it cannot tell whether a person said them. Setting that prompt up is the most important thing on this page.
 
 ## Agents, names and roles
 
@@ -22,7 +22,7 @@ Every command is run by an agent that has a name in the CRM, and the name is wri
 - writer: can also add, change and delete CRM records, write email drafts, record emails, add addresses to the never-email list, and send email subject to the sending mode below.
 - admin: can also register and change agents, change policies and sending limits, connect and disconnect email accounts, undo operations, export all data, and update acrm.
 
-The first agent registered on a machine is the admin. Any later agent that registers itself with `setup` becomes a writer.
+The first agent registered on a machine is the admin. Any later agent that registers itself with `setup` becomes a writer. To make another agent an admin takes two steps: register it (`agent register`, which creates a reader or a writer), then change its role with `agent update <name> --role admin`, which is a sensitive command and needs the person's words.
 
 Two things you should know about this:
 
@@ -50,14 +50,21 @@ What `audit verify` cannot detect on its own:
 - Appending forged operations at the end, by someone who can compute the fingerprints.
 - Rewriting the whole log and database consistently, from the first entry on.
 
-The fix is an anchor: a copy of the newest fingerprint kept somewhere the agents cannot write. The newest fingerprint is what `audit head` prints, with its position in the log (`seq`). To make an anchor, run these two commands and note the `seq` and `hash` from the first and the `op` from the second:
+The fix is an anchor: the position (`seq`) and fingerprint (`hash`) of the newest log entry, written down somewhere the agents cannot write. `audit head` prints both:
 
 ```
 ~/.agent-crm/app/bin/acrm audit head --as <name>
-~/.agent-crm/app/bin/acrm audit log --limit 1 --as <name>
 ```
 
-Keep the three values outside the reach of your agents: in a notes app, on paper, in an email to yourself, or in a git repository that you push to from a different account. Later, run `acrm audit show <op>` for the same `op`. Its `hash` must be exactly the one you wrote down. If it differs, or the operation is gone, the log was rewritten after your anchor. Anchoring once a week is plenty. An anchor held in a file on the same machine, where an agent can write, gives no protection.
+Copy the `seq` and the `hash` from the answer into a notes app, onto paper, into an email to yourself, or into a git repository you push to from a different account. Anchoring once a week is plenty. An anchor kept in a file on the same machine, where an agent can write, gives no protection.
+
+To check against an anchor later, give both values to `audit verify`:
+
+```
+~/.agent-crm/app/bin/acrm audit verify --anchor-seq <seq> --anchor-hash <hash> --as <name>
+```
+
+Read `data.anchor.ok` in the answer (`data.ok` is `false` whenever it is). `audit verify` recomputes every fingerprint from the stored entries, so it does not trust the fingerprints written in the log: `anchor.ok` is `true` only when the entry at that position still exists and its recomputed fingerprint equals the one you wrote down. A log that was cut short before that position, or rewritten from an earlier entry on, fails the check. Looking at a stored hash by eye is not a check, because someone who edits earlier entries can leave the stored text unchanged; only the recomputation catches it. The check proves nothing about entries after your anchor, so keep anchoring.
 
 Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both.
 
@@ -81,7 +88,7 @@ The never-email list. When someone asks not to be emailed, an agent adds the add
 
 ## What "attested by a human" means
 
-Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), connecting, finishing and disconnecting an email account, `email resolve`, and `suppression remove`. acrm records those words verbatim in the log.
+Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log.
 
 That is a record, not proof. It is whatever text the agent typed, and acrm cannot know whether a person said it. An agent that invents approval is not stopped by the software; it is caught by you reading the log, where the claimed words are next to the command. This is why the permission prompt of your agent matters: it is the only place where a person really has to click.
 
@@ -92,10 +99,12 @@ That is a record, not proof. It is whatever text the agent typed, and acrm canno
 It refuses to undo:
 
 - email sends and anything else that had an effect outside acrm;
-- policy changes and permission changes (`policy set`, `agent update`), because the person's attestation cannot be replayed;
-- agent registration;
+- every command that needed the person's words, such as policy changes (`policy set`) and permission changes (`agent update`), and the account, `email resolve`, `suppression remove` and `update` commands, because the person's attestation cannot be replayed;
+- agent registration, because agents are never deleted;
 - any operation that added an address to the never-email list;
-- failed operations, and operations made under an older database layout.
+- failed operations, and operations that changed no rows;
+- operations made under an older database layout (schema version);
+- any operation whose rows a later operation changed. Undo the later operation first.
 
 Deleting a record removes it from the tables but keeps its before image in the log, so a delete can be undone.
 
@@ -111,44 +120,74 @@ acrm contacts the network only to talk to Google or Microsoft when you connect, 
 
 ## The permission rules to set in your agent
 
-The rule that decides whether an email goes out is the approval in your agent's own permission system. Set it so that the commands below always stop and ask you, and so that nothing allows them. This section uses Claude Code's rule syntax, checked against its documentation ([permissions](https://code.claude.com/docs/en/permissions), [settings files](https://code.claude.com/docs/en/settings)) on 2026-12-10.
+There are two gates in front of the commands that matter, and they are different in kind.
 
-Facts from those pages that the rules rely on: rules are checked in the order deny, then ask, then allow, and the first match decides; a Bash rule `Bash(acrm email send *)` matches the command text starting `acrm email send` (the space before `*` matters, and the bare command matches too); a rule matches the text as written, so the same program called by another path needs its own rule; and leading variable assignments such as `ACRM_AGENT=x acrm ...` do not hide the command from an `ask` rule. For an MCP tool the rule is `mcp__<server>__<tool>`; setup registers the server under the name `acrm`, so the send tool is `mcp__acrm__acrm_send_email`.
+The product's own gate always holds, whatever your agent's settings are. A sensitive command (sending in `ask` mode, `policy set`, `agent update`, connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `update`) is refused unless the agent supplies the person's words in `--attest-human`. A send in `ask` mode is refused without the approval code for the exact email. And every attempt, refused or not, is in the log. That gate cannot tell a real person's words from invented ones (see "What attested by a human means"), so it is a record rather than a lock.
 
-Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it without a restart). Settings files are strict JSON. Replace `/home/you` with the real home directory; the file shows the three ways an agent writes the launcher: `acrm` (when it is on PATH), `~/.agent-crm/app/bin/acrm` (as `INSTALL.md` writes it) and the full absolute path (as the installed skill writes it).
+The harness's permission prompt is the only gate where a person must actually click. It is a second line of defence, and it is weaker than it looks: permission rules match the text of the command as the agent typed it, they depend on the permission mode your agent runs in, and an agent that writes the command another way, or runs in a mode that skips prompts, is not stopped. Set the rules below, but do not treat them as the thing that makes sending safe.
+
+This section uses Claude Code's rule syntax, checked against its documentation ([permissions](https://code.claude.com/docs/en/permissions), [settings files](https://code.claude.com/docs/en/settings)) on 2026-12-10. Facts from those pages that the rules rely on:
+
+- Rules are checked in the order deny, then ask, then allow, and the first match decides. That order is what lets an `ask` rule beat an `allow` rule.
+- `Bash(acrm email send *)` matches a command that starts with `acrm email send` (the space before the `*` matters, and the bare command matches too). A rule matches the text as written, so the same program reached by another path needs its own rule. Leading variable assignments such as `ACRM_AGENT=x acrm ...` do not hide the command from an `ask` rule.
+- An MCP rule is `mcp__<server>__<tool>`. `setup` registers the server under the name `acrm`.
+- A command that matches no rule is handled by the permission mode. In the default mode Claude Code asks. In an automatic mode a classifier decides, in `dontAsk` mode it is refused, and in `bypassPermissions` mode it runs. The rules below do not change what the other modes do with commands they do not match.
+
+Why the MCP server has four tools. A harness can allow or ask only by tool name; it cannot look inside a tool call to see which command is being run. So the server splits its tools by what they may do: `acrm_help` and `acrm_run` run ordinary commands and refuse the sensitive ones and the send, `acrm_run_sensitive` runs only the sensitive commands, and `acrm_send_email` only sends. Allow the first two, and ask for the last two.
+
+Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it without a restart). Settings files are strict JSON. Replace `/home/you` with the real home directory. The `ask` list has one rule per command for each way an agent can reasonably write the launcher: `acrm` (when it is on PATH), `~/.agent-crm/app/bin/acrm`, the absolute path `/home/you/.agent-crm/app/bin/acrm` (which `INSTALL.md` and the installed skill teach), and the link that `setup` makes, `~/.local/bin/acrm`, with `~` written out or not. The `allow` list is optional and covers ordinary CRM work in the two spellings agents are taught; anything else, including the `~` spelling, simply falls to the permission mode.
 
 ```json
 {
   "permissions": {
     "ask": [
-      "Bash(acrm email send *)",
-      "Bash(acrm email resolve *)",
-      "Bash(acrm suppression remove *)",
-      "Bash(acrm policy set *)",
-      "Bash(acrm agent update *)",
       "Bash(acrm account connect *)",
-      "Bash(acrm account finish *)",
       "Bash(acrm account disconnect *)",
-      "Bash(acrm audit revert *)",
-      "Bash(~/.agent-crm/app/bin/acrm email send *)",
-      "Bash(~/.agent-crm/app/bin/acrm email resolve *)",
-      "Bash(~/.agent-crm/app/bin/acrm suppression remove *)",
-      "Bash(~/.agent-crm/app/bin/acrm policy set *)",
-      "Bash(~/.agent-crm/app/bin/acrm agent update *)",
+      "Bash(acrm account finish *)",
+      "Bash(acrm agent update *)",
+      "Bash(acrm email resolve *)",
+      "Bash(acrm email send *)",
+      "Bash(acrm policy set *)",
+      "Bash(acrm suppression remove *)",
+      "Bash(acrm update *)",
       "Bash(~/.agent-crm/app/bin/acrm account connect *)",
-      "Bash(~/.agent-crm/app/bin/acrm account finish *)",
       "Bash(~/.agent-crm/app/bin/acrm account disconnect *)",
-      "Bash(~/.agent-crm/app/bin/acrm audit revert *)",
-      "Bash(/home/you/.agent-crm/app/bin/acrm email send *)",
-      "Bash(/home/you/.agent-crm/app/bin/acrm email resolve *)",
-      "Bash(/home/you/.agent-crm/app/bin/acrm suppression remove *)",
-      "Bash(/home/you/.agent-crm/app/bin/acrm policy set *)",
-      "Bash(/home/you/.agent-crm/app/bin/acrm agent update *)",
+      "Bash(~/.agent-crm/app/bin/acrm account finish *)",
+      "Bash(~/.agent-crm/app/bin/acrm agent update *)",
+      "Bash(~/.agent-crm/app/bin/acrm email resolve *)",
+      "Bash(~/.agent-crm/app/bin/acrm email send *)",
+      "Bash(~/.agent-crm/app/bin/acrm policy set *)",
+      "Bash(~/.agent-crm/app/bin/acrm suppression remove *)",
+      "Bash(~/.agent-crm/app/bin/acrm update *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm account connect *)",
-      "Bash(/home/you/.agent-crm/app/bin/acrm account finish *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm account disconnect *)",
-      "Bash(/home/you/.agent-crm/app/bin/acrm audit revert *)",
-      "mcp__acrm__acrm_send_email"
+      "Bash(/home/you/.agent-crm/app/bin/acrm account finish *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm agent update *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm email resolve *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm email send *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm policy set *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm suppression remove *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm update *)",
+      "Bash(~/.local/bin/acrm account connect *)",
+      "Bash(~/.local/bin/acrm account disconnect *)",
+      "Bash(~/.local/bin/acrm account finish *)",
+      "Bash(~/.local/bin/acrm agent update *)",
+      "Bash(~/.local/bin/acrm email resolve *)",
+      "Bash(~/.local/bin/acrm email send *)",
+      "Bash(~/.local/bin/acrm policy set *)",
+      "Bash(~/.local/bin/acrm suppression remove *)",
+      "Bash(~/.local/bin/acrm update *)",
+      "Bash(/home/you/.local/bin/acrm account connect *)",
+      "Bash(/home/you/.local/bin/acrm account disconnect *)",
+      "Bash(/home/you/.local/bin/acrm account finish *)",
+      "Bash(/home/you/.local/bin/acrm agent update *)",
+      "Bash(/home/you/.local/bin/acrm email resolve *)",
+      "Bash(/home/you/.local/bin/acrm email send *)",
+      "Bash(/home/you/.local/bin/acrm policy set *)",
+      "Bash(/home/you/.local/bin/acrm suppression remove *)",
+      "Bash(/home/you/.local/bin/acrm update *)",
+      "mcp__acrm__acrm_send_email",
+      "mcp__acrm__acrm_run_sensitive"
     ],
     "allow": [
       "Bash(acrm brief *)",
@@ -192,15 +231,29 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
 }
 ```
 
-How to read it:
+Spellings that no rule above covers: `"$HOME"/.agent-crm/app/bin/acrm`, a path with a space in it that is written in quotes, a copy or symbolic link you made yourself, and anything run through `sh -c`, `bash -c`, a script, or `node ~/.agent-crm/app/src/cli.ts ...` directly. Add a rule in the exact form your agent writes if you use one.
 
-- The `ask` list is the important half. It names every command that needs the person: sending, settling an unknown send, lifting a block on an address, changing policy or agent permissions, connecting or disconnecting a mailbox, and undoing an operation. It also names the send tool of the MCP server.
-- The `allow` list is optional comfort: ordinary CRM work without a prompt each time. It is deliberately narrow, with each command group named. Do not replace it with `Bash(acrm *)` or `Bash(/home/you/.agent-crm/app/bin/acrm *)`. A blanket allow for acrm lets an agent run every command without asking, and it leaves the approval step standing only if the `ask` rules happen to match how the command was written. A different spelling (another path to the same launcher, a symbolic link such as `~/.local/bin/acrm`, a copy of the folder) would slip past them, and the email would go out with no prompt. With the narrow list, a command that matches no rule simply asks. A blanket allow for the MCP server (`mcp__acrm`) has the same flaw for `acrm_send_email`.
-- Add `Bash(.../acrm update *)` or `export` to `ask` as well if you want to approve those yourself; they are not in the list above only to keep it short.
+Do not replace the `allow` list with `Bash(acrm *)` or `Bash(/home/you/.agent-crm/app/bin/acrm *)`, and do not allow `mcp__acrm` or `mcp__acrm__*`. A blanket allow would let any spelling that no `ask` rule matches run every command, sensitive ones included, with no prompt; a blanket MCP allow would include `acrm_run_sensitive` and `acrm_send_email`. The CLI `ask` list above is exactly the sensitive commands and the send as the product defines them (`acrm help <command>` shows `"sensitive": true`), and a test in this repository fails if the two ever differ.
 
-What these rules do not stop. Claude Code's documentation says that a Bash `ask` or `deny` rule covers the invocation the agent usually produces and is not a security boundary: it does not match the same program run in another form, for example inside `sh -c '...'` or `bash -c '...'`, or by a script the agent wrote first. An agent that is set on sending can also run `node ~/.agent-crm/app/src/cli.ts email send ...` directly, which no rule written for `acrm` matches, or call Gmail itself if it can read your sign-in. For protection that does not depend on the text of a command, Claude Code's documentation points to its [sandboxing](https://code.claude.com/docs/en/sandboxing). The rules guard against the normal case, an agent following its instructions. They do not guard against a hostile one.
+Optionally, people who want to approve every undo themselves can also ask for `audit revert`, which is not sensitive in the product's terms but changes your data back and forth:
 
-Other agents. acrm's skill file tells every agent never to allowlist `email send` or the send tool. If your agent is not Claude Code, set the same thing in its permission system: a prompt on every command that starts `email send` (and on the other commands in the `ask` list), and on the MCP tool `acrm_send_email`. As an example, Codex has command rules ([documentation](https://learn.chatgpt.com/docs/agent-configuration/rules), checked on 2026-12-10, marked there as experimental) in `~/.codex/rules/default.rules`. A rule that matches the beginning of a command and makes Codex prompt looks like this, and the page says that when several rules match, the strictest decision wins:
+```json
+{
+  "permissions": {
+    "ask": [
+      "Bash(acrm audit revert *)",
+      "Bash(~/.agent-crm/app/bin/acrm audit revert *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm audit revert *)",
+      "Bash(~/.local/bin/acrm audit revert *)",
+      "Bash(/home/you/.local/bin/acrm audit revert *)"
+    ]
+  }
+}
+```
+
+What these rules do not stop. Claude Code's documentation says that a Bash `ask` or `deny` rule covers the invocation the agent usually produces and is not a security boundary: it does not match the same program run in another form, for example inside `sh -c '...'` or `bash -c '...'`. An agent that is set on sending can run `node ~/.agent-crm/app/src/cli.ts email send ...` directly, which no rule written for `acrm` matches, or call Gmail itself if it can read your sign-in. For protection that does not depend on the text of a command, Claude Code's documentation points to its [sandboxing](https://code.claude.com/docs/en/sandboxing).
+
+Other agents. acrm's skill file tells every agent never to allowlist `email send` or the send tool. If your agent is not Claude Code, set the same thing in its permission system: a prompt on every command that starts `email send` and on the other commands in the `ask` list, and on the MCP tools `acrm_send_email` and `acrm_run_sensitive`. As an example, Codex has command rules ([documentation](https://learn.chatgpt.com/docs/agent-configuration/rules), read on 2026-12-10, marked there as experimental) in `~/.codex/rules/default.rules`. A rule that matches the beginning of a command and makes Codex prompt looks like this. The page says the match must be an exact prefix of the command, so you need one rule per spelling and per command, and that when several rules match the strictest decision wins. We have not run Codex here: this example comes from the page and is untested.
 
 ```
 prefix_rule(
@@ -210,7 +263,7 @@ prefix_rule(
 )
 ```
 
-That page also says Codex splits simple shell lines such as `a && b` and checks each part, and treats complex scripts as one command. We have not run Codex to confirm this exact rule. After setting any rule, test it: ask the agent to send a draft email and check that the prompt appears before the approval code is used. If your agent has no way to prompt on one command, set the policy `email.send_mode` to `off` and send mail yourself.
+After setting any rule, test it: ask the agent to send a draft email and check that the prompt appears before the approval code is used. If your agent has no way to prompt on one command, set the policy `email.send_mode` to `off` and send mail yourself.
 
 ## What acrm cannot stop
 

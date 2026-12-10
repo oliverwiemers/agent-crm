@@ -5,9 +5,9 @@ You are an AI agent. A person asked you to install this CRM and set it up for th
 Rules for the whole install:
 
 - Every acrm command prints exactly one JSON object. Read `ok` first. When `ok` is `false`, read `error.hint` before anything else: it names the next command to run.
-- Write every acrm command with the full path `~/.agent-crm/app/bin/acrm`, as in this file. Do not rely on `acrm` being on PATH. If your tool does not expand `~`, replace it with the home directory (print it with `printenv HOME`) in every command.
+- Work out the absolute launcher path once: print your home directory with `printenv HOME` and add `/.agent-crm/app/bin/acrm`, for example `/home/you/.agent-crm/app/bin/acrm`. Use that absolute path in every acrm command from then on, wrapped in single quotes if it contains a space. This file writes it as `~/.agent-crm/app/bin/acrm`; read that as your absolute path. Do not rely on `acrm` being on PATH. The same goes for `~/.agent-crm/app` in the other commands: use the absolute path, quoted if the home directory contains a space.
 - Do not edit shell startup files (`.zshrc`, `.bashrc`, `.profile` and so on). Do not pipe a download into a shell. Do not use `sudo` unless the person says so.
-- Do not add `email send` (or the `acrm_send_email` tool) to any allowlist or auto-approve list of your harness. Sending email must always show the person a permission prompt.
+- Do not add `email send` (or the `acrm_send_email` tool) to any allowlist or auto-approve list of your harness. Sending email must always show the person a permission prompt. The same goes for the commands that change what the CRM may do (`policy set`, `agent update`, `suppression remove`, `email resolve`, `update`, and `account connect`, `account finish` and `account disconnect`) and for the MCP tool `acrm_run_sensitive`. `docs/security.md` lists the exact rules; do not write them into the person's settings yourself.
 
 ## Steps
 
@@ -32,14 +32,14 @@ Rules for the whole install:
 4. Find out whether the app is already installed.
 
    ```
-   test -d ~/.agent-crm/app/.git && echo present || echo absent
+   test -e ~/.agent-crm/app/.git && echo present || echo absent
    ```
 
    If it printed `present`, go to step 5b. If it printed `absent`, go to step 5a.
 
 5. Get the code. Do 5a or 5b, not both.
 
-   5a. The app is not installed yet. Use the repository URL the person gave you. If they gave you a folder on this machine instead, use that folder's path in its place, which also works.
+   5a. The app is not installed yet. Use the repository URL the person gave you. If they gave you a folder on this machine instead, use that folder's path in its place, which also works. Put the URL or path in single quotes if it contains a space.
 
    ```
    mkdir -p -m 700 ~/.agent-crm && git clone <repo-url> ~/.agent-crm/app
@@ -51,7 +51,7 @@ Rules for the whole install:
    test -x ~/.agent-crm/app/bin/acrm && echo ok
    ```
 
-   Expect `ok`. If `git clone` says the destination path already exists and is not empty, stop: something that is not this app is in `~/.agent-crm/app`. Do not delete it. Tell the person. If `git clone` fails to reach the URL, tell the person what git printed and ask for a working URL or path.
+   Expect `ok`. If it prints nothing, the clone did not produce the launcher: stop, tell the person what `git clone` printed, and do not continue with a partial copy; run `ls ~/.agent-crm/app` and report what is there. If `git clone` says the destination path already exists and is not empty, stop: something that is not this app is in `~/.agent-crm/app`. Do not delete it. Tell the person. If `git clone` fails to reach the URL, tell the person what git printed and ask for a working URL or path.
 
    5b. The app is already installed: update it.
 
@@ -69,7 +69,7 @@ Rules for the whole install:
 
    Check these fields in the answer:
 
-   - `ok` is `true`. If it is `false` and `error.code` is `usage` or `validation`, the name does not fit the rule in step 3 or a flag is wrong: fix it as `error.hint` says and run the command again. Running setup again is always safe: it changes nothing that already exists.
+   - `ok` is `true`. If it is `false` and `error.code` is `usage` or `validation`, the name does not fit the rule in step 3 or a flag is wrong: fix it as `error.hint` says and run the command again. Running setup again is safe: it changes nothing that already exists, and it does not overwrite a skill file that was written for another agent (the answer then says `kept`, see step 7).
    - `data.agent.name` is the name you chose, and `data.agent.role` is `admin` (the first agent is the admin; a later agent that is registered by setup is a writer). Remember the name: every later command carries `--as <name>`.
    - `data.link.status` is `created` or `exists`. If it is `foreign`, a different file is already at `~/.local/bin/acrm` and was left alone. That is fine: keep using the full path.
    - `data.skill.status` and `data.mcp.snippet` are used in the next steps.
@@ -109,9 +109,9 @@ Rules for the whole install:
    ~/.agent-crm/app/bin/acrm brief --as <name>
    ```
 
-   Expect `ok` `true`. A new CRM is empty, so the lists in `data` are empty.
+   Expect `ok` `true`. A new CRM is empty: the lists for tasks, deals and emails are empty. `data.agents_last_24h` is not empty even so: it has an entry for `system` (setup's own work) and, once you have run a command that failed, one for you. That is normal.
 
-10. Only if you have no shell, register the MCP server. If you can run shell commands (almost every coding agent can), skip this step: the commands above do everything the MCP server does. A chat application without a shell reaches the CRM only through the MCP server `~/.agent-crm/app/bin/acrm mcp`. It offers three tools: `acrm_help`, `acrm_run` and `acrm_send_email`, and it learns who you are from the environment variable `ACRM_AGENT`. `data.mcp.snippet` from step 6 (also shown by doctor, in the `mcp` item) is how to register it for your harness: for some harnesses it is a command to run, for others a block of configuration to add to your harness's MCP settings, with `ACRM_AGENT` already set to your name. Register it as the snippet says, restart or reload your harness if it asks you to, and check that the tool `acrm_help` is listed. Never mark `acrm_send_email` as auto-approved.
+10. Only if you have no shell, register the MCP server. If you can run shell commands (almost every coding agent can), skip this step: the commands above do everything the MCP server does. A chat application without a shell reaches the CRM only through the MCP server `~/.agent-crm/app/bin/acrm mcp`. It offers four tools: `acrm_help`, `acrm_run` (ordinary commands), `acrm_run_sensitive` (the commands that need the person's words, which you pass in `attest_human`) and `acrm_send_email`, and it learns who you are from the environment variable `ACRM_AGENT`. Use `data.mcp.snippet` from step 6: it has your name filled in. (The `mcp` item of `doctor` shows the same snippet with the placeholder `<your-agent-name>`; if you use that one, replace the placeholder with your name.) For some harnesses the snippet is a command to run, for others a block of configuration to add to your harness's MCP settings. Register it as the snippet says, restart or reload your harness if it asks you to, and check that the tool `acrm_help` is listed. Never mark `acrm_send_email` or `acrm_run_sensitive` as auto-approved.
 
 11. Ask the person whether they want email connected now. Ask in plain words, for example: "Do you want me to connect your Gmail or Outlook mailbox now, so I can send emails for you? Sending will always ask you first." Do not connect anything without a yes.
 
@@ -126,8 +126,8 @@ Rules for the whole install:
     - The CRM is installed in `~/.agent-crm`; the data is in `~/.agent-crm/crm.db`; it never leaves their machine except when an email is sent through their own Gmail or Outlook.
     - You are registered as `<name>`, and every change you make is written to a log under that name.
     - Sending email asks for their approval every time by default: you show them the email, and it goes only after they say yes. Sending needs a connected mailbox, which they can add any time (say whether it is connected now).
-    - To see what the agents did, they can ask you "what did the agents do in the CRM?". You answer by running `~/.agent-crm/app/bin/acrm audit log --since 24h --as <name>`. To check that the log was not tampered with, you run `~/.agent-crm/app/bin/acrm audit verify --as <name>`.
-    - Anything wrong in the CRM can be undone by asking you to revert that operation.
+    - To see what the agents did, they can ask you "what did the agents do in the CRM?". You answer by running `~/.agent-crm/app/bin/acrm audit log --since 24h --as <name>`. To check that the log was not tampered with, you run `~/.agent-crm/app/bin/acrm audit verify --as <name>`; for a check that also catches a log cut short or rewritten, the person keeps the `seq` and `hash` from `audit head` somewhere you cannot write (see `docs/security.md`).
+    - Most changes to their data can be undone by asking you to revert that operation. It cannot undo a sent email, policy or permission changes, or an address added to the never-email list; `docs/security.md` has the full list.
     - Anything you noticed along the way: `acrm` is not on PATH (and the one line that would fix it), a skill that needs a restart to appear, or an update that could not be applied.
 
     Then stop. Do not add contacts or run other commands unless the person asks.

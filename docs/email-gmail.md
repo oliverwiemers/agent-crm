@@ -2,7 +2,7 @@
 
 You are an AI agent. The person wants acrm to send email from their Gmail address. This takes about ten minutes, most of it in Google's web console, which only the person can sign in to. You tell them what to click, and you run the acrm commands.
 
-In every command below, `<name>` is your agent name (the one you used in `INSTALL.md`). Only an agent with the role `admin` can connect an account; the first agent registered is the admin. Run `~/.agent-crm/app/bin/acrm agent whoami --as <name>` and check that `data.role` is `admin`. If it is not, tell the person: an admin agent has to do this.
+In every command below, `<name>` is your agent name (the one you used in `INSTALL.md`). Only an agent with the role `admin` can connect an account; the first agent registered is the admin. Run `~/.agent-crm/app/bin/acrm agent whoami --as <name>` and check that `data.role` is `admin`. If it is not, tell the person: an admin agent has to do this. An existing admin agent can promote another one, with the person's words: `~/.agent-crm/app/bin/acrm agent update <agent> --role admin --as <admin-name> --attest-human "<the person's words>"`.
 
 ## What the person is agreeing to
 
@@ -24,7 +24,7 @@ Option B, an External app published to production. Use it when Personal mode is 
 
 Never leave an External app in the status "Testing". Google ends the authorization of a Testing app seven days after the person agreed, so the mailbox would silently stop working a week later and need to be connected again. If the person has already made an app in Testing, publish it (part B, step 9).
 
-Official pages these steps follow: [Personal mode and publishing status](https://support.google.com/cloud/answer/15549945), [Personal mode onboarding](https://support.google.com/cloud/answer/15544987), [configure the consent screen](https://developers.google.com/workspace/guides/configure-oauth-consent), [create an OAuth client](https://developers.google.com/workspace/guides/create-credentials), [enable the Gmail API](https://developers.google.com/workspace/guides/enable-apis). Google renames console buttons from time to time; if a name below does not match, look for the closest one.
+Official pages these steps follow: [Personal mode and publishing status](https://support.google.com/cloud/answer/15549945), [Personal mode onboarding](https://support.google.com/cloud/answer/15544987), [configure the consent screen](https://developers.google.com/workspace/guides/configure-oauth-consent), [create an OAuth client](https://developers.google.com/workspace/guides/create-credentials), [enable the Gmail API](https://developers.google.com/workspace/guides/enable-apis). Google renames console buttons from time to time. The button and field names below were read from those pages on 2026-12-10 and not clicked through in a live console; if one has moved, look for the closest name or follow the linked page.
 
 ## Part A: Personal mode
 
@@ -42,7 +42,7 @@ Official pages these steps follow: [Personal mode and publishing status](https:/
 
 7. Ask them to enable the Gmail API for that project: in the console open the Menu, then "APIs & Services", "Library", "Google Workspace", select "Gmail API", and click "Enable". If the button says "Manage", it is already enabled.
 
-8. Ask them to open the menu "Google Auth platform", then "Data Access", then "Add or Remove Scopes", tick `https://www.googleapis.com/auth/gmail.send` ("Send email on your behalf"), and save. If the scope is not in the list, they can paste it in the field for manually adding scopes.
+8. Nothing more is needed in the console. Google's page for Personal mode does not say that the permission has to be declared in advance, so this guide does not ask for it. The permission is granted on Google's consent screen when the person connects ("Connect the mailbox" below), where they will see "Send email on your behalf". If that screen or the connection fails with a message about the scope, open "Google Auth platform", "Data Access", "Add or Remove Scopes" (the page Google documents for managing scopes), add `https://www.googleapis.com/auth/gmail.send`, save, and connect again.
 
 Go on to "Connect the mailbox".
 
@@ -82,7 +82,8 @@ Go on to "Connect the mailbox".
 
    Check: `ok` is `true` and `data.status` is `pending`. `data.authorize_url` is the Google sign-in page. `data.browser_opened` says whether acrm opened it in the person's browser. `data.expires_at` is when the sign-in expires (ten minutes). If `ok` is `false`, read `error.hint`; common causes are in "If something goes wrong".
 
-   A command-line argument is visible to other programs on the machine, which is why the guide uses the file. If the person gives you the client id and secret in the chat instead, put them in a JSON file with your file tool and use `--json -` (this line reads the arguments from the file `connect.json`, which holds `{"client_id": "<id>.apps.googleusercontent.com", "client_secret": "<secret>"}`):
+   A command-line argument is visible to other programs on the machine, which is why the guide uses the file. If the person gives you the client id and secret in the chat instead, put them in a JSON file with your file tool and use `--json -` (this line reads the arguments from the file `connect.json`, which holds `{"client_id": "<id>.apps.googleusercontent.com", "client_secret": "<secret>"}`). Create that file safely: make a private folder with `mktemp -d` (only the person's user can read it), write the file in it with your file tool, run `chmod 600` on the file, and delete the file and the folder as soon as the command has run.
+
 
    ```
    ~/.agent-crm/app/bin/acrm account connect gmail --json - --as <name> --attest-human "<the person's words>" < connect.json
@@ -130,7 +131,7 @@ Use this when you run on a server, in a container, or the person is at a differe
 
 3. At the end Google sends their browser to an address that starts with `http://127.0.0.1:`. On a device other than the one running acrm, that page shows an error such as "This site can't be reached". That is expected. Ask the person to copy the full address from the browser's address bar (everything, including the part after `?`) and give it to you. It is single-use and expires within minutes, so ask while the page is open.
 
-4. Write this JSON into a temporary file `finish.json` with your file tool, replacing the text with the address they gave you, and then run the command. Passing it on stdin keeps it out of the process list.
+4. Write this JSON into a temporary file `finish.json` with your file tool, replacing the text with the address they gave you, and then run the command. Passing it on stdin keeps it out of the process list. The address holds a single-use code, so handle the file like `connect.json`: make a private folder with `mktemp -d` (only the person's user can read it), write the file in it with your file tool, run `chmod 600` on the file, and delete the file and the folder as soon as the command has run.
 
    ```
    {"redirect_url": "<the address the person copied>"}

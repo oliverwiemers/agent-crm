@@ -10,22 +10,22 @@ Paste this to your AI coding agent (Claude Code, Codex, Gemini CLI, Hermes and s
 
 > Install <repo-url> and set it up for me. Follow INSTALL.md in the repository.
 
-The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-crm`, checks that it works, and tells you what it did. The only thing it asks you is whether you want to connect an email account.
+The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-crm`, checks that it works, and tells you what it did. It asks you only two things: whether you want to connect an email account, and, if Node.js or git is missing on your computer, whether it may install them.
 
 ## What your agents can do with it
 
 - Keep people, companies, deals, tasks and notes, and find them again by name, tag or words in a note.
 - Start each session with a short brief: what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
-- Import a spreadsheet of contacts in one step, all or nothing.
+- Import a list of contacts in one step, all or nothing (the agent first turns your spreadsheet into one JSON object per line).
 - Draft emails for you, and send them from your own Gmail or Outlook address once you have connected it (see below).
 - Tell you what happened: who changed what, when and why.
-- Undo a change they made.
+- Undo most changes they made (not a sent email, a policy or permission change, or an address added to the never-email list).
 
 ## How sending email works
 
 Connecting Gmail or Outlook is optional. Your agent walks you through it with [the Gmail guide](docs/email-gmail.md) or [the Outlook guide](docs/email-outlook.md); it takes about ten to fifteen minutes because you create your own small app in Google's or Microsoft's console. acrm asks only for permission to send. It cannot read your mailbox.
 
-By default, no email goes out without you. The agent drafts it, shows you the recipients, subject and text, and sends only after you say yes. If a single word of the email changes after you said yes, the approval no longer counts. Per day it sends at most 25 emails and per email at most 5 recipients, and anyone you mark as "do not email" can never be emailed. If the connection drops while an email is going out, acrm marks it as unknown instead of trying again, so nobody gets it twice, and asks you to look in your Sent folder.
+By default, no email goes out without you. The agent drafts it, shows you the recipients, subject and text, and sends only after you say yes. If a single word of the email changes after you said yes, the approval no longer counts. By default it sends at most 25 emails in any 24 hours and at most 5 recipients per email (you can change both), and anyone you mark as "do not email" can never be emailed. If the connection drops while an email is going out, acrm marks it as unknown instead of trying again, so nobody gets it twice, and asks you to look in your Sent folder.
 
 Important: also set your agent's own permission prompt so that it asks you before every send. [docs/security.md](docs/security.md) has the exact rules for Claude Code.
 
@@ -36,10 +36,10 @@ Ask your agent: "What did the agents do in the CRM in the last day?" It runs `ac
 ## Can you trust it?
 
 1. Every agent that uses acrm runs as you, so a hostile program on your computer could read your files and your email sign-in, and acrm cannot prevent that.
-2. What acrm does is make honest mistakes and overreaching agents visible and reversible: nothing changes without a log entry that names the agent, and any change can be undone except an email that was sent.
+2. What acrm does is make honest mistakes and overreaching agents visible and reversible: nothing changes without a log entry that names the agent, and most changes can be undone; the exceptions are a sent email, policy and permission changes, and a few more (see the security page).
 3. The log is chained with fingerprints, so editing or deleting anything in the middle is detected; cutting off the end or rewriting everything is detected only if you keep a copy of the latest fingerprint somewhere the agents cannot write.
 4. The words an agent records as "what you said" are only a record, not proof; an agent that lies is caught by you reading the log, not by the software.
-5. Your email sign-in is stored in a folder only your user can read, never in the database or the log, and acrm never contacts anyone except Google or Microsoft when you use email, and GitHub when you ask it to update.
+5. Your email sign-in is stored in a folder only your user can read, never in the database or the log, and acrm never contacts anyone except Google or Microsoft when you use email, and the repository acrm was installed from when you ask it to update.
 
 Read [docs/security.md](docs/security.md) for the full list of what acrm does and does not stop.
 

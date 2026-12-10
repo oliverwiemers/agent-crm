@@ -2,7 +2,7 @@
 
 You are an AI agent. The person wants acrm to send email from their Outlook address: a personal address (outlook.com, hotmail.com, live.com) or a work or school address (Microsoft 365). This takes about fifteen minutes, most of it in Microsoft's web console, which only the person can sign in to. You tell them what to click, and you run the acrm commands.
 
-In every command below, `<name>` is your agent name (the one you used in `INSTALL.md`). Only an agent with the role `admin` can connect an account; the first agent registered is the admin. Run `~/.agent-crm/app/bin/acrm agent whoami --as <name>` and check that `data.role` is `admin`. If it is not, tell the person: an admin agent has to do this.
+In every command below, `<name>` is your agent name (the one you used in `INSTALL.md`). Only an agent with the role `admin` can connect an account; the first agent registered is the admin. Run `~/.agent-crm/app/bin/acrm agent whoami --as <name>` and check that `data.role` is `admin`. If it is not, tell the person: an admin agent has to do this. An existing admin agent can promote another one, with the person's words: `~/.agent-crm/app/bin/acrm agent update <agent> --role admin --as <admin-name> --attest-human "<the person's words>"`.
 
 ## Read this first: Microsoft needs a tenant, even for a personal mailbox
 
@@ -13,7 +13,7 @@ Ask the person which case they are in:
 - They already have a work or school Microsoft account that may register apps (an IT administrator may have to do the steps, or allow it). Use that account for the console steps. Skip step 1.
 - They have only a personal Microsoft account. They must sign up for a free Azure account first (step 1). It creates a Default Directory, and they become its administrator. The app they register there can still send from their personal mailbox.
 
-Official pages these steps follow: [register an app in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app), [configure a desktop app (public client flows)](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration), [the device code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code), [accepted account types and tenant values](https://learn.microsoft.com/en-us/entra/identity-platform/supported-accounts-validation), [create a tenant](https://learn.microsoft.com/en-us/entra/fundamentals/create-new-tenant). Microsoft renames console items from time to time; if a name below does not match, look for the closest one.
+Official pages these steps follow: [register an app in Microsoft Entra ID](https://learn.microsoft.com/en-us/entra/identity-platform/quickstart-register-app), [configure a desktop app (public client flows)](https://learn.microsoft.com/en-us/entra/identity-platform/scenario-desktop-app-registration), [the device code flow](https://learn.microsoft.com/en-us/entra/identity-platform/v2-oauth2-device-code), [accepted account types and tenant values](https://learn.microsoft.com/en-us/entra/identity-platform/supported-accounts-validation), [create a tenant](https://learn.microsoft.com/en-us/entra/fundamentals/create-new-tenant). Microsoft renames console items from time to time. The names below ("App registrations", "New registration", "Supported account types", "Authentication", "Advanced settings", "Allow public client flows") were read from those pages on 2026-12-10 and not clicked through in a live console; if one has moved, look for the closest name or follow the linked page.
 
 ## What the person is agreeing to
 
@@ -94,13 +94,13 @@ Nothing special is needed. The device code flow does not use a browser on the ma
 ~/.agent-crm/app/bin/acrm account connect outlook --client-id <application-client-id> --tenant <tenant-value> --no-open --as <name> --attest-human "<the person's words>"
 ```
 
-If the client id is passed on stdin instead (it is not secret, but this keeps the line short), write `{"client_id": "<application-client-id>", "tenant": "<tenant-value>"}` into `connect.json` with your file tool and run `~/.agent-crm/app/bin/acrm account connect outlook --json - --as <name> --attest-human "<the person's words>" < connect.json`.
+If the client id is passed on stdin instead (it is not secret, but this keeps the line short), write `{"client_id": "<application-client-id>", "tenant": "<tenant-value>"}` into `connect.json` in a private folder (`mktemp -d`) with your file tool, and delete it afterwards. Then run `~/.agent-crm/app/bin/acrm account connect outlook --json - --as <name> --attest-human "<the person's words>" < connect.json`.
 
 ## If something goes wrong
 
 - `no OAuth client was given for outlook`: you left out `--client-id`. Pass the "Application (client) ID" from step 6 of "Register the app".
 - `Outlook sign-in uses no client secret`: you passed `--client-secret`. Leave it out.
-- Microsoft answers with `AADSTS7000218` ("The request body must contain the following parameter: 'client_assertion' or 'client_secret'") or `AADSTS700025`: "Allow public client flows" is not set to "Yes". Do step 7 of "Register the app", then run `account connect` again.
+- Microsoft answers with `AADSTS7000218` ("The request body must contain the following parameter: 'client_assertion' or 'client_secret'"): "Allow public client flows" is not set to "Yes". Do step 7 of "Register the app", then run `account connect` again.
 - `AADSTS700016` ("The application wasn't found in the directory/tenant"): the `--tenant` value does not match the app's account type, or the client id is wrong. Check both against steps 5 and 6.
 - `AADSTS50020` (the account does not exist in the tenant): the app is "Single tenant only" or work-only and the person signed in with an account from another directory. Register again with "Any Entra ID Tenant + Personal Microsoft accounts" and `--tenant common`.
 - `AADSTS65001` or a page that says an administrator must approve: the organization does not let users agree to permissions themselves. The person's administrator has to approve the app for `Mail.Send` and `User.Read`, or the person can use a personal mailbox instead.
@@ -120,4 +120,4 @@ To stop acrm sending from the address, find the account id and disconnect it. ac
 ~/.agent-crm/app/bin/acrm account disconnect <acct_id> --as <name> --attest-human "<the person's words>"
 ```
 
-That removes acrm's copy of the sign-in but does not tell Microsoft. To take the permission away there as well, the person can remove the app's access in their Microsoft account: for a personal account, on the "Apps and services that can access your data" page of the privacy settings at `https://account.microsoft.com/privacy/app-access`; for a work or school account, on `https://myapps.microsoft.com`. Deleting the app registration in the Entra admin center ends it for good.
+That removes acrm's copy of the sign-in but does not tell Microsoft. To take the permission away there as well, the person can remove the app's access in their Microsoft account: look in the account's privacy settings for the list of apps and services that can access its data (for a work or school account, in the "My Apps" portal), find the app by the name chosen in step 4 of "Register the app", and remove its access. Microsoft moves these pages around and this guide could not confirm their current address on an official Microsoft page, so use the one your account shows. Deleting the app registration in the Entra admin center ends it for good.
