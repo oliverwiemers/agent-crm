@@ -413,7 +413,7 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
 }
 
 const send: CommandDef = {
-  name: 'email send', kind: 'staged', role: 'writer', sends: true, requiresReason: true, positional: ['id'],
+  name: 'email send', kind: 'staged', role: 'writer', sends: true, requiresReason: true, positional: ['id'], secretArgs: ['approval_code'],
   summary: 'Send a draft (or retry a failed email); a sent email gets an activity only when it is linked to a person, company or deal. In ask mode the first call returns approval_required with the preview and a code; show it to the person and call again with --approval-code and --attest-human',
   args: {
     type: 'object', additionalProperties: false, required: ['id'],

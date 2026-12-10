@@ -848,3 +848,18 @@ test('help for email send and email record says the activity needs a link', asyn
   const r = await rig(t);
   for (const name of ['email send', 'email record']) assert.match(r.env.registry.get(name)!.summary, /activity.*only.*linked|only.*linked.*activity/i, name);
 });
+
+test('ask mode: the approval code is never stored in the audit log, whether it was right, wrong or absent', async (t) => {
+  const r = await rig(t, { mode: 'ask' });
+  const d = await draft(r);
+  const code = (failure(await send(r, d.id)).details as { approval_code: string }).approval_code;
+  assert.equal(failure(await send(r, d.id, { approval_code: 'DEADBEEF' }, { attestHuman: 'yes' })).code, 'approval_required');
+  assert.ok((await send(r, d.id, { approval_code: code }, ATTEST)).ok);
+  const stored = rows(r.env, "SELECT args, result_summary FROM audit_op WHERE command = 'email send' OR command = 'usage: email send'");
+  assert.ok(stored.length >= 3);
+  for (const row of stored) {
+    assert.ok(!JSON.stringify(row).includes(code), `the code is in ${JSON.stringify(row)}`);
+    assert.ok(!JSON.stringify(row).includes('DEADBEEF'), `the wrong code is in ${JSON.stringify(row)}`);
+  }
+  assert.ok(stored.some((row) => JSON.parse(row.args).approval_code === '[redacted]'), 'the argument is kept as a redacted placeholder');
+});

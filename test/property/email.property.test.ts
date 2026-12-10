@@ -206,7 +206,8 @@ async function runSequence(seq: Sequence): Promise<Outcome> {
   const out: Outcome = { stats: emptyStats(), i7: [], i8: [], i9: [], i19: [], revert: [], state: [], chain: [], transcript: '' };
   const accepted = new Set<string>();
   const ambiguous = new Set<string>();
-  const holder: { env?: TestEnv } = {};
+  // `supplied`: the approval code the call in progress carries. The audit log keeps that argument redacted, so the check reads it here.
+  const holder: { env?: TestEnv; supplied?: string } = {};
   const script = seq.faults.map((f, n) => faultResult(f, n));
   const lines: string[] = [];
 
@@ -257,7 +258,7 @@ async function runSequence(seq: Sequence): Promise<Outcome> {
           if (mode === 'off') out.i9.push(`call ${callIndex}: sent while the mode was off`);
           if (mode === 'ask') {
             const expected = approvalCode({ id, account_id: row.account_id, to, cc: JSON.parse(String(row.cc_addrs)), bcc: JSON.parse(String(row.bcc_addrs)), subject: row.subject, body_text: row.body_text, body_html: row.body_html }, account.address);
-            const given = String((JSON.parse(claim.args) as { approval_code?: string }).approval_code ?? '').toUpperCase();
+            const given = String(holder.supplied ?? '').toUpperCase();
             if (given !== expected) out.i9.push(`call ${callIndex}: ask mode sent with code "${given}", the exact content has ${expected}`);
             if (!claim.attest_human) out.i9.push(`call ${callIndex}: ask mode sent without an attestation`);
           }
@@ -335,6 +336,7 @@ async function runSequence(seq: Sequence): Promise<Outcome> {
           sendPrecondition = all.filter((a) => db.raw.prepare('SELECT 1 FROM suppressions WHERE id = ?').get(a) || db.raw.prepare('SELECT 1 FROM people WHERE email = ? AND do_not_email = 1').get(a));
         }
         const callsBefore = mail.calls.length;
+        holder.supplied = typeof spec.args.approval_code === 'string' ? spec.args.approval_code : undefined;
         envelope = await env.run(spec.command, spec.args, spec.globals ?? {});
         out.stats.calls++;
         const codeOf = envelope.ok ? 'ok' : envelope.error.code;

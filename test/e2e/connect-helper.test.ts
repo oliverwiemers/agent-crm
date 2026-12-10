@@ -2,33 +2,27 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
 import { createServer } from 'node:http';
-import type { IncomingMessage, Server } from 'node:http';
 import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { deleteSecret, readSecret, writeSecret } from '../../src/email/secrets.ts';
-import { idToken, makeEnv } from '../helpers.ts';
+import { makeEnv } from '../helpers.ts';
+import { startFakeProvider } from './fake-provider.ts';
 import type { TestEnv } from '../helpers.ts';
 
 const ATTEST = { attestHuman: 'Yes, connect my Gmail' };
 const delay = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
 
-/** A fake Google token endpoint on 127.0.0.1. */
-async function fakeGoogle(t: { after(fn: () => void): void }, scope = 'https://www.googleapis.com/auth/gmail.send openid https://www.googleapis.com/auth/userinfo.email', onToken?: () => void): Promise<{ base: string; requests: { path: string; form: Record<string, string> }[] }> {
-  const requests: { path: string; form: Record<string, string> }[] = [];
-  const read = (req: IncomingMessage): Promise<string> => new Promise((done) => { let s = ''; req.on('data', (c) => { s += c; }); req.on('end', () => done(s)); });
-  const server: Server = createServer(async (req, res) => {
-    const body = await read(req);
-    requests.push({ path: req.url ?? '', form: Object.fromEntries(new URLSearchParams(body)) });
-    onToken?.();
-    res.writeHead(200, { 'content-type': 'application/json' });
-    res.end(JSON.stringify({ access_token: 'ya29.helper-access', refresh_token: '1//helper-refresh', expires_in: 3599, token_type: 'Bearer', scope, id_token: idToken({ sub: '7', email: 'Person@Example.com', email_verified: true }) }));
-  });
-  await new Promise<void>((done) => server.listen(0, '127.0.0.1', done));
-  t.after(() => server.close());
-  return { base: `http://127.0.0.1:${(server.address() as AddressInfo).port}`, requests };
+/** The shared fake provider, used here for its Google token endpoint. `requests` is what reached that endpoint so far. */
+async function fakeGoogle(t: { after(fn: () => void): void }, scope?: string, onToken?: () => void): Promise<{ base: string; tokenUrl: string; readonly requests: { path: string; form: Record<string, string> }[] }> {
+  const provider = await startFakeProvider({ googleScope: scope, onGoogleToken: onToken, gmailAddress: 'Person@Example.com' });
+  t.after(() => provider.close());
+  return {
+    base: provider.base, tokenUrl: `${provider.base}/google/token`,
+    get requests() { return provider.requests.filter((r) => r.path === '/google/token').map((r) => ({ path: r.path, form: r.form! })); },
+  };
 }
 
-function environment(t: { after(fn: () => void): void }, base: string, tokenUrl = `${base}/token`): TestEnv {
+function environment(t: { after(fn: () => void): void }, base: string, tokenUrl = `${base}/google/token`): TestEnv {
   let env: TestEnv;
   env = makeEnv({
     overrides: {
@@ -91,11 +85,11 @@ test('helper end to end: a browser-like GET to the loopback URL leads to finish 
   const done = await env.ok('account finish', { provider: 'gmail', wait_seconds: 20 }, ATTEST);
   assert.equal(done.status, 'connected');
   assert.equal(done.account.address, 'person@example.com');
-  assert.deepEqual(google.requests.map((r) => r.path), ['/token']);
+  assert.deepEqual(google.requests.map((r) => r.path), ['/google/token']);
   assert.deepEqual(google.requests[0]!.form, {
     code: '4/helper-code', client_id: 'cid.apps.googleusercontent.com', client_secret: 'helper-secret', code_verifier: pending.verifier, grant_type: 'authorization_code', redirect_uri: pending.redirect_uri,
   });
-  assert.equal(readSecret<{ access_token: string }>(env.rt, `account-${done.account.id}`)!.access_token, 'ya29.helper-access');
+  assert.equal(readSecret<{ access_token: string }>(env.rt, `account-${done.account.id}`)!.access_token, 'ya29.fake-access-1');
   await waitForExit(pending.redirect_uri);
 });
 
@@ -153,7 +147,7 @@ test('helper path: when Google cannot be reached the sign-in is kept, the helper
   await waitForListener(pending.redirect_uri);
 
   // The network is back (here: the token URL now answers); the person pastes the address to the agent.
-  writeSecret(env.rt, 'pending-gmail', { ...readSecret<object>(env.rt, 'pending-gmail'), token_url: `${google.base}/token` });
+  writeSecret(env.rt, 'pending-gmail', { ...readSecret<object>(env.rt, 'pending-gmail'), token_url: google.tokenUrl });
   const done = await env.ok('account finish', { provider: 'gmail', redirect_url: redirect }, ATTEST);
   assert.equal(done.status, 'connected');
   assert.equal(done.account.address, 'person@example.com');
