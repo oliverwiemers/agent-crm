@@ -10,6 +10,8 @@ import type { Runtime } from '../core/types.ts';
 import type { Schema } from '../core/validate.ts';
 import { VERSION } from '../version.ts';
 import { AGENT_NAME_PATTERN } from './agents.ts';
+import { genericMcpSnippet, HARNESSES, installSkill, launcherPath, shellWord } from './install.ts';
+import type { SkillResult } from './install.ts';
 
 type LinkStatus = 'created' | 'exists' | 'skipped' | 'foreign';
 
@@ -57,6 +59,7 @@ const setup: CommandDef = {
       agent_name: { type: 'string', pattern: AGENT_NAME_PATTERN, description: 'the name this agent will pass as --as' },
       harness: { type: 'string', minLength: 1, maxLength: 100, default: 'generic', description: 'which agent harness this is, for example claude-code' },
       no_link: { type: 'boolean', description: 'do not link acrm into ~/.local/bin' },
+      skill: { type: 'string', enum: ['auto', 'write', 'skip'], default: 'auto', description: 'auto writes the skill file for a known harness whose config directory exists; write creates the directory too; skip writes nothing' },
     },
   },
   examples: ['acrm setup --agent-name wendy --harness claude-code'],
@@ -72,17 +75,30 @@ const setup: CommandDef = {
       agent = { name: args.agent_name, role };
     }
     const { blocker, ...link } = linkLauncher(ctx.rt, args.no_link === true);
-    const launcher = join(ctx.rt.paths.appDir, 'bin', 'acrm');
+    const launcher = shellWord(launcherPath(ctx.rt));
+    const skill = installSkill(ctx.rt, args.harness ?? 'generic', agent.name, args.skill ?? 'auto');
+    const mcp = { snippet: (HARNESSES[args.harness ?? 'generic']?.mcpSnippet ?? genericMcpSnippet)(launcherPath(ctx.rt), agent.name) };
     const nextSteps = [
       `Check it works: ${launcher} agent whoami --as ${agent.name}`,
+      `Check the install: ${launcher} doctor`,
       `See every command: ${launcher} help (pass --as ${agent.name} after the command)`,
+      ...skillSteps(skill),
+      `Optional, to use the CRM as MCP tools: ${launcher} mcp is the server (acrm_help, acrm_run, acrm_send_email); register it with mcp.snippet, which setup does not run for you`,
+      `To send email, ask the person whether to connect Gmail or Outlook and follow ${join(ctx.rt.paths.appDir, 'docs', 'email-gmail.md')} or ${join(ctx.rt.paths.appDir, 'docs', 'email-outlook.md')}`,
     ];
     if (blocker) nextSteps.push(`${blocker} exists but is not a directory, so acrm was not linked there and it was left alone; use ${launcher} directly`);
     else if (link.status === 'foreign') nextSteps.push(`${link.path} already exists and was left alone; use ${launcher} directly`);
     if (link.status === 'created' || link.status === 'exists') nextSteps.push(`To type just acrm, make sure ${dirname(link.path)} is on PATH`);
-    return { home: ctx.rt.paths.home, db: ctx.rt.paths.dbPath, agent: { name: agent.name, role: agent.role, created }, link, next_steps: nextSteps };
+    return { home: ctx.rt.paths.home, db: ctx.rt.paths.dbPath, agent: { name: agent.name, role: agent.role, created }, link, skill, mcp, next_steps: nextSteps };
   },
 };
+
+function skillSteps(skill: SkillResult): string[] {
+  if (skill.status === 'skipped') {
+    return [`No skill file was written${skill.reason ? ` (${skill.reason})` : ''}. So that later sessions know about the CRM, store skill.text in your own persistent instructions or memory, as a skill named agent-crm if your harness has skills`];
+  }
+  return [`The skill is ${skill.status === 'written' ? 'written to' : 'already at'} ${skill.path}; a session that is already running may need a restart or a skill reload to see it`];
+}
 
 const version: CommandDef = {
   name: 'version', summary: 'Show the acrm, Node and schema versions', kind: 'meta', role: 'none',
@@ -123,7 +139,10 @@ const help: CommandDef = {
   examples: ['acrm help', 'acrm help agent list', 'acrm help setup'],
   meta(m, args) {
     if (args.command === undefined && args.verb === undefined) {
-      return { commands: m.registry.list().map((d) => ({ name: d.name, summary: d.summary, kind: d.kind, role: d.role })).sort((a, b) => a.name.localeCompare(b.name)) };
+      return {
+        commands: m.registry.list().map((d) => ({ name: d.name, summary: d.summary, kind: d.kind, role: d.role })).sort((a, b) => a.name.localeCompare(b.name)),
+        also: ['`acrm mcp` runs the MCP server (tools acrm_help, acrm_run, acrm_send_email); it is not a command in this list', '`acrm doctor` checks the install and says how to fix each problem'],
+      };
     }
     if (args.command === undefined) throw new AcrmError('validation', '"verb" needs "command"', 'give the whole name, for example `acrm help agent list`');
     const name = args.verb === undefined ? args.command : `${args.command} ${args.verb}`;

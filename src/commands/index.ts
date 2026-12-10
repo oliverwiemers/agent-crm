@@ -7,6 +7,7 @@ import { batchCommands } from './batch.ts';
 import { companyCommands } from './companies.ts';
 import { dealCommands } from './deals.ts';
 import { emailCommands } from './email.ts';
+import { installCommands } from './install.ts';
 import { personCommands } from './people.ts';
 import { policyCommands } from './policy.ts';
 import { searchCommands } from './search.ts';
@@ -16,5 +17,5 @@ import { taskCommands } from './tasks.ts';
 
 /** Every command the CLI and MCP front ends expose. Each later task adds its definitions here. */
 export function buildRegistry(): Registry {
-  return new Registry([...systemCommands, ...agentCommands, ...policyCommands, ...personCommands, ...companyCommands, ...dealCommands, ...activityCommands, ...taskCommands, ...emailCommands, ...accountCommands, ...suppressionCommands, ...searchCommands, ...auditCommands, ...batchCommands]);
+  return new Registry([...systemCommands, ...agentCommands, ...policyCommands, ...personCommands, ...companyCommands, ...dealCommands, ...activityCommands, ...taskCommands, ...emailCommands, ...accountCommands, ...suppressionCommands, ...searchCommands, ...auditCommands, ...batchCommands, ...installCommands]);
 }
