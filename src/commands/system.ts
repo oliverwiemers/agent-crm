@@ -4,6 +4,7 @@ import { dirname, join } from 'node:path';
 import { AcrmError } from '../core/errors.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
 import { nearest } from '../core/suggest.ts';
+import { isBatchable } from '../core/registry.ts';
 import type { CommandDef } from '../core/registry.ts';
 import type { Runtime } from '../core/types.ts';
 import type { Schema } from '../core/validate.ts';
@@ -133,7 +134,7 @@ const help: CommandDef = {
     }
     return {
       name: def.name, summary: def.summary, kind: def.kind, role: def.role, usage: usageLine(def), args: def.args, positional: def.positional ?? [],
-      sensitive: def.sensitive === true, requires_reason: def.requiresReason === true, examples: def.examples ?? [],
+      sensitive: def.sensitive === true, requires_reason: def.requiresReason === true, batchable: isBatchable(def), examples: def.examples ?? [],
     };
   },
 };

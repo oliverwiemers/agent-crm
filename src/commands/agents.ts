@@ -23,7 +23,7 @@ const nameArg: Schema = { type: 'string', maxLength: 100 };
 const kindArg: Schema = { type: 'string', minLength: 1, maxLength: 100, description: 'what the agent is, for example claude-code or codex' };
 
 const register: CommandDef = {
-  name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin', revertible: false,
+  name: 'agent register', summary: 'Register a new agent', kind: 'write', role: 'admin', revertible: false, batchable: false,
   notRevertibleHint: 'agents are never deleted, so a registration stays; make the opposite change with the original command (`acrm agent update` disables an agent), with the person\'s approval',
   args: {
     type: 'object', required: ['name', 'kind'], additionalProperties: false,

@@ -1,4 +1,4 @@
-export type Schema = { type?: string | string[]; enum?: unknown[]; properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean; items?: Schema; minLength?: number; maxLength?: number; minimum?: number; maximum?: number; pattern?: string; format?: 'email' | 'date' | 'date-time'; default?: unknown; description?: string };
+export type Schema = { type?: string | string[]; enum?: unknown[]; properties?: Record<string, Schema>; required?: string[]; additionalProperties?: boolean; items?: Schema; minItems?: number; maxItems?: number; minLength?: number; maxLength?: number; minimum?: number; maximum?: number; pattern?: string; format?: 'email' | 'date' | 'date-time'; default?: unknown; description?: string };
 
 type Failure = { path: string; message: string };
 
@@ -74,6 +74,10 @@ function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): 
   if (typeof value === 'number') {
     if (schema.minimum !== undefined && value < schema.minimum) errors.push({ path, message: `must be at least ${schema.minimum}` });
     if (schema.maximum !== undefined && value > schema.maximum) errors.push({ path, message: `must be at most ${schema.maximum}` });
+  }
+  if (Array.isArray(value)) {
+    if (schema.minItems !== undefined && value.length < schema.minItems) errors.push({ path, message: `must have at least ${schema.minItems} item${schema.minItems === 1 ? '' : 's'}` });
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) errors.push({ path, message: `must have at most ${schema.maxItems} items` });
   }
   if (Array.isArray(value) && schema.items) {
     const items = schema.items;

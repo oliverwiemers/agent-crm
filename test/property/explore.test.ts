@@ -7,12 +7,16 @@ import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 
 const SEQUENCES = 60;
 const SEED = 42;
+// Measured at this seed with the batch action at weight 7: 65 successful batches, 42 of them with 2+ changes, 10 successful reverts of a batch. The floors leave margin.
+const BATCH_FLOOR = 35;
+const MULTI_BATCH_FLOOR = 20;
+const BATCH_REVERT_FLOOR = 4;
 
 /** Every mutating command this generator drives; the generator must get through each of them. The email and suppression commands have their own generator (email.property.test.ts); the account commands need a provider sign-in and are covered in accounts.test.ts. */
 const MUTATIONS = buildRegistry().list().filter((c) => c.kind === 'write' && c.name !== 'setup' && !/^(email|suppression|account) /.test(c.name)).map((c) => c.name);
 
 test('the generator explores: most calls succeed, and multi-row work, reverts and every mutating command are reached', async () => {
-  const stats = { calls: 0, ok: 0, multiRowOps: 0, reverts: 0, multiRowReverts: 0, forceMulti: 0 };
+  const stats = { calls: 0, ok: 0, multiRowOps: 0, reverts: 0, multiRowReverts: 0, forceMulti: 0, batches: 0, multiChangeBatches: 0, batchReverts: 0 };
   const okBy: Record<string, number> = Object.fromEntries(MUTATIONS.map((n) => [n, 0]));
   const sequences = fc.sample(fc.array(actionArb, { maxLength: MAX_ACTIONS, size: 'max' }), { numRuns: SEQUENCES, seed: SEED });
   for (const actions of sequences) {
@@ -30,6 +34,11 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
         if (changeCount(c.envelope.op!) >= 2) stats.multiRowOps++;
         if (c.command === 'audit revert' && changeCount(c.args.op as string) >= 2) stats.multiRowReverts++;
         if (c.command === 'audit revert') stats.reverts++;
+        if (c.command === 'batch') {
+          stats.batches++;
+          if (changeCount(c.envelope.op!) >= 2) stats.multiChangeBatches++;
+        }
+        if (c.command === 'audit revert' && (db.raw.prepare('SELECT command FROM audit_op WHERE id = ?').get(c.args.op as string) as { command: string } | undefined)?.command === 'batch') stats.batchReverts++;
         if (/ delete$/.test(c.command) && c.args.force === true && (c.envelope.data as { deleted: string[] }).deleted.length > 1) stats.forceMulti++;
       }
     } finally { db.close(); env.dispose(); }
@@ -42,6 +51,9 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
   assert.ok(stats.reverts >= 40, `successful reverts: ${note}`);
   assert.ok(stats.multiRowReverts >= 5, `successful reverts of multi-row ops: ${note}`);
   assert.ok(stats.forceMulti >= 3, `force deletes removing more than one row: ${note}`);
+  assert.ok(stats.batches >= BATCH_FLOOR, `successful batches: ${note}`);
+  assert.ok(stats.multiChangeBatches >= MULTI_BATCH_FLOOR, `successful batches with 2+ changes: ${note}`);
+  assert.ok(stats.batchReverts >= BATCH_REVERT_FLOOR, `successful reverts of a batch: ${note}`);
   for (const [name, n] of Object.entries(okBy)) assert.ok(n >= 3, `${name} succeeded ${n} times: ${note}`);
 });
 

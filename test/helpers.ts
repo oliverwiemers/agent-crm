@@ -13,6 +13,7 @@ import type { Db } from '../src/core/db.ts';
 import { seededIds } from '../src/core/ids.ts';
 import { execute } from '../src/core/pipeline.ts';
 import type { Registry } from '../src/core/registry.ts';
+import { serveMcp } from '../src/mcp.ts';
 import { createRuntime } from '../src/core/runtime.ts';
 import type { AccountRow, Deps, Envelope, Globals, MailGateway, OutboundMessage, Runtime, SendResult } from '../src/core/types.ts';
 
@@ -182,4 +183,53 @@ export async function addAccount(env: TestEnv, provider: 'gmail' | 'outlook' = '
       return id;
     }).result;
   } finally { db.close(); }
+}
+
+export interface McpSession {
+  /** Raw lines the server wrote, in order. */
+  out: string[];
+  /** Feeds one line (an object is sent as JSON). */
+  send(message: unknown): void;
+  /** Sends a request and waits for the answer with the same id. */
+  request(method: string, params?: unknown, id?: string | number): Promise<any>;
+  /** Waits until `out` holds at least `n` lines. */
+  waitForLines(n: number): Promise<void>;
+  /** Closes stdin and waits for the server to finish. */
+  end(): Promise<void>;
+}
+
+/** An in-process MCP server on the environment's runtime, fed through an async line queue. */
+export function mcpSession(env: TestEnv): McpSession {
+  const queue: string[] = [];
+  const waiters: Array<() => void> = [];
+  let closed = false;
+  const wakeAll = (): void => { for (const w of waiters.splice(0)) w(); };
+  async function* lines(): AsyncGenerator<string> {
+    for (;;) {
+      const next = queue.shift();
+      if (next !== undefined) { yield next; continue; }
+      if (closed) return;
+      await new Promise<void>((resolve) => { waiters.push(resolve); });
+    }
+  }
+  const out: string[] = [];
+  const outWaiters: Array<() => void> = [];
+  const finished = serveMcp(env.rt, env.registry, { lines: lines(), write: (line) => { out.push(line); for (const w of outWaiters.splice(0)) w(); } });
+  let nextId = 1;
+  const waitForLines = async (n: number): Promise<void> => {
+    while (out.length < n) await new Promise<void>((resolve) => { outWaiters.push(resolve); });
+  };
+  const send = (message: unknown): void => { queue.push(typeof message === 'string' ? message : JSON.stringify(message)); wakeAll(); };
+  return {
+    out, send, waitForLines,
+    async request(method, params, id = nextId++) {
+      const before = out.length;
+      send({ jsonrpc: '2.0', id, method, ...(params === undefined ? {} : { params }) });
+      await waitForLines(before + 1);
+      const reply = JSON.parse(out[before]!);
+      assert.equal(reply.id, id);
+      return reply;
+    },
+    async end() { closed = true; wakeAll(); await finished; },
+  };
 }

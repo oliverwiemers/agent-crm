@@ -1,7 +1,9 @@
-import { realpathSync } from 'node:fs';
+import { readFileSync, realpathSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
+import { parseBatchLines } from './commands/batch.ts';
 import { buildRegistry } from './commands/index.ts';
 import { AcrmError, exitCodeFor } from './core/errors.ts';
+import { serveMcp, streamLines } from './mcp.ts';
 import { execute } from './core/pipeline.ts';
 import type { CommandDef, Registry } from './core/registry.ts';
 import { createRuntime } from './core/runtime.ts';
@@ -253,6 +255,24 @@ async function refuse(rt: Runtime, registry: Registry, argv: string[], err: Acrm
   return { envelope: errorEnvelope(err, op), pretty: loose.globals.pretty === true };
 }
 
+/**
+ * `batch` takes its entries from `--file <path>`, or as lines on stdin when nothing else supplies them. `--json`, `--json -` and `--commands` keep their ordinary meaning.
+ * The `file` argument is replaced by the entries it held, so the command itself only ever sees `commands`.
+ */
+async function batchEntries(args: Record<string, unknown>, stdinJson: boolean, io: Io): Promise<Record<string, unknown>> {
+  const { file, ...rest } = args;
+  if (file === undefined && (rest.commands !== undefined || stdinJson)) return args;
+  if (file !== undefined && (rest.commands !== undefined || stdinJson)) throw usage('--file cannot be combined with --commands or --json', 'give the entries one way: --file <path>, lines on stdin, or --json with {"commands":[...]}');
+  let text: string;
+  try {
+    text = file !== undefined ? readFileSync(String(file), 'utf8') : await io.readStdin();
+  } catch {
+    throw usage(file !== undefined ? `could not read the file ${clip(String(file))}` : 'could not read stdin', 'check the path, or pipe one JSON object per line into `acrm batch`');
+  }
+  if (text.length > MAX_STDIN_CHARS) throw usage('the batch input is too large', `keep it under ${MAX_STDIN_CHARS} characters, or split it into several batches`);
+  return { ...rest, commands: parseBatchLines(text) };
+}
+
 async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registry): Promise<Outcome> {
   let parsed: ReturnType<typeof parseArgv>;
   try { parsed = parseArgv(argv, registry); } catch (e) {
@@ -260,6 +280,12 @@ async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registr
     throw e;
   }
   let args = parsed.args;
+  if (parsed.def.name === 'batch') {
+    try { args = await batchEntries(args, parsed.stdinJson, io); } catch (e) {
+      if (e instanceof AcrmError) return refuse(rt, registry, argv, e);
+      throw e;
+    }
+  }
   if (parsed.stdinJson) {
     try {
       let text: string;
@@ -311,7 +337,23 @@ function isEntryPoint(): boolean {
   try { return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url)); } catch { return false; }
 }
 
+/** `acrm mcp`: the MCP server on stdin and stdout. Nothing but protocol lines is ever written to stdout. */
+async function runMcp(argv: string[]): Promise<number> {
+  if (argv.length > 0) {
+    process.stdout.write(`${JSON.stringify(errorEnvelope(usage('acrm mcp takes no arguments', 'set ACRM_AGENT in the MCP server entry instead of passing --as; configure the server as command "acrm" with args ["mcp"]')))}\n`);
+    return 2;
+  }
+  process.stdout.on('error', () => {});
+  await serveMcp(createRuntime(process.env), buildRegistry(), { lines: streamLines(process.stdin), write: (line) => { process.stdout.write(`${line}\n`); } });
+  return 0;
+}
+
 if (isEntryPoint()) {
-  const io: Io = { stdout: (s) => { process.stdout.write(s); }, stderr: (s) => { process.stderr.write(s); }, readStdin: readProcessStdin };
-  process.exitCode = await main(process.argv.slice(2), createRuntime(process.env), io);
+  const argv = process.argv.slice(2);
+  if (argv[0] === 'mcp') {
+    process.exitCode = await runMcp(argv.slice(1));
+  } else {
+    const io: Io = { stdout: (s) => { process.stdout.write(s); }, stderr: (s) => { process.stderr.write(s); }, readStdin: readProcessStdin };
+    process.exitCode = await main(argv, createRuntime(process.env), io);
+  }
 }

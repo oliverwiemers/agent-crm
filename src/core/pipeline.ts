@@ -5,11 +5,11 @@ import type { Db } from './db.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
 import { canonicalJson, sha256Hex } from './json.ts';
+import { ROLE_RANK } from './registry.ts';
 import type { CommandDef, HandlerCtx, Registry } from './registry.ts';
 import type { Actor, Envelope, Invocation, Role, Runtime, SendMode } from './types.ts';
 import { validate } from './validate.ts';
 
-const ROLE_RANK: Record<Role, number> = { reader: 0, writer: 1, admin: 2 };
 const SQLITE_BUSY = 5;
 const SQLITE_LOCKED = 6;
 const SQLITE_CONSTRAINT_PRIMARYKEY = 1555;
@@ -29,7 +29,7 @@ const BUSY_AFTER_EFFECT_HINT = "the effect may already have happened; check the 
 const cut = (text: string): string => (text.length > MAX_NAME_CHARS ? text.slice(0, MAX_NAME_CHARS) : text);
 
 /** Maps anything thrown (handlers, SQLite, openDb) onto an AcrmError. */
-function toAcrmError(rt: Runtime, e: unknown): AcrmError {
+export function toAcrmError(rt: Runtime, e: unknown): AcrmError {
   if (e instanceof AcrmError) return e;
   const err = e as { message?: unknown; errcode?: unknown; stack?: unknown };
   const message = typeof err?.message === 'string' ? err.message : String(e);
@@ -63,7 +63,7 @@ function summarize(data: unknown): unknown {
  * What may be stored about the arguments. Before the caller is an identified, enabled agent on a known command, only the names
  * (nothing there has been validated, so values could be anything). Afterwards, declared non-secret values are kept and everything else is redacted.
  */
-function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined, identified: boolean, failed: boolean): Record<string, unknown> {
+function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined, identified: boolean, failed: boolean, registry: Registry): Record<string, unknown> {
   const input = typeof args === 'object' && args !== null && !Array.isArray(args) ? args : {};
   if (!def || !identified) {
     return { _arg_names: Object.keys(input).sort().slice(0, MAX_LOGGED_ARG_NAMES).map(cut) };
@@ -71,7 +71,7 @@ function loggableArgs(args: Record<string, unknown>, def: CommandDef | undefined
   const declared = def.args.properties ?? {};
   const out: Record<string, unknown> = {};
   let undeclared = 0;
-  for (const [name, value] of Object.entries(input)) {
+  for (const [name, value] of Object.entries(def.redactArgs ? def.redactArgs(input, registry) : input)) {
     if (Object.hasOwn(declared, name)) {
       out[name] = def.secretArgs?.includes(name) ? '[redacted]' : failed ? boundValue(value) : value;
     } else if (failed && undeclared++ >= MAX_LOGGED_ARG_NAMES) {
@@ -129,7 +129,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   const newOpId = (): string => rt.deps.ids.next('op');
   const opInput = (id: string, over: Partial<OpInput>): OpInput => ({
     id, ts: rt.deps.clock.now(), agentId: actor?.id ?? null, agentName: actor?.name ?? (def?.bootstrap || claimedName === null ? null : cut(claimedName)), session: boundedText(globals.session, MAX_SESSION_CHARS, identified),
-    interface: inv.interface, command: cut(inv.command), args: loggableArgs(inv.args, def, identified, over.ok === false), reason: boundedText(globals.reason, MAX_REASON_CHARS, identified),
+    interface: inv.interface, command: cut(inv.command), args: loggableArgs(inv.args, def, identified, over.ok === false, registry), reason: boundedText(globals.reason, MAX_REASON_CHARS, identified),
     attestHuman: boundedText(globals.attestHuman, MAX_REASON_CHARS, identified), ok: true, errorCode: null, resultSummary: null, parentOp: null, evidence,
     schemaVersion: db!.schemaVersion(), ...over,
   });
@@ -194,7 +194,11 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       ? db.raw.prepare('SELECT * FROM agents WHERE id = ?').get('agt_system') as AgentRow | undefined
       : claimedName === null ? undefined : db.raw.prepare('SELECT * FROM agents WHERE name = ?').get(claimedName) as AgentRow | undefined;
     if (!def.bootstrap) {
-      if (claimedName === null) throw new AcrmError('agent_required', 'no agent identity was given', 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
+      if (claimedName === null) {
+        throw new AcrmError('agent_required', 'no agent identity was given', inv.interface === 'mcp'
+          ? 'set ACRM_AGENT to a registered agent name in the "env" of the acrm MCP server entry in the agent\'s MCP configuration, then restart the MCP server; `acrm agent list` shows registered names'
+          : 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
+      }
       if (!row) throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`, 'use a registered name; `acrm agent list` shows them, `acrm agent register` adds one');
     }
     // Only bootstrap commands run as the system agent, and they claim no identity.
@@ -349,7 +353,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     try {
       conn.prepare('INSERT INTO access_log(ts, agent_id, agent_name, session, interface, command, args, result_summary, evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(now, actor!.id, actor!.name, globals.session ?? null, inv.interface, inv.command,
-          canonicalJson(loggableArgs(inv.args, def, true, false)), canonicalJson(summarize(data)), canonicalJson(evidence));
+          canonicalJson(loggableArgs(inv.args, def, true, false, registry)), canonicalJson(summarize(data)), canonicalJson(evidence));
       conn.prepare('DELETE FROM access_log WHERE ts < ?').run(new Date(Date.parse(now) - days * 86_400_000).toISOString());
     } finally {
       conn.exec('PRAGMA synchronous = FULL');
@@ -364,7 +368,7 @@ function retentionDays(conn: Db['raw']): number {
   return Number.isFinite(n) && n >= 0 ? n : DEFAULT_READ_RETENTION_DAYS;
 }
 
-function validationError(def: CommandDef, errors: { path: string; message: string }[]): AcrmError {
+export function validationError(def: CommandDef, errors: { path: string; message: string }[]): AcrmError {
   const first = errors[0]!;
   const where = first.path === '' ? 'arguments' : first.path;
   return new AcrmError('validation', `${where}: ${first.message}${errors.length > 1 ? ` (and ${errors.length - 1} more)` : ''}`,

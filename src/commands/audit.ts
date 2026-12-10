@@ -216,7 +216,7 @@ const head: CommandDef = {
 };
 
 const revert: CommandDef = {
-  name: 'audit revert', kind: 'write', role: 'admin', requiresReason: true, positional: ['op'],
+  name: 'audit revert', kind: 'write', role: 'admin', requiresReason: true, batchable: false, positional: ['op'],
   summary: 'Undo one operation by applying its inverse as a new operation. Refused for: operations that needed a human attestation (policy set, agent update), agent register, email sends and other outside effects, any operation that put an address on the never-email list, failed operations, and any whose rows a later operation changed',
   args: { type: 'object', required: ['op'], additionalProperties: false, properties: { op: opArg } },
   examples: ['acrm audit revert op_<id> --reason "deleted by mistake" --as me'],

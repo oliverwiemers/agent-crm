@@ -30,13 +30,17 @@ export interface CommandDef {
   // The hint `audit revert` gives when it refuses a `revertible: false` command: what to do instead.
   notRevertibleHint?: string;
   sends?: boolean;                 // true only on 'email send'
-  batchable?: boolean;             // default true for read and write, always false for meta, staged, bootstrap
+  // `isBatchable` decides: a plain, revertible-by-default write that is not sensitive, bootstrap or sending. true or false here overrides that.
+  batchable?: boolean;
   // Logged as "[redacted]" and left out of the idempotency args hash: two calls that differ only in a secret arg count as the same call.
   secretArgs?: string[];
   // true: a call with --idempotency-key is refused with `usage` before anything runs or is stored. For commands whose result must
   // never be replayed or kept in the idempotency table, such as a sign-in whose answer holds a one-time URL, state and code.
   refusesIdempotencyKey?: boolean;
   examples?: string[];
+  // What an op logs for this command's args, in place of the default (the declared non-secret args). `batch` uses it to redact its entries' secret args.
+  // It must tolerate arguments that failed validation.
+  redactArgs?(args: Record<string, unknown>, registry: Registry): Record<string, unknown>;
   meta?(m: MetaCtx, args: any): unknown | Promise<unknown>;
   handler?(ctx: HandlerCtx, args: any): unknown;
   // Staged contract: `effect` must catch provider errors and return them as a value for `end` to turn into a StageOutcome.
@@ -48,6 +52,13 @@ export interface CommandDef {
     effect(rt: Runtime, begun: any, args: any): Promise<unknown>;
     end(ctx: HandlerCtx, begun: any, effect: any, args: any): StageOutcome;
   };
+}
+
+export const ROLE_RANK: Record<Role, number> = { reader: 0, writer: 1, admin: 2 };
+
+/** Whether a command may be one entry of a `batch`: an explicit `batchable` wins; otherwise only plain writes (not sensitive, bootstrap or sending). */
+export function isBatchable(def: CommandDef): boolean {
+  return def.batchable ?? (def.kind === 'write' && !def.sensitive && !def.bootstrap && !def.sends);
 }
 
 export class Registry {

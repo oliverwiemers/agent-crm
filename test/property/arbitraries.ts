@@ -145,6 +145,33 @@ const invalid = fc.oneof(
   fc.constant(action('activity add', () => ({ body: 'x', occurred_at: 'not a time', person_id: 'person_unknown' }))),
 );
 
+/**
+ * One batch of 1 to 5 entries mixing adds, upserts and updates; about one in five carries a single invalid entry (an unknown id, a missing field
+ * or a command a batch refuses), which must fail the whole batch and leave nothing behind. Emails come from a pool, so entries clash with each other and with earlier rows.
+ */
+const batchEntry = fc.record({ kind: fc.constantFrom('person add', 'person upsert', 'person update', 'company add', 'company upsert', 'deal add', 'task add'), i: index, name: text, email: fc.constantFrom(...EMAILS), domain: fc.constantFrom(...DOMAINS), tags: maybe(tags) })
+  .map((r) => (m: Model): { command: string; args: Record<string, unknown> } => {
+    switch (r.kind) {
+      case 'person add': return { command: r.kind, args: strip({ name: r.name, email: r.i % 3 === 0 ? undefined : r.email, tags: r.tags }) };
+      case 'person upsert': return { command: r.kind, args: strip({ email: r.email, name: r.name, tags: r.tags }) };
+      case 'person update': return { command: r.kind, args: strip({ id: pick(m, 'people', r.i), name: r.name, add_tags: r.tags }) };
+      case 'company add': return { command: r.kind, args: strip({ name: r.name, domain: r.i % 3 === 0 ? undefined : r.domain }) };
+      case 'company upsert': return { command: r.kind, args: strip({ domain: r.domain, name: r.name }) };
+      case 'deal add': return { command: r.kind, args: strip({ title: r.name, company_id: ref(m, 'companies', r.i) }) };
+      default: return { command: r.kind, args: strip({ title: r.name, person_id: ref(m, 'people', r.i) }) };
+    }
+  });
+const INVALID_ENTRIES: { command: string; args: Record<string, unknown> }[] = [
+  { command: 'person add', args: {} }, { command: 'person update', args: { id: 'per_unknown', name: 'x' } }, { command: 'email send', args: { id: 'eml_unknown' } },
+  { command: 'batch', args: { commands: [{ command: 'person add', args: { name: 'Nested' } }] } }, { command: 'person get', args: { id: 'per_unknown' } },
+];
+const batchAction = fc.record({ entries: fc.array(batchEntry, { minLength: 1, maxLength: 5 }), bad: fc.nat(4), badKind: fc.nat(INVALID_ENTRIES.length - 1), badAt: fc.nat(5), withReason: fc.boolean() })
+  .map((r) => action('batch', (m) => {
+    const commands = r.entries.map((e) => e(m));
+    if (r.bad === 0) commands.splice(r.badAt % (commands.length + 1), 0, INVALID_ENTRIES[r.badKind]!);
+    return { commands };
+  }, r.withReason ? { reason: 'bulk change' } : undefined));
+
 const writes = fc.oneof(
   { weight: 3, arbitrary: personAdd }, { weight: 2, arbitrary: personUpdate }, { weight: 3, arbitrary: personDelete }, { weight: 2, arbitrary: personUpsert },
   { weight: 3, arbitrary: companyAdd }, { weight: 2, arbitrary: companyUpdate }, { weight: 3, arbitrary: companyDelete }, { weight: 2, arbitrary: companyUpsert },
@@ -152,7 +179,7 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
-  { weight: 6, arbitrary: revert },
+  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction },
 );
 
 const ADMIN_ONLY = /^(policy set|agent |audit revert)/;
@@ -198,7 +225,7 @@ export async function seedFixture(env: TestEnv, tag: string): Promise<Fixture> {
  * Seeds the linked fixture, then runs the actions in order. The model is re-read from the database after every action.
  * `before` runs just ahead of action `index`, `after` sees each executed call right after it ran; the clock moves on one second per action.
  */
-export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?(index: number): void; after?(call: Call, index: number): Promise<void> | void } = {}): Promise<Call[]> {
+export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?(index: number): void; after?(call: Call, index: number): Promise<void> | void; run?(command: string, args: Record<string, unknown>, globals: Globals): Promise<Envelope> } = {}): Promise<Call[]> {
   await addAgents(env);
   await seedFixture(env, '0');
   const reader = env.openRaw();
@@ -212,7 +239,7 @@ export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?
       hooks.before?.(index);
       const args = a.args(model);
       const globals = a.globals ?? {};
-      const call: Call = { command: a.command, args, globals, envelope: await env.run(a.command, args, globals) };
+      const call: Call = { command: a.command, args, globals, envelope: await (hooks.run ?? env.run)(a.command, args, globals) };
       refresh(reader.raw, model);
       calls.push(call);
       await hooks.after?.(call, index);

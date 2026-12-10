@@ -46,6 +46,7 @@ test('items, with dotted error path such as to.1', () => {
   assert.deepEqual(r.ok === false && r.errors.map((e) => e.path), ['to.1']);
 });
 test('minLength and maxLength', () => { const s: Schema = { type: 'string', minLength: 2, maxLength: 3 }; bad(s, 'a'); ok(s, 'ab'); ok(s, 'abc'); bad(s, 'abcd'); });
+test('minItems and maxItems', () => { const s: Schema = { type: 'array', minItems: 1, maxItems: 2 }; bad(s, []); ok(s, [1]); ok(s, [1, 2]); bad(s, [1, 2, 3]); });
 test('minimum and maximum', () => { const s: Schema = { type: 'number', minimum: 1, maximum: 5 }; bad(s, 0); ok(s, 1); ok(s, 5); bad(s, 6); });
 test('pattern', () => { const s: Schema = { type: 'string', pattern: '^[a-z]+$' }; ok(s, 'abc'); bad(s, 'ab1'); });
 test('format email', () => { const s: Schema = { type: 'string', format: 'email' }; ok(s, 'a@b.co'); bad(s, 'a@b'); bad(s, 'a b@c.co'); });
