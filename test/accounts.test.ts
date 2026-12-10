@@ -583,3 +583,34 @@ test('outlook: the poll interval holds across finish calls', async (t) => {
   assert.deepEqual(r.sleeps, [3000]);
   assert.equal(polls(), 2);
 });
+
+test('outlook: a last poll stored in the future (the clock moved back) waits at most one interval', async (t) => {
+  const r = rig(t);
+  r.reply((call) => (call.url === MS_DEVICE('common') ? { json: deviceCode } : pendingError('authorization_pending')));
+  await r.env.ok('account connect', { provider: 'outlook', client_id: OUTLOOK_CLIENT, no_open: true }, ATTEST);
+  writeSecret(r.env.rt, 'pending-outlook', { ...readSecret<any>(r.env.rt, 'pending-outlook'), last_poll_at: '2026-01-01T05:00:00.000Z' });
+  await r.env.ok('account finish', { provider: 'outlook', wait_seconds: 6 }, ATTEST);
+  assert.deepEqual(r.sleeps, [5000]);
+  assert.equal(r.f.calls.filter((c) => c.url === MS_TOKEN('common')).length, 1);
+});
+
+test('outlook: a new connect during a poll is not overwritten by the old sign-in', async (t) => {
+  const r = rig(t);
+  const newer = { ...deviceCode, device_code: 'DAQ-newer-device-code', user_code: 'WXYZ-1234' };
+  let replaced = false;
+  r.reply((call) => {
+    if (call.url === MS_DEVICE('common')) return { json: deviceCode };
+    if (!replaced && form(call).device_code === deviceCode.device_code) {
+      // Another process runs `account connect outlook` while this poll is on the wire.
+      replaced = true;
+      writeSecret(r.env.rt, 'pending-outlook', { ...readSecret<any>(r.env.rt, 'pending-outlook'), device_code: newer.device_code, user_code: newer.user_code, last_poll_at: undefined });
+    }
+    return pendingError('authorization_pending');
+  });
+  await r.env.ok('account connect', { provider: 'outlook', client_id: OUTLOOK_CLIENT, no_open: true }, ATTEST);
+  const out = await r.env.ok('account finish', { provider: 'outlook', wait_seconds: 0 }, ATTEST);
+  assert.equal(out.status, 'pending');
+  const kept = readSecret<any>(r.env.rt, 'pending-outlook');
+  assert.equal(kept.device_code, newer.device_code);
+  assert.equal(kept.user_code, newer.user_code);
+});

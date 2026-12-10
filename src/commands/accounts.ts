@@ -242,20 +242,30 @@ async function finishOutlook(rt: Runtime, args: FinishArgs): Promise<FinishEffec
   const deadline = now() + args.wait_seconds * 1000;
   const again = 'nothing was lost; run `acrm account finish outlook` again in a moment';
   let p = readSecret<PendingOutlook>(rt, pendingName('outlook'));
+  let waited = false; // this call has just waited out the interval, so it polls now
   for (;;) {
     if (p === null) return refused('not_found', 'missing', 'the outlook sign-in is no longer in progress', connectHint('outlook'), null);
     if (p.status === 'authorized' && p.tokens) break;
     if (now() > Date.parse(p.expires_at)) return refused('provider_error', 'expired', 'the sign-in code expired before the person finished', connectHint('outlook'), keyOf(p));
     // At least `interval` seconds between polls, also across finish calls.
-    const wait = p.last_poll_at === undefined ? 0 : Math.max(0, Date.parse(p.last_poll_at) + p.interval * 1000 - now());
+    // Never more than one interval, even when the stored poll time is in the future (the clock moved back).
+    const wait = waited || p.last_poll_at === undefined ? 0 : Math.min(Math.max(0, Date.parse(p.last_poll_at) + p.interval * 1000 - now()), p.interval * 1000);
     if (wait > 0) {
       if (now() + wait > deadline) return { kind: 'pending', authorize_url: p.verification_uri, user_code: p.user_code };
       await rt.deps.sleep(wait);
       p = readSecret<PendingOutlook>(rt, pendingName('outlook'));
+      waited = true;
       continue;
     }
+    waited = false;
     const polledAt = rt.deps.clock.now();
     const poll = await pollDeviceCode(rt, p);
+    // A new `account connect outlook` during the poll replaced this sign-in: follow the new one and never write the old one back.
+    const latest = readSecret<PendingOutlook>(rt, pendingName('outlook'));
+    if (latest === null || latest.device_code !== p.device_code) {
+      p = latest;
+      continue;
+    }
     if (poll.kind === 'tokens') {
       p = { ...p, status: 'authorized', tokens: poll.tokens };
       writeSecret(rt, pendingName('outlook'), p);

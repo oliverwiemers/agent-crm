@@ -78,7 +78,8 @@ function insufficientScope(body: any): boolean {
   return reasons.includes('insufficientPermissions') || reasons.includes('ACCESS_TOKEN_SCOPE_INSUFFICIENT');
 }
 
-export async function sendGmail(rt: Runtime, token: string, msg: OutboundMessage): Promise<ProviderSendResult> {
+/** `signal`: the outbox's; once aborted the request is not started, and one in flight is cut off (then `unknown`). */
+export async function sendGmail(rt: Runtime, token: string, msg: OutboundMessage, signal?: AbortSignal): Promise<ProviderSendResult> {
   let raw: string;
   try {
     raw = Buffer.from(buildMime(msg), 'utf8').toString('base64url');
@@ -87,7 +88,7 @@ export async function sendGmail(rt: Runtime, token: string, msg: OutboundMessage
   }
   let answer;
   try {
-    answer = await providerRequest(rt, endpoints(rt).gmailSend, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ raw }) });
+    answer = await providerRequest(rt, endpoints(rt).gmailSend, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify({ raw }) }, signal);
   } catch (e) {
     return classifyThrown('Gmail', e);
   }

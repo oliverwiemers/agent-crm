@@ -17,6 +17,7 @@ export type SendResult =
   | { kind: 'sent'; providerMessageId: string | null; threadId: string | null }
   | { kind: 'failed'; message: string; reauth: boolean }
   | { kind: 'unknown'; message: string };
-export interface MailGateway { deliver(rt: Runtime, account: AccountRow, msg: OutboundMessage): Promise<SendResult> }
+/** `signal` is aborted when the outbox stops waiting (its time limit, or once it has its answer): from then on no provider request may start. */
+export interface MailGateway { deliver(rt: Runtime, account: AccountRow, msg: OutboundMessage, signal: AbortSignal): Promise<SendResult> }
 export interface Deps { clock: Clock; ids: IdSource; fetch: typeof fetch; sleep(ms: number): Promise<void>; mail: MailGateway; openUrl(url: string): boolean; spawnDetached(nodeArgs: string[]): void }
 export interface Runtime { env: Record<string, string | undefined>; paths: Paths; deps: Deps }

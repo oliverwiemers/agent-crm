@@ -342,14 +342,21 @@ export function sendTimeoutMs(rt: Runtime): number {
 const clip = (text: unknown): string => String(text ?? '').slice(0, MAX_ERROR_CHARS);
 const idOrNull = (v: unknown): string | null => (typeof v === 'string' ? v.slice(0, MAX_ERROR_CHARS) : null);
 
-/** Calls the gateway once. Whatever goes wrong (a throw, silence past the limit, an answer of the wrong shape) is `unknown`: the request may have left. */
+/**
+ * Calls the gateway once. Whatever goes wrong (a throw, silence past the limit, an answer of the wrong shape) is `unknown`: the request may have left.
+ * The gateway's signal is aborted when the limit fires and when this returns, so no provider request starts after the outcome is decided.
+ */
 async function effect(rt: Runtime, begun: Begun): Promise<SendResult> {
   let timer: NodeJS.Timeout | undefined;
+  const stop = new AbortController();
   try {
-    const delivery = Promise.resolve().then(() => rt.deps.mail.deliver(rt, begun.account, begun.message));
+    const delivery = Promise.resolve().then(() => rt.deps.mail.deliver(rt, begun.account, begun.message, stop.signal));
     delivery.catch(() => {}); // a late failure after the timeout must not surface as an unhandled rejection
     const silence = new Promise<SendResult>((resolve) => {
-      timer = setTimeout(() => resolve({ kind: 'unknown', message: `the provider did not answer within ${sendTimeoutMs(rt)} ms` }), sendTimeoutMs(rt));
+      timer = setTimeout(() => {
+        stop.abort();
+        resolve({ kind: 'unknown', message: `the provider did not answer within ${sendTimeoutMs(rt)} ms` });
+      }, sendTimeoutMs(rt));
     });
     const result = await Promise.race([delivery, silence]);
     const kind = (result as { kind?: unknown } | null)?.kind;
@@ -361,6 +368,7 @@ async function effect(rt: Runtime, begun: Begun): Promise<SendResult> {
     return { kind: 'unknown', message: clip(e instanceof Error ? e.message : e) || 'the mail gateway failed' };
   } finally {
     clearTimeout(timer);
+    stop.abort();
   }
 }
 

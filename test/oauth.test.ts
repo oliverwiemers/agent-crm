@@ -195,7 +195,7 @@ test('a 401 from a send forces one refresh and one retry: send, refresh, send; n
     const queue = [...sends];
     const { rt, f } = rig(t, (call) => (call.url === GMAIL_SEND_URL ? queue.shift() ?? assert.fail(`${label}: a third send`) : refresh));
     writeSecret(rt, 'account-acct_g', gmailSecret(3600));
-    const result = await realGateway.deliver(rt, gmailAccount, SEND_MSG);
+    const result = await realGateway.deliver(rt, gmailAccount, SEND_MSG, new AbortController().signal);
     assert.equal(result.kind, kind, `${label}: ${JSON.stringify(result)}`);
     if (reauth !== null) assert.equal((result as { reauth: boolean }).reauth, reauth, label);
     assert.ok(!('tokenRejected' in result), `${label}: no internal marker leaks out`);
@@ -206,4 +206,75 @@ test('a 401 from a send forces one refresh and one retry: send, refresh, send; n
       assert.equal(f.calls[2]!.headers.authorization, 'Bearer forced-access', label);
     }
   }
+});
+
+const delay = (ms: number): Promise<void> => new Promise((done) => setTimeout(done, ms));
+
+/** An environment sending through the real gateway with a small outbox time limit and a connected Gmail account whose token is fresh. */
+async function limitedEnv(t: { after(fn: () => void): void }, f: ReturnType<typeof fakeFetch>, limitMs: number) {
+  const env = makeEnv({ overrides: { fetch: f, mail: realGateway }, env: { ACRM_SEND_TIMEOUT_MS: String(limitMs) } });
+  t.after(() => env.dispose());
+  const acct = await addAccount(env, 'gmail', 'me@example.com');
+  writeSecret(env.rt, `account-${acct}`, gmailSecret(3600));
+  await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'test', attestHuman: 'test' });
+  const d = await env.ok('email draft', { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi' });
+  return { env, d };
+}
+
+test('no request starts after the outbox time limit: a 401, then a forced refresh that answers after the limit, and no retry send', async (t) => {
+  let refreshDone!: () => void;
+  const refreshSettled = new Promise<void>((done) => { refreshDone = done; });
+  const f = fakeFetch(async (call) => {
+    if (call.url === GMAIL_SEND_URL) return { status: 401, json: { error: { code: 401, message: 'Invalid Credentials' } } };
+    // The forced refresh ignores the abort and succeeds 300 ms later, after the 100 ms limit: the gateway must still not send again.
+    await delay(300);
+    refreshDone();
+    return { json: { access_token: 'late-access', expires_in: 3600 } };
+  });
+  const { env, d } = await limitedEnv(t, f, 100);
+  const res = await env.run('email send', { id: d.id }, { reason: 'asked' });
+  assert.equal(res.ok, false);
+  assert.equal((await env.ok('email get', { id: d.id })).status, 'unknown');
+  await refreshSettled;
+  await delay(50);
+  assert.deepEqual(f.calls.map((c) => (c.url === GMAIL_SEND_URL ? 'send' : 'refresh')), ['send', 'refresh'], 'no send after the abort');
+  assert.equal(f.calls[1]!.signal?.aborted, true, 'the refresh request carried the outbox signal');
+});
+
+test('a send request in flight at the outbox time limit is aborted, and the email is unknown', async (t) => {
+  let sawAbort = false;
+  const f = fakeFetch((call) => new Promise((_resolve, reject) => {
+    call.signal!.addEventListener('abort', () => { sawAbort = true; reject(call.signal!.reason); }, { once: true });
+  }));
+  const { env, d } = await limitedEnv(t, f, 100);
+  const res = await env.run('email send', { id: d.id }, { reason: 'asked' });
+  assert.equal(res.ok, false);
+  assert.equal((res as { error: { code: string } }).error.code, 'provider_error');
+  assert.equal((await env.ok('email get', { id: d.id })).status, 'unknown');
+  await delay(20);
+  assert.equal(sawAbort, true, 'the provider request saw the abort');
+  assert.equal(f.calls.length, 1);
+});
+
+test('the ordinary 401, refresh, retry path still works through the outbox inside its limit', async (t) => {
+  let sends = 0;
+  const f = fakeFetch((call) => {
+    if (call.url === GMAIL_SEND_URL) return ++sends === 1 ? { status: 401, json: { error: { code: 401 } } } : { json: { id: 'gm_9', threadId: 'gt_9' } };
+    return { json: { access_token: 'forced-access', expires_in: 3600 } };
+  });
+  const { env, d } = await limitedEnv(t, f, 60000);
+  const sent = await env.ok('email send', { id: d.id }, { reason: 'asked' });
+  assert.equal(sent.status, 'sent');
+  assert.equal(sent.provider_message_id, 'gm_9');
+  assert.deepEqual(f.calls.map((c) => (c.url === GMAIL_SEND_URL ? 'send' : 'refresh')), ['send', 'refresh', 'send']);
+});
+
+test('an already aborted signal starts no request at all', async (t) => {
+  const { rt, f } = rig(t, () => ({ json: { id: 'm' } }));
+  writeSecret(rt, 'account-acct_g', gmailSecret(0));
+  const stopped = new AbortController();
+  stopped.abort();
+  const result = await realGateway.deliver(rt, gmailAccount, SEND_MSG, stopped.signal);
+  assert.notEqual(result.kind, 'sent');
+  assert.equal(f.calls.length, 0);
 });

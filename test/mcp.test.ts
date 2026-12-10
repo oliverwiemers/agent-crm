@@ -323,7 +323,7 @@ test('calls run one at a time in order, a ping is answered while a call waits, a
   let started1!: () => void;
   const inFlight = new Promise<void>((resolve) => { started1 = resolve; });
   const mail = fakeMail([], { onDeliver: () => started1() });
-  const env = makeEnv({ env: AGENT, overrides: { mail: { deliver: async (rt, a, m) => { const r = await mail.deliver(rt, a, m); await gate; return r; } } } });
+  const env = makeEnv({ env: AGENT, overrides: { mail: { deliver: async (rt, a, m, signal) => { const r = await mail.deliver(rt, a, m, signal); await gate; return r; } } } });
   t.after(() => env.dispose());
   await addAccount(env);
   await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'test', attestHuman: 'test' });

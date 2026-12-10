@@ -115,19 +115,28 @@ export function makeEnv(opts: { setup?: boolean; overrides?: Partial<Deps>; env?
 }
 
 /**
- * A scripted mail gateway. Each call takes the next script entry: a result, an Error to throw, or 'hang' (never answers).
- * Once the script is used up every call is accepted. `onDeliver` runs synchronously at the moment of each call, before the script is read.
+ * A scripted mail gateway. Each call takes the next script entry: a result, an Error to throw, or 'hang' (no answer until the outbox aborts
+ * the call's signal, then `unknown`). Once the script is used up every call is accepted. `onDeliver` runs synchronously at the moment of each
+ * call, before the script is read. `signals` holds each call's AbortSignal, so a test can see that the outbox aborted it.
  */
-export function fakeMail(script: Array<SendResult | Error | 'hang'> = [], hooks: { onDeliver?(account: AccountRow, msg: OutboundMessage): void } = {}): MailGateway & { calls: OutboundMessage[] } {
+export function fakeMail(script: Array<SendResult | Error | 'hang'> = [], hooks: { onDeliver?(account: AccountRow, msg: OutboundMessage): void } = {}): MailGateway & { calls: OutboundMessage[]; signals: AbortSignal[] } {
   const calls: OutboundMessage[] = [];
+  const signals: AbortSignal[] = [];
   const queue = [...script];
   return {
     calls,
-    async deliver(_rt, account, msg) {
+    signals,
+    async deliver(_rt, account, msg, signal) {
       calls.push(structuredClone(msg));
+      signals.push(signal);
       hooks.onDeliver?.(account, msg);
       const next = queue.shift();
-      if (next === 'hang') return new Promise<SendResult>(() => {});
+      if (next === 'hang') {
+        return new Promise<SendResult>((resolve) => {
+          const settle = (): void => resolve({ kind: 'unknown', message: 'aborted by the outbox' });
+          if (signal.aborted) settle(); else signal.addEventListener('abort', settle, { once: true });
+        });
+      }
       if (next instanceof Error) throw next;
       return next ?? { kind: 'sent', providerMessageId: `pm_${calls.length}`, threadId: `th_${calls.length}` };
     },

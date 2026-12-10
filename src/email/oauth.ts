@@ -62,14 +62,19 @@ async function bodyOf(res: Response): Promise<any> {
   try { return JSON.parse(await res.text()); } catch { return null; }
 }
 
-/** One request to a provider with the 30 s limit. Throws what fetch throws. */
-export async function providerRequest(rt: Runtime, url: string, init: { method: 'GET' | 'POST'; headers?: Record<string, string>; body?: string }): Promise<ProviderAnswer> {
-  const res = await rt.deps.fetch(url, { ...init, signal: AbortSignal.timeout(REQUEST_TIMEOUT_MS) });
+/**
+ * One request to a provider with the 30 s limit, and also cut off when `stop` aborts (the outbox's signal). Once `stop` is aborted
+ * no request starts: this throws `stop.reason` instead. Throws what fetch throws.
+ */
+export async function providerRequest(rt: Runtime, url: string, init: { method: 'GET' | 'POST'; headers?: Record<string, string>; body?: string }, stop?: AbortSignal): Promise<ProviderAnswer> {
+  stop?.throwIfAborted();
+  const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
+  const res = await rt.deps.fetch(url, { ...init, signal: stop ? AbortSignal.any([stop, timeout]) : timeout });
   return { status: res.status, body: await bodyOf(res) };
 }
 
-export const postForm = (rt: Runtime, url: string, form: Record<string, string>): Promise<ProviderAnswer> =>
-  providerRequest(rt, url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(form).toString() });
+export const postForm = (rt: Runtime, url: string, form: Record<string, string>, stop?: AbortSignal): Promise<ProviderAnswer> =>
+  providerRequest(rt, url, { method: 'POST', headers: { 'content-type': 'application/x-www-form-urlencoded', accept: 'application/json' }, body: new URLSearchParams(form).toString() }, stop);
 
 const UNREACHABLE = new Set(['ENOTFOUND', 'ECONNREFUSED', 'EAI_AGAIN']);
 
@@ -90,10 +95,12 @@ function systemCode(e: unknown): string | null {
 }
 
 const isTimeout = (e: unknown): boolean => (e as { name?: unknown } | null)?.name === 'TimeoutError';
+const isAbort = (e: unknown): boolean => (e as { name?: unknown } | null)?.name === 'AbortError';
 
 /** A short description of a rejected request, without anything from the request itself. */
 export function describeFailure(e: unknown): string {
   if (isTimeout(e)) return `no answer within ${REQUEST_TIMEOUT_MS / 1000} s`;
+  if (isAbort(e)) return 'stopped at the send time limit';
   const code = systemCode(e);
   if (code) return code;
   return (e instanceof Error ? e.message : String(e)).slice(0, MAX_DETAIL_CHARS) || 'the request failed';
@@ -163,7 +170,7 @@ const REAUTH_ERRORS = new Set(['invalid_grant', 'invalid_client', 'unauthorized_
  * this refresh used: a disconnect or reconnect in another process during the request wins, and the new token is used for this call only.
  * invalid_grant (expired or revoked), invalid_client and unauthorized_client (the OAuth client changed) need a reconnect: `reauth: true`.
  */
-export async function accessToken(rt: Runtime, account: AccountRow, opts: { forceRefresh?: boolean } = {}): Promise<{ ok: true; token: string } | { ok: false; reauth: boolean; message: string }> {
+export async function accessToken(rt: Runtime, account: AccountRow, opts: { forceRefresh?: boolean; signal?: AbortSignal } = {}): Promise<{ ok: true; token: string } | { ok: false; reauth: boolean; message: string }> {
   const name = accountSecretName(account.id);
   const secret = readSecret<TokenSecret>(rt, name);
   if (!secret || typeof secret.access_token !== 'string' || typeof secret.refresh_token !== 'string') {
@@ -184,7 +191,7 @@ export async function accessToken(rt: Runtime, account: AccountRow, opts: { forc
   }
   let answer: ProviderAnswer;
   try {
-    answer = await postForm(rt, url, form);
+    answer = await postForm(rt, url, form, opts.signal);
   } catch (e) {
     return { ok: false, reauth: false, message: `could not reach ${provider} to renew the sign-in (${describeFailure(e)}); nothing was sent` };
   }

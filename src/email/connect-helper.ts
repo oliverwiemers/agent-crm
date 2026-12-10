@@ -74,6 +74,11 @@ async function handle(path: string, res: ServerResponse): Promise<void> {
     answer(res, 503, 'acrm could not reach Google to finish the sign-in. Copy the full address of this page from the address bar and give it to your agent.');
     return;
   }
+  // While the exchange ran, `finish --redirect-url` (or a newer `connect`) may have ended this sign-in: never bring it back.
+  if (current() === null) {
+    answer(res, 410, 'This sign-in is no longer in progress. You can close this tab and ask your agent whether the account is connected.', stop);
+    return;
+  }
   if (result.ok) {
     writeSecret(rt, PENDING, { ...pending, status: 'authorized', tokens: result.tokens, address: result.address });
     answer(res, 200, `acrm can now send email as ${result.address}. You can close this tab.`, stop);

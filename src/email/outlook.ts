@@ -109,7 +109,8 @@ export async function outlookAddress(rt: Runtime, token: string): Promise<{ ok: 
 
 const recipients = (addresses: string[]) => addresses.map((address) => ({ emailAddress: { address } }));
 
-export async function sendOutlook(rt: Runtime, token: string, msg: OutboundMessage): Promise<ProviderSendResult> {
+/** `signal`: the outbox's; once aborted the request is not started, and one in flight is cut off (then `unknown`). */
+export async function sendOutlook(rt: Runtime, token: string, msg: OutboundMessage, signal?: AbortSignal): Promise<ProviderSendResult> {
   const body = {
     message: {
       subject: msg.subject,
@@ -120,7 +121,7 @@ export async function sendOutlook(rt: Runtime, token: string, msg: OutboundMessa
   };
   let answer;
   try {
-    answer = await providerRequest(rt, endpoints(rt).graphSendMail, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) });
+    answer = await providerRequest(rt, endpoints(rt).graphSendMail, { method: 'POST', headers: { authorization: `Bearer ${token}`, 'content-type': 'application/json' }, body: JSON.stringify(body) }, signal);
   } catch (e) {
     return classifyThrown('Outlook', e);
   }

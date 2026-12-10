@@ -388,9 +388,12 @@ test('a gateway that never answers is unknown after ACRM_SEND_TIMEOUT_MS, and th
   assert.equal(e.code, 'provider_error');
   assert.ok(Date.now() - started < 5000);
   assert.equal((await r.env.ok('email get', { id: d.id })).status, 'unknown');
+  assert.equal(r.mail.signals.length, 1);
+  assert.equal(r.mail.signals[0]!.aborted, true, 'the outbox aborts the gateway call when its time limit fires');
   const ok = await rig(t, { env: { ACRM_SEND_TIMEOUT_MS: '60000' } });
   const fast = await draft(ok);
   assert.ok((await send(ok, fast.id)).ok, 'a quick answer wins the race (and its 60 s timer is cleared, or this test would hang)');
+  assert.equal(ok.mail.signals[0]!.aborted, true, 'the signal is aborted once the outbox is done, whatever the answer');
 });
 
 test('crash mid-send: a row left in sending reads as sending, then as unknown after 121 s, and can only be resolved', async (t) => {
