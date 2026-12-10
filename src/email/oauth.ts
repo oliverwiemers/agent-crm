@@ -84,12 +84,13 @@ async function bodyOf(res: Response): Promise<any> {
 
 /**
  * One request to a provider with the 30 s limit, and also cut off when `stop` aborts (the outbox's signal). Once `stop` is aborted
- * no request starts: this throws `stop.reason` instead. Throws what fetch throws.
+ * no request starts: this throws `stop.reason` instead. Throws what fetch throws. Never follows a redirect: a 3xx comes back as the answer.
  */
 export async function providerRequest(rt: Runtime, url: string, init: { method: 'GET' | 'POST'; headers?: Record<string, string>; body?: string }, stop?: AbortSignal): Promise<ProviderAnswer> {
   stop?.throwIfAborted();
   const timeout = AbortSignal.timeout(REQUEST_TIMEOUT_MS);
-  const res = await rt.deps.fetch(url, { ...init, signal: stop ? AbortSignal.any([stop, timeout]) : timeout });
+  // A redirect is never followed: it could carry the sign-in token or the message to a machine the endpoint check never saw.
+  const res = await rt.deps.fetch(url, { ...init, redirect: 'manual', signal: stop ? AbortSignal.any([stop, timeout]) : timeout });
   return { status: res.status, body: await bodyOf(res) };
 }
 
@@ -141,12 +142,14 @@ export type ProviderSendResult = SendResult & { tokenRejected?: true };
 
 /**
  * A send's outcome. 2xx is handled by the caller. 401 is a definite refusal of the token; other 4xx (429 and Gmail's 403 rate limits included)
- * are definite refusals; 5xx may have been accepted, so it is unknown.
+ * are definite refusals; a 3xx is a redirect, never followed, so nothing reached the provider: a definite failure; 5xx may have been
+ * accepted, so it is unknown.
  */
 export function classifyStatus(provider: string, answer: ProviderAnswer): ProviderSendResult {
   const detail = providerDetail(answer.body);
   const said = `${provider} answered ${answer.status}${detail ? `: ${detail}` : ''}`;
   if (answer.status === 401) return { kind: 'failed', message: `${said}; the sign-in is no longer accepted`, reauth: true, tokenRejected: true };
+  if (answer.status >= 300 && answer.status < 400) return { kind: 'failed', message: `${said}; that is a redirect, which acrm never follows, so nothing was sent`, reauth: false };
   if (answer.status >= 400 && answer.status < 500) return { kind: 'failed', message: said, reauth: false };
   return { kind: 'unknown', message: `${said}; it may or may not have been sent` };
 }

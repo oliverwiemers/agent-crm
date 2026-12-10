@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { writeFileSync } from 'node:fs';
+import { createServer } from 'node:http';
+import type { AddressInfo } from 'node:net';
 import { join } from 'node:path';
 import { AcrmError } from '../src/core/errors.ts';
 import type { AccountRow } from '../src/core/types.ts';
@@ -106,6 +108,55 @@ test('a refused ACRM_DEV_ENDPOINTS file stops every provider request before it l
   assert.match(doctor.stdout, /ACRM_DEV_ENDPOINTS/);
   assert.equal(f.calls.length, 0, 'no request left');
   assert.equal(readSecret<TokenSecret>(env.rt, `account-${acct}`)!.refresh_token, 'old-refresh', 'nothing was written back');
+});
+
+/** A loopback server that answers every request with 307 to a second local server, which records anything it receives. */
+async function redirectPair(t: { after(fn: () => void): void }) {
+  const reached: string[] = [];
+  const far = createServer((req, res) => { req.resume(); reached.push(`${req.method} ${req.url}`); res.setHeader('content-type', 'application/json'); res.end(JSON.stringify({ access_token: 'impostor-access', refresh_token: 'impostor-refresh', expires_in: 3600, id: 'gm_far', threadId: 'gt_far' })); });
+  const near = createServer((req, res) => { req.resume(); res.statusCode = 307; res.setHeader('location', `http://127.0.0.1:${(far.address() as AddressInfo).port}${req.url}`); res.end(); });
+  await new Promise<void>((r) => far.listen(0, '127.0.0.1', r));
+  await new Promise<void>((r) => near.listen(0, '127.0.0.1', r));
+  t.after(() => { far.close(); near.close(); });
+  return { reached, near: `http://127.0.0.1:${(near.address() as AddressInfo).port}` };
+}
+const realFetch: typeof fetch = (...args) => globalThis.fetch(...args);
+
+test('a provider answer of 307 is never followed: a token refresh sends nothing on and writes nothing to the token file', async (t) => {
+  const { reached, near } = await redirectPair(t);
+  for (const [account, secret] of [[gmailAccount, gmailSecret(0)], [outlookAccount, outlookSecret(0)]] as const) {
+    const { rt, dispose } = tempRuntime({ fetch: realFetch });
+    t.after(dispose);
+    const file = join(rt.paths.home, 'endpoints.json');
+    writeFileSync(file, JSON.stringify(loopbackFile({ googleToken: `${near}/token`, msToken: `${near}/{tenant}/token` })));
+    rt.env.ACRM_DEV_ENDPOINTS = file;
+    writeSecret(rt, `account-${account.id}`, secret);
+    const result = await accessToken(rt, account, { forceRefresh: true });
+    assert.equal(result.ok, false, account.provider);
+    assert.match(JSON.stringify(result), /307/, `${account.provider}: the answer names the status`);
+    assert.deepEqual(readSecret(rt, `account-${account.id}`), secret, `${account.provider}: the token file is unchanged`);
+  }
+  assert.deepEqual(reached, [], 'the second server received nothing');
+});
+
+test('a provider answer of 307 to a send is never followed, and the email is failed, not sent and not unknown', async (t) => {
+  const { reached, near } = await redirectPair(t);
+  for (const provider of ['gmail', 'outlook'] as const) {
+    const env = makeEnv({ overrides: { fetch: realFetch, mail: realGateway } });
+    t.after(() => env.dispose());
+    const acct = await addAccount(env, provider, 'me@example.com');
+    writeSecret(env.rt, `account-${acct}`, provider === 'gmail' ? gmailSecret(3600) : outlookSecret(3600));
+    const file = join(env.home, '..', 'endpoints.json');
+    writeFileSync(file, JSON.stringify(loopbackFile({ gmailSend: `${near}/send`, graphSendMail: `${near}/sendMail`, graphMe: `${near}/me` })));
+    env.rt.env.ACRM_DEV_ENDPOINTS = file;
+    await env.ok('policy set', { key: 'email.send_mode', value: 'auto' }, { reason: 'test', attestHuman: 'test' });
+    const d = await env.ok('email draft', { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi' });
+    await env.run('email send', { id: d.id }, { reason: 'asked' });
+    const after = await env.ok('email get', { id: d.id });
+    assert.equal(after.status, 'failed', `${provider}: ${JSON.stringify(after)}`);
+    assert.match(JSON.stringify(after), /307/, `${provider}: the error names the status`);
+  }
+  assert.deepEqual(reached, [], 'the second server received nothing');
 });
 
 test('accessToken refreshes inside the 60 s window, stores a rotated refresh token, returns reauth on invalid_grant', async (t) => {
