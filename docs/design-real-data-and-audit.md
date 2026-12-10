@@ -54,7 +54,7 @@ Honest cost of Shape A: callers learn `status`, `verify-audit`, `backup`, `--mod
 ## Does not guarantee (this stage)
 
 - Detecting a full chain rewrite or a truncated tail without an anchor recorded outside the DB.
-- Integrity of `contacts`, `notes`, `followups`, or `crm_meta` rows. The hash chain covers audit entries only.
+- Integrity of `contacts`, `notes`, `followups`, or `crm_meta` rows. The hash chain covers audit entries only. (Superseded in part by schema v5: data triggers refuse un-audited writes by the CLI and cooperative clients, and `verify-audit` reconciles `contacts`, `notes`, `followups`, and `tiers` against the audit entries on `real` databases. This still holds for `demo` databases and for `crm_meta`; see the README Limits.)
 - Identity. `actor` stays self-declared.
 - Prevention of tampering by a writer with filesystem access. Anyone who can write the file can drop triggers; dropping a trigger without recreating it marks the file `damaged` so every command except `status` (including `verify-audit`) returns `db_error` (recovery for a real DB is restoring from backup).
 - Isolation between clones. "Inside the repo" means inside the checkout that runs `crm`, so another clone or worktree counts as outside.

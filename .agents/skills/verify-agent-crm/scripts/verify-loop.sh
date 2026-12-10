@@ -412,6 +412,26 @@ try:
     }
     seed_tier_names = {t["id"]: t["name"] for t in seed.get("tiers", [])}
 
+    def direct_edit_around_triggers(db_path: Path, statements: List[Tuple[str, Tuple[Any, ...]]]) -> None:
+        """Fixture edit by a direct client that drops the schema v5 data triggers, edits, and recreates them
+        identically in one transaction (works on every Python; classify still sees the shipped SQL)."""
+        dconn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            dconn.execute("BEGIN IMMEDIATE")
+            saved = dconn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' "
+                "AND tbl_name IN ('contacts', 'notes', 'followups', 'tiers')"
+            ).fetchall()
+            for trig_name, _ in saved:
+                dconn.execute(f"DROP TRIGGER {trig_name}")
+            for sql, params in statements:
+                dconn.execute(sql, params)
+            for _, trig_sql in saved:
+                dconn.execute(trig_sql)
+            dconn.execute("COMMIT")
+        finally:
+            dconn.close()
+
     def expected_contact_output(seed_contact: Dict[str, Any]) -> Dict[str, Any]:
         out = {k: v for k, v in seed_contact.items() if k != "tier_id"}
         out["tier"] = seed_tier_names.get(seed_contact.get("tier_id"))
@@ -1320,7 +1340,7 @@ try:
     st_data = res["data"]
     check(st_data["kind"] == "current", f"expected kind='current', got {st_data}")
     check(st_data["mode"] == "demo", f"expected data.mode='demo', got {st_data}")
-    check(st_data["schema_version"] == 4, f"expected schema_version=4, got {st_data}")
+    check(st_data["schema_version"] == 5, f"expected schema_version=5, got {st_data}")
     check(isinstance(st_data["db_id"], str) and bool(re.fullmatch(r"[0-9a-f]{32}", st_data["db_id"])), f"invalid db_id: {st_data}")
     check(isinstance(st_data["head_hash"], str) and bool(re.fullmatch(r"[0-9a-f]{64}", st_data["head_hash"])), f"invalid head_hash: {st_data}")
     for key, count in expected_seed_counts.items():
@@ -1361,7 +1381,7 @@ try:
             rc_ex == 0 and res_ex.get("ok") is True and res_ex["data"]["kind"] == "current" and res_ex["data"]["expect_mode_ok"] is False,
             f"status should stay exempt for AGENT_CRM_EXPECT_MODE={em_val!r}: {res_ex}",
         )
-    record_step(current_step, current_feature, current_entry, True, "status reported demo schema_version=4 with db_id and head_hash, absent kind without creating file, and EXPECT_MODE exemption")
+    record_step(current_step, current_feature, current_entry, True, "status reported demo schema_version=5 with db_id and head_hash, absent kind without creating file, and EXPECT_MODE exemption")
 
     current_step, current_feature, current_entry = "legacy.refused", "legacy-v1-and-real-guard", "./crm contact list"
     legacy_db = Path(work_dir) / "legacy_v1.db"
@@ -1446,14 +1466,14 @@ try:
         and st_rebuilt.get("mode") == "demo"
         and st_rebuilt["data"]["kind"] == "current"
         and st_rebuilt["data"]["mode"] == "demo"
-        and st_rebuilt["data"]["schema_version"] == 4
+        and st_rebuilt["data"]["schema_version"] == 5
         and isinstance(st_rebuilt["data"]["db_id"], str)
         and bool(re.fullmatch(r"[0-9a-f]{32}", st_rebuilt["data"]["db_id"]))
         and isinstance(st_rebuilt["data"]["head_hash"], str)
         and bool(re.fullmatch(r"[0-9a-f]{64}", st_rebuilt["data"]["head_hash"])),
         f"unexpected status after legacy reset: {st_rebuilt}",
     )
-    record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v4 demo with demo counts, db_id, and head_hash")
+    record_step(current_step, current_feature, current_entry, True, "reset --yes rebuilt legacy v1 DB to schema v5 demo with demo counts, db_id, and head_hash")
 
     current_step, current_feature, current_entry = "meta.insert_or_replace_blocked", "meta-triggers", "sqlite3"
     meta_db = Path(work_dir) / "meta_probe.db"
@@ -1606,12 +1626,29 @@ try:
     rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"], db_env=str(real_db))
     check_error(rc, res, 1, "refused", "reset", current_step)
     check(real_db.read_bytes() == real_bytes, "real-mode DB bytes changed after refused reset")
-    rc_init_real, res_init_real = run_crm(current_step, "init-create-and-idempotent", ["init"], db_env=str(real_db))
+    # The hand-built file is schema v4: every command except status reports that it needs migration.
+    rc_init_v4, res_init_v4 = run_crm(current_step, "init-create-and-idempotent", ["init"], db_env=str(real_db))
+    check_error(rc_init_v4, res_init_v4, 1, "db_error", "init", "plain init on hand-built v4 real DB")
+    check("needs migration" in res_init_v4["error"]["message"], f"v4 real DB lacks a migration hint: {res_init_v4}")
+    check(real_db.read_bytes() == real_bytes, "real-mode v4 DB bytes changed after plain init")
+    real_v5_db = Path(real_ext_dir) / "reset_guard_real" / "crm.db"
+    rc_mk, res_mk = run_crm(current_step, "init-create-and-idempotent", ["init", "--mode", "real"], db_env=str(real_v5_db))
+    check(rc_mk == 0 and res_mk.get("ok") is True, f"real v5 init for reset guard failed: {res_mk}")
+    rc_mk, res_mk = run_crm(
+        current_step, "init-create-and-idempotent",
+        ["contact", "add", "--kind", "person", "--name", "Real Contact", "--actor", "triage-agent"], db_env=str(real_v5_db),
+    )
+    check(rc_mk == 0 and res_mk.get("ok") is True, f"real v5 contact add for reset guard failed: {res_mk}")
+    real_v5_bytes = real_v5_db.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["reset", "--yes", "--actor", "triage-agent"], db_env=str(real_v5_db))
+    check_error(rc, res, 1, "refused", "reset", current_step + " (v5)")
+    check(real_v5_db.read_bytes() == real_v5_bytes, "real-mode v5 DB bytes changed after refused reset")
+    rc_init_real, res_init_real = run_crm(current_step, "init-create-and-idempotent", ["init"], db_env=str(real_v5_db))
     check(
         rc_init_real == 0 and res_init_real.get("ok") is True and res_init_real.get("mode") == "real" and res_init_real["data"]["created"] is False,
         f"plain init did not preserve real mode: {res_init_real}",
     )
-    record_step(current_step, current_feature, current_entry, True, "reset refused hand-built real DB with bytes unchanged and plain init preserved mode='real'")
+    record_step(current_step, current_feature, current_entry, True, "reset refused hand-built v4 and CLI-built v5 real DBs with bytes unchanged; plain init reported the v4 file needs migration and preserved mode='real' on v5")
 
     current_step, current_feature, current_entry = "expect_mode.mismatch", "expect-mode-guard", "./crm contact list"
     rc, res = run_crm(current_step, current_feature, ["contact", "list"], expect_mode_env="real")
@@ -1765,7 +1802,7 @@ try:
         and res.get("ok") is True
         and res.get("command") == "verify-audit"
         and res.get("mode") == "demo"
-        and res["data"] == {
+        and {k: v for k, v in res["data"].items() if k != "reconcile"} == {
             "entries": 0,
             "head_hash": va_gen,
             "redacted": 0,
@@ -1804,7 +1841,7 @@ try:
         and res.get("ok") is True
         and res.get("command") == "verify-audit"
         and res.get("mode") == "demo"
-        and res["data"] == {
+        and {k: v for k, v in res["data"].items() if k != "reconcile"} == {
             "entries": 3,
             "head_hash": va_h3,
             "redacted": 0,
@@ -3372,13 +3409,7 @@ try:
     data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", far_as_of, "--limit", "500"], db_env=str(due_db)))
     check(plain_cid not in {i["contact"]["id"] for i in data["due"]}, f"cleared contact {plain_cid} still listed: {data}")
     dangling_cid = [i["contact"]["id"] for i in data["due"]][0]
-    conn_dangle = sqlite3.connect(str(due_db))
-    try:
-        conn_dangle.execute("PRAGMA foreign_keys = OFF")
-        conn_dangle.execute("UPDATE contacts SET tier_id = 999999 WHERE id = ?", (dangling_cid,))
-        conn_dangle.commit()
-    finally:
-        conn_dangle.close()
+    direct_edit_around_triggers(due_db, [("UPDATE contacts SET tier_id = 999999 WHERE id = ?", (dangling_cid,))])
     data = cadence_ok(*run_crm(current_step, current_feature, ["cadence", "due", "--as-of", far_as_of, "--limit", "500"], db_env=str(due_db)))
     check(dangling_cid not in {i["contact"]["id"] for i in data["due"]}, f"contact {dangling_cid} with a dangling tier_id listed: {data}")
     check(by_contact_id(data["due"]) == by_contact_id(oracle_due(due_db, far_as_of)), f"cadence due after untiering mismatch: {data}")
@@ -3426,15 +3457,16 @@ try:
     ooo_conn = sqlite3.connect(str(ooo_db))
     try:
         ooo_ids = [r[0] for r in ooo_conn.execute("SELECT id FROM notes ORDER BY id")]
-        # Interleave old and new timestamps (even ids get late dates, odd ids early ones, each half
-        # going back in time) so neither ascending nor descending created_at matches id order.
-        ooo_base = parse_ts("2025-01-01T00:00:00Z")
-        for pos, nid in enumerate(ooo_ids):
-            offset_days = (400 - pos) if pos % 2 == 0 else (200 - pos)
-            ooo_conn.execute("UPDATE notes SET created_at = ? WHERE id = ?", (fmt_ts(ooo_base + timedelta(days=offset_days)), nid))
-        ooo_conn.commit()
     finally:
         ooo_conn.close()
+    # Interleave old and new timestamps (even ids get late dates, odd ids early ones, each half
+    # going back in time) so neither ascending nor descending created_at matches id order.
+    ooo_base = parse_ts("2025-01-01T00:00:00Z")
+    ooo_edits: List[Tuple[str, Tuple[Any, ...]]] = []
+    for pos, nid in enumerate(ooo_ids):
+        offset_days = (400 - pos) if pos % 2 == 0 else (200 - pos)
+        ooo_edits.append(("UPDATE notes SET created_at = ? WHERE id = ?", (fmt_ts(ooo_base + timedelta(days=offset_days)), nid)))
+    direct_edit_around_triggers(ooo_db, ooo_edits)
     ooo_expected = oracle_notes(ooo_db)
     by_time = sorted(ooo_expected, key=lambda n: (n["created_at"], n["id"]), reverse=True)
     check(len(ooo_expected) >= 3 and [n["id"] for n in by_time] != [n["id"] for n in ooo_expected], f"fixture must put created_at and id out of order: {ooo_expected}")
@@ -3514,6 +3546,460 @@ try:
     record_step(current_step, current_feature, current_entry, True, f"order by overdue_days desc, cadence_days asc, contact id asc: {[(i['contact']['id'], i['overdue_days'], i['tier']['cadence_days']) for i in expected_order]} and probe id tie {probe_ids}; --limit set truncated")
 
     # Phase 8: Working tree isolation post-check.
+    # Phase 9: schema v5 licence triggers, SQL digests, reconcile, and canonical changes (audit hardening P1).
+    # Every direct-client step uses a bare sqlite3.connect (foreign keys off, default settings), never crm.
+    p1_root = Path(real_ext_dir) / "p1"
+    p1_db = p1_root / "crm.db"
+    p1_ts = "2026-12-10T09:00:00Z"
+    p1_tables = ("contacts", "notes", "followups", "tiers", "audit_entries")
+
+    def p1_snapshot(db_path: Path) -> Dict[str, List[Tuple[Any, ...]]]:
+        sconn = sqlite3.connect(str(db_path))
+        try:
+            return {t: sconn.execute(f"SELECT * FROM {t} ORDER BY id").fetchall() for t in p1_tables}
+        finally:
+            sconn.close()
+
+    def p1_licence(c: sqlite3.Connection, action: str, etype: str, eid: Any, changes: Any, changes_text: Optional[str] = None) -> None:
+        """Append a correctly chained and hashed audit entry from a direct client (a cooperative writer)."""
+        head_id, head_hash = c.execute("SELECT id, hash FROM audit_entries ORDER BY id DESC LIMIT 1").fetchone()
+        text = json.dumps(changes) if changes_text is None else changes_text
+        c_hash = _va_changes_digest(text)
+        row_hash = _va_audit_hash(head_hash, head_id + 1, "direct-client", action, etype, eid, c_hash, p1_ts)
+        c.execute(
+            "INSERT INTO audit_entries (id, actor, action, entity_type, entity_id, changes, created_at, "
+            "changes_hash, prev_hash, hash) VALUES (?, 'direct-client', ?, ?, ?, ?, ?, ?, ?, ?)",
+            (head_id + 1, action, etype, eid, text, p1_ts, c_hash, head_hash, row_hash),
+        )
+
+    def p1_attempt(db_path: Path, fn: Any) -> str:
+        bconn = sqlite3.connect(str(db_path), isolation_level=None)
+        try:
+            check(bconn.execute("PRAGMA foreign_keys").fetchone()[0] == 0, "bare client must run with foreign keys off")
+            bconn.execute("BEGIN IMMEDIATE")
+            try:
+                fn(bconn)
+            except sqlite3.Error as exc:
+                bconn.execute("ROLLBACK")
+                return str(exc) or "refused"
+            bconn.execute("COMMIT")
+            return ""
+        finally:
+            bconn.close()
+
+    def p1_refused(db_path: Path, label: str, fn: Any, expect_msg: Optional[str] = None) -> None:
+        before = p1_snapshot(db_path)
+        err = p1_attempt(db_path, fn)
+        check(err != "", f"{label}: direct write was not refused")
+        if expect_msg is not None:
+            check(expect_msg in err, f"{label}: expected {expect_msg!r}, got {err!r}")
+        check(p1_snapshot(db_path) == before, f"{label}: a refused write changed the tables")
+
+    def p1_allowed(db_path: Path, label: str, fn: Any) -> None:
+        err = p1_attempt(db_path, fn)
+        check(err == "", f"{label}: licensed direct write was refused: {err}")
+
+    def p1_next(c: sqlite3.Connection, table: str) -> int:
+        return c.execute(f"SELECT COALESCE(MAX(id), 0) + 1 FROM {table}").fetchone()[0]
+
+    def p1_contact_changes(cid: Any, name: str) -> Dict[str, Any]:
+        return {"id": cid, "kind": "person", "name": name, "email": None, "created_at": p1_ts, "tier": None}
+
+    def p1_copy(name: str) -> Path:
+        dst = p1_root / name
+        shutil.copy2(p1_db, dst)
+        return dst
+
+    def p1_reconcile_err(rc_val: int, payload: Dict[str, Any], label: str) -> List[Dict[str, Any]]:
+        det = _check_audit_broken(rc_val, payload, "reconcile_mismatch", label)
+        check(isinstance(det.get("problems"), list) and det.get("problem_count") == len(det["problems"]), f"{label}: bad problems: {det}")
+        return det["problems"]
+
+    current_step, current_feature, current_entry = "audit.direct_insert_refused", "audit-licence-triggers", "sqlite3"
+    for argv in (
+        ["init", "--mode", "real"],
+        ["tier", "add", "--name", "key", "--cadence-days", "3"],
+        ["tier", "add", "--name", "weekly", "--cadence-days", "7"],
+        ["contact", "add", "--kind", "person", "--name", "Ada P1", "--email", "ada@example.com"],
+        ["contact", "add", "--kind", "organization", "--name", "Org P1"],
+        ["contact", "tier", "1", "--tier", "key"],
+        ["note", "add", "--contact", "1", "--channel", "call", "--body", "P1 call note"],
+        ["followup", "add", "--contact", "1", "--summary", "P1 follow-up", "--due", "2026-12-11"],
+    ):
+        rc, res = run_crm(current_step, current_feature, argv, db_env=str(p1_db), actor_env="p1-agent")
+        check(rc == 0 and res.get("ok") is True, f"p1 setup {argv} failed: {res}")
+    for table, sql, params in (
+        ("contacts", "INSERT INTO contacts (id, kind, name, created_at) VALUES (3, 'person', 'Ghost', ?)", (p1_ts,)),
+        ("notes", "INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (2, 1, 'note', 'ghost', ?)", (p1_ts,)),
+        ("followups", "INSERT INTO followups (id, contact_id, summary, due_at, status, created_at) VALUES (2, 1, 'g', ?, 'open', ?)", (p1_ts, p1_ts)),
+        ("tiers", "INSERT INTO tiers (id, name, cadence_days) VALUES (3, 'ghost', 5)", ()),
+    ):
+        p1_refused(p1_db, f"unaudited insert into {table}", lambda c, s=sql, p=params: c.execute(s, p), f"{table} insert requires its audit entry")
+
+    def _p1_coop_insert(c: sqlite3.Connection) -> None:
+        cid = p1_next(c, "contacts")
+        p1_licence(c, "contact.add", "contact", cid, p1_contact_changes(cid, "Cooperative P1"))
+        c.execute("INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, 'person', 'Cooperative P1', NULL, ?)", (cid, p1_ts))
+
+    p1_allowed(p1_db, "licensed cooperative insert", _p1_coop_insert)
+    record_step(current_step, current_feature, current_entry, True, "bare FK-off client: unaudited inserts into contacts, notes, followups, tiers refused with tables unchanged; an audit-first licensed insert committed")
+
+    current_step, current_feature, current_entry = "audit.direct_update_refused", "audit-licence-triggers", "sqlite3"
+    for label, sql, msg in (
+        ("contact name", "UPDATE contacts SET name = 'Evil' WHERE id = 1", "contacts update requires its audit entry"),
+        ("contact tier", "UPDATE contacts SET tier_id = 2 WHERE id = 1", "contacts update requires its audit entry"),
+        ("note body", "UPDATE notes SET body = 'Evil' WHERE id = 1", "notes are append-only"),
+        ("followup close", "UPDATE followups SET status = 'closed', closed_at = '2026-12-10T10:00:00Z' WHERE id = 1", "followups update requires its audit entry"),
+        ("followup summary", "UPDATE followups SET summary = 'Evil' WHERE id = 1", "followups update requires its audit entry"),
+        ("tier cadence", "UPDATE tiers SET cadence_days = 1 WHERE id = 1", "tiers update requires its audit entry"),
+    ):
+        p1_refused(p1_db, f"unaudited update of {label}", lambda c, s=sql: c.execute(s), msg)
+
+    def _p1_note_update_with_licence(c: sqlite3.Connection) -> None:
+        p1_licence(c, "note.add", "note", 1, {"id": 1, "contact_id": 1, "channel": "call", "body": "Evil", "created_at": p1_ts})
+        c.execute("UPDATE notes SET body = 'Evil' WHERE id = 1")
+
+    p1_refused(p1_db, "note update even with a note.add entry", _p1_note_update_with_licence, "notes are append-only")
+    record_step(current_step, current_feature, current_entry, True, "bare client: unaudited updates of contact name and tier, note body, followup close and summary, and tier cadence refused; notes UPDATE refused even with an audit entry")
+
+    current_step, current_feature, current_entry = "audit.direct_delete_refused", "audit-licence-triggers", "sqlite3"
+    for table, msg in (
+        ("notes", "notes are append-only"),
+        ("followups", "followups rows are never deleted"),
+        ("contacts", "contacts rows are never deleted"),
+        ("tiers", "tiers rows are never deleted"),
+    ):
+        p1_refused(p1_db, f"DELETE FROM {table}", lambda c, t=table: c.execute(f"DELETE FROM {t}"), msg)
+    record_step(current_step, current_feature, current_entry, True, "bare client: DELETE on notes, followups, contacts, and tiers refused with tables unchanged")
+
+    current_step, current_feature, current_entry = "audit.licence_mismatch_refused", "audit-licence-triggers", "sqlite3"
+
+    def _p1_wrong_body(c: sqlite3.Connection) -> None:
+        nid = p1_next(c, "notes")
+        p1_licence(c, "note.add", "note", nid, {"id": nid, "contact_id": 1, "channel": "call", "body": "audited", "created_at": p1_ts})
+        c.execute("INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (?, 1, 'call', 'other', ?)", (nid, p1_ts))
+
+    def _p1_text_id(c: sqlite3.Connection) -> None:
+        cid = p1_next(c, "contacts")
+        p1_licence(c, "contact.add", "contact", cid, p1_contact_changes(str(cid), "Text Id"))
+        c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Text Id', ?)", (cid, p1_ts))
+
+    def _p1_dupkey(c: sqlite3.Connection) -> None:
+        cid = p1_next(c, "contacts")
+        text = (
+            f'{{"id": {cid}, "kind": "person", "name": "A", "name": "B", "email": null, '
+            f'"created_at": "{p1_ts}", "tier": null}}'
+        )
+        p1_licence(c, "contact.add", "contact", cid, None, changes_text=text)
+        c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'A', ?)", (cid, p1_ts))
+
+    def _p1_nested_extra_key(c: sqlite3.Connection) -> None:
+        p1_licence(c, "contact.tier", "contact", 2, {"tier": {"from": None, "to": "key", "note": "x"}})
+        c.execute("UPDATE contacts SET tier_id = 1 WHERE id = 2")
+
+    def _p1_missing_contact(c: sqlite3.Connection) -> None:
+        nid = p1_next(c, "notes")
+        p1_licence(c, "note.add", "note", nid, {"id": nid, "contact_id": 77, "channel": "note", "body": "x", "created_at": p1_ts})
+        c.execute("INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (?, 77, 'note', 'x', ?)", (nid, p1_ts))
+
+    def _p1_dangling_tier(c: sqlite3.Connection) -> None:
+        p1_licence(c, "contact.tier", "contact", 2, {"tier": {"from": None, "to": None}})
+        c.execute("UPDATE contacts SET tier_id = 999 WHERE id = 2")
+
+    def _p1_two_rows(c: sqlite3.Connection) -> None:
+        p1_licence(c, "contact.tier", "contact", 2, {"tier": {"from": None, "to": "weekly"}})
+        c.execute("UPDATE contacts SET tier_id = 2 WHERE id IN (2, 3)")
+
+    for label, fn in (
+        ("field value differs from the licence", _p1_wrong_body),
+        ("text id in the licence for an integer id", _p1_text_id),
+        ("duplicate-key licence (7 keys, not 6)", _p1_dupkey),
+        ("extra nested key in a contact.tier licence", _p1_nested_extra_key),
+        ("note for a nonexistent contact", _p1_missing_contact),
+        ("tier_id 999 with a to:null licence", _p1_dangling_tier),
+        ("one contact.tier licence for two rows", _p1_two_rows),
+    ):
+        p1_refused(p1_db, label, fn)
+    record_step(current_step, current_feature, current_entry, True, "licences that differ in a field, in JSON type, in key count (top level and nested), that name a missing contact or tier, or cover two rows were refused")
+
+    current_step, current_feature, current_entry = "audit.licence_replay_refused", "audit-licence-triggers", "sqlite3"
+    for days in ("4", "5"):
+        rc, res = run_crm(current_step, current_feature, ["tier", "set", "--name", "key", "--cadence-days", days], db_env=str(p1_db), actor_env="p1-agent")
+        check(rc == 0 and res.get("ok") is True, f"p1 tier set {days} failed: {res}")
+
+    def _p1_replay_tier_set(c: sqlite3.Connection) -> None:  # an earlier licence (3 -> 4) re-appended while key holds 5
+        p1_licence(c, "tier.set", "tier", 1, {"cadence_days": {"from": 3, "to": 4}})
+        c.execute("UPDATE tiers SET cadence_days = 4 WHERE id = 1")
+
+    p1_refused(p1_db, "replayed tier.set licence with a stale from", _p1_replay_tier_set, "tiers update requires its audit entry")
+
+    def _p1_reuse_insert_licence(c: sqlite3.Connection) -> None:  # the newest licence was already used by a CLI write
+        cid = p1_next(c, "contacts")
+        c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Reuse', ?)", (cid, p1_ts))
+
+    rc, res = run_crm(current_step, current_feature, ["contact", "add", "--kind", "person", "--name", "Reuse"], db_env=str(p1_db), actor_env="p1-agent")
+    check(rc == 0 and res.get("ok") is True, f"p1 contact add failed: {res}")
+    p1_refused(p1_db, "second insert under an already-used contact.add licence", _p1_reuse_insert_licence)
+    record_step(current_step, current_feature, current_entry, True, "a replayed tier.set licence whose from no longer matches and a reused contact.add licence were refused")
+
+    current_step, current_feature, current_entry = "audit.dense_id_required", "audit-licence-triggers", "sqlite3"
+
+    def _p1_omit_id_loop(c: sqlite3.Connection) -> None:
+        p1_licence(c, "contact.add", "contact", -1, p1_contact_changes(-1, "Loop"))
+        for _ in range(3):
+            c.execute("INSERT INTO contacts (kind, name, created_at) VALUES ('person', 'Loop', ?)", (p1_ts,))
+
+    def _p1_omit_id_next(c: sqlite3.Connection) -> None:
+        cid = p1_next(c, "contacts")
+        p1_licence(c, "contact.add", "contact", cid, p1_contact_changes(cid, "Omit"))
+        c.execute("INSERT INTO contacts (kind, name, created_at) VALUES ('person', 'Omit', ?)", (p1_ts,))
+
+    def _p1_gap_id(c: sqlite3.Connection) -> None:
+        cid = p1_next(c, "contacts") + 5
+        p1_licence(c, "contact.add", "contact", cid, p1_contact_changes(cid, "Gap"))
+        c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Gap', ?)", (cid, p1_ts))
+
+    def _p1_huge_id(c: sqlite3.Connection) -> None:
+        huge = (1 << 63) - 1
+        p1_licence(c, "contact.add", "contact", huge, p1_contact_changes(huge, "Huge"))
+        c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Huge', ?)", (huge, p1_ts))
+
+    for label, fn in (
+        ("one id -1 licence for three id-less inserts", _p1_omit_id_loop),
+        ("id-less insert under a next-id licence", _p1_omit_id_next),
+        ("licensed id gap max+6", _p1_gap_id),
+        ("licensed id 2^63-1", _p1_huge_id),
+    ):
+        p1_refused(p1_db, label, fn, "contacts insert requires its audit entry")
+    record_step(current_step, current_feature, current_entry, True, "inserts that omit id, skip ids, or use 2^63-1 were refused even with a matching licence")
+
+    current_step, current_feature, current_entry = "audit.licence_replace_refused", "audit-licence-triggers", "sqlite3"
+
+    def _p1_replace_tier_name(c: sqlite3.Connection) -> None:
+        tid = p1_next(c, "tiers")
+        p1_licence(c, "tier.add", "tier", tid, {"id": tid, "name": "key", "cadence_days": 9})
+        c.execute("INSERT OR REPLACE INTO tiers (id, name, cadence_days) VALUES (?, 'key', 9)", (tid,))
+
+    def _p1_replace_contact_pk(c: sqlite3.Connection) -> None:
+        p1_licence(c, "contact.add", "contact", 1, p1_contact_changes(1, "Evil"))
+        c.execute("INSERT OR REPLACE INTO contacts (id, kind, name, created_at) VALUES (1, 'person', 'Evil', ?)", (p1_ts,))
+
+    def _p1_update_or_replace(c: sqlite3.Connection) -> None:
+        c.execute("UPDATE OR REPLACE contacts SET id = 2 WHERE id = 1")
+
+    def _p1_upsert(c: sqlite3.Connection) -> None:
+        cid = p1_next(c, "contacts")
+        p1_licence(c, "contact.add", "contact", cid, p1_contact_changes(cid, "Upsert"))
+        c.execute(
+            "INSERT INTO contacts (id, kind, name, created_at) VALUES (1, 'person', 'Upsert', ?) "
+            "ON CONFLICT(id) DO UPDATE SET name = 'Upsert'",
+            (p1_ts,),
+        )
+
+    for label, fn in (
+        ("INSERT OR REPLACE on UNIQUE tiers.name", _p1_replace_tier_name),
+        ("INSERT OR REPLACE on contacts.id", _p1_replace_contact_pk),
+        ("UPDATE OR REPLACE contacts.id", _p1_update_or_replace),
+        ("ON CONFLICT DO UPDATE upsert", _p1_upsert),
+    ):
+        p1_refused(p1_db, label, fn)
+    record_step(current_step, current_feature, current_entry, True, "INSERT OR REPLACE on tiers.name (UNIQUE) and contacts.id (PK), UPDATE OR REPLACE, and an upsert were refused with all rows kept")
+
+    current_step, current_feature, current_entry = "audit.trigger_sql_damaged", "audit-licence-triggers", "./crm status"
+    for dmg_idx, (label, statements) in enumerate((
+        (
+            "neutered same-name trigger",
+            [
+                "DROP TRIGGER notes_no_update",
+                "CREATE TRIGGER notes_no_update BEFORE UPDATE ON notes WHEN 0 BEGIN SELECT RAISE(ABORT, 'notes are append-only'); END",
+            ],
+        ),
+        (
+            "audit_head view ordered ascending",
+            [
+                "DROP VIEW audit_head",
+                "CREATE VIEW audit_head AS SELECT id, action, entity_type, entity_id, changes FROM audit_entries ORDER BY id ASC LIMIT 1",
+            ],
+        ),
+        ("rebuilt notes table without its channel CHECK", None),
+    )):
+        dmg_db = p1_copy(f"damaged-{dmg_idx}.db")
+        dconn = sqlite3.connect(str(dmg_db), isolation_level=None)
+        try:
+            if statements is None:
+                note_triggers = [r[0] for r in dconn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'notes'")]
+                statements = [
+                    "CREATE TABLE notes_new (id INTEGER PRIMARY KEY, contact_id INTEGER NOT NULL REFERENCES contacts(id), "
+                    "channel TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL)",
+                    "INSERT INTO notes_new SELECT * FROM notes",
+                    "DROP TABLE notes",
+                    "ALTER TABLE notes_new RENAME TO notes",
+                    *note_triggers,
+                ]
+            dconn.execute("BEGIN IMMEDIATE")
+            for stmt in statements:
+                dconn.execute(stmt)
+            dconn.execute("COMMIT")
+        finally:
+            dconn.close()
+        rc, st_dmg = run_crm(current_step, current_feature, ["status"], db_env=str(dmg_db))
+        check(rc == 0 and st_dmg.get("ok") is True and st_dmg["data"]["kind"] == "damaged", f"{label}: expected kind damaged, got {st_dmg}")
+        rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(dmg_db))
+        check_error(rc, res, 1, "db_error", "verify-audit", f"{label}: verify-audit")
+    record_step(current_step, current_feature, current_entry, True, "a neutered same-name trigger, a changed audit_head view, and a rebuilt notes table with the same columns but no CHECK each made the DB damaged (status) and verify-audit db_error")
+
+    current_step, current_feature, current_entry = "audit.audited_write_one_row", "audit-licence-triggers", "crm module"
+    import importlib.machinery
+    import importlib.util
+    aw_loader = importlib.machinery.SourceFileLoader("crm_under_test", os.path.join(work_dir, "crm"))
+    aw_spec = importlib.util.spec_from_loader("crm_under_test", aw_loader)
+    check(aw_spec is not None, "could not load crm as a module")
+    crm_mod = importlib.util.module_from_spec(aw_spec)
+    sys.modules["crm_under_test"] = crm_mod  # dataclasses resolve annotations through sys.modules
+    aw_loader.exec_module(crm_mod)
+    aw_db = p1_copy("audited-write.db")
+    aw_conn = crm_mod.connect_sqlite(str(aw_db))
+    try:
+        aw_conn.execute("BEGIN IMMEDIATE")
+        aw_err: Optional[str] = None
+        try:
+            crm_mod.audited_write(
+                aw_conn, "p1-agent",
+                crm_mod.AuditDraft("tier.set", "tier", 99, {"cadence_days": {"from": 1, "to": 2}}, p1_ts),
+                crm_mod.DataStatement("UPDATE tiers SET cadence_days = 2 WHERE id = 99", ()),
+            )
+        except crm_mod.CrmError as exc:
+            aw_err = exc.code
+        aw_conn.execute("ROLLBACK")
+    finally:
+        aw_conn.close()
+    check(aw_err == "db_error", f"audited_write must fail when its statement changes 0 rows, got {aw_err!r}")
+    check(p1_snapshot(aw_db) == p1_snapshot(p1_db), "a failed audited_write left changes behind")
+    record_step(current_step, current_feature, current_entry, True, "audited_write raised db_error when its data statement changed 0 rows and the transaction rolled back")
+
+    current_step, current_feature, current_entry = "audit.reconcile_clean", "audit-reconcile", "./crm verify-audit"
+    p1_counts = {t: len(rows) for t, rows in p1_snapshot(p1_db).items()}
+    p1_rows = sum(p1_counts[t] for t in ("contacts", "notes", "followups", "tiers"))
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(p1_db))
+    check(rc == 0 and res.get("ok") is True and res.get("mode") == "real", f"real verify-audit failed: {res}")
+    check(
+        res["data"]["reconcile"] == {"status": "ok", "checked": p1_rows, "unverifiable": 0, "problems": []},
+        f"expected reconcile ok over {p1_rows} rows: {res['data']}",
+    )
+    p1_anchor = p1_root / "p1.anchor"
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(p1_anchor), "--anchor-new"], db_env=str(p1_db))
+    check(rc == 0 and res["data"]["reconcile"]["status"] == "ok" and p1_anchor.exists(), f"anchored real verify-audit failed: {res}")
+    tomb_db = p1_copy("tombstone.db")
+    _tamper_audit_db(
+        tomb_db, ("audit_entries_no_update",),
+        lambda c: c.execute(
+            "UPDATE audit_entries SET changes = '{\"redacted\":true}' WHERE id = "
+            "(SELECT MIN(id) FROM audit_entries WHERE action = 'contact.add')"
+        ),
+    )
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(tomb_db))
+    check(rc == 0 and res.get("ok") is True and res["data"]["redacted"] == 1, f"tombstoned real verify-audit failed: {res}")
+    check(
+        res["data"]["reconcile"] == {"status": "ok", "checked": p1_rows - 1, "unverifiable": 1, "problems": []},
+        f"a tombstoned contact.add must count as unverifiable, not as a match: {res['data']}",
+    )
+    record_step(current_step, current_feature, current_entry, True, f"real verify-audit reconciled {p1_rows} rows (CLI and cooperative audited writes) with no problems, with and without an anchor file; a tombstoned entry counted as unverifiable")
+
+    current_step, current_feature, current_entry = "audit.reconcile_unaudited", "audit-reconcile", "./crm verify-audit"
+    un_db = p1_copy("unaudited.db")
+    ghost_id = p1_counts["contacts"] + 1
+    direct_edit_around_triggers(un_db, [("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'Ghost', ?)", (ghost_id, p1_ts))])
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(un_db))
+    problems = p1_reconcile_err(rc, res, "reconcile_unaudited")
+    check(problems == [{"table": "contacts", "id": ghost_id, "kind": "unaudited_row"}], f"unexpected problems: {problems}")
+    un_anchor = p1_root / "unaudited.anchor"
+    shutil.copy2(p1_anchor, un_anchor)
+    un_anchor_bytes = un_anchor.read_bytes()
+    rc, res = run_crm(current_step, current_feature, ["verify-audit", "--anchor-file", str(un_anchor)], db_env=str(un_db))
+    p1_reconcile_err(rc, res, "reconcile_unaudited anchored")
+    check(un_anchor.read_bytes() == un_anchor_bytes, "a reconcile mismatch must not append an anchor line")
+    record_step(current_step, current_feature, current_entry, True, f"a row inserted with triggers dropped and recreated failed verify-audit with reconcile_mismatch (contacts {ghost_id} unaudited_row) and appended no anchor line")
+
+    current_step, current_feature, current_entry = "audit.reconcile_modified", "audit-reconcile", "./crm verify-audit"
+    mod_db = p1_copy("modified.db")
+    direct_edit_around_triggers(mod_db, [
+        ("UPDATE notes SET body = 'rewritten' WHERE id = 1", ()),
+        ("UPDATE contacts SET created_at = CAST(created_at AS BLOB) WHERE id = 2", ()),
+    ])
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(mod_db))
+    problems = p1_reconcile_err(rc, res, "reconcile_modified")
+    check(
+        problems == [
+            {"table": "contacts", "id": 2, "kind": "fields_differ"},
+            {"table": "notes", "id": 1, "kind": "fields_differ"},
+        ],
+        f"unexpected problems: {problems}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "an edited note body and a same-text BLOB created_at failed verify-audit with reconcile_mismatch fields_differ")
+
+    current_step, current_feature, current_entry = "audit.trigger_off_gap", "audit-reconcile", "sqlite3"
+    gap_db = p1_copy("trigger-off.db")
+    gap_cli = shutil.which("sqlite3")
+    gap_how: Optional[str] = None
+    if gap_cli is not None:
+        transcript_lines.append(f"$ {gap_cli} {gap_db} 'UPDATE notes ...'  # plain client, triggers on")
+        plain = subprocess.run([gap_cli, str(gap_db), "UPDATE notes SET body = 'silently changed' WHERE id = 1;"], capture_output=True, text=True, timeout=30)
+        check(plain.returncode != 0 and "notes are append-only" in plain.stderr, f"plain sqlite3 update was not refused: {plain}")
+        gap_argv = [gap_cli, str(gap_db), ".dbconfig enable_trigger off", "UPDATE notes SET body = 'silently changed' WHERE id = 1;", "DELETE FROM followups;"]
+        transcript_lines.append("$ " + shlex.join(gap_argv))
+        gap = subprocess.run(gap_argv, capture_output=True, text=True, timeout=30)
+        transcript_lines.append(f"exit_code={gap.returncode}")
+        check(gap.returncode == 0, f"sqlite3 with enable_trigger off failed: {gap}")
+        gap_how = f"{gap_cli} .dbconfig enable_trigger off"
+    elif hasattr(sqlite3.Connection, "setconfig"):
+        gconn = sqlite3.connect(str(gap_db), isolation_level=None)
+        try:
+            gconn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)  # type: ignore[attr-defined]
+            gconn.execute("UPDATE notes SET body = 'silently changed' WHERE id = 1")
+            gconn.execute("DELETE FROM followups")
+        finally:
+            gconn.close()
+        gap_how = "Python Connection.setconfig(SQLITE_DBCONFIG_ENABLE_TRIGGER, False)"
+    if gap_how is None:
+        record_step(current_step, current_feature, current_entry, True, "no sqlite3 CLI and no Connection.setconfig on this host", skipped=True)
+    else:
+        rc, st_gap = run_crm(current_step, current_feature, ["status"], db_env=str(gap_db))
+        check(rc == 0 and st_gap["data"]["kind"] == "current", f"the trigger-off edit must leave the schema current: {st_gap}")
+        rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(gap_db))
+        problems = p1_reconcile_err(rc, res, "trigger_off_gap")
+        check(
+            problems == [
+                {"table": "notes", "id": 1, "kind": "fields_differ"},
+                {"table": "followups", "id": 1, "kind": "audited_but_missing"},
+            ],
+            f"unexpected problems: {problems}",
+        )
+        record_step(current_step, current_feature, current_entry, True, f"triggers switched off per connection ({gap_how}) let a note edit and a followups DELETE through with the schema still current; verify-audit failed with reconcile_mismatch")
+
+    current_step, current_feature, current_entry = "audit.reconcile_demo_skipped", "audit-reconcile", "./crm verify-audit"
+    rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(va_base_db))
+    check(rc == 0 and res.get("ok") is True and res.get("mode") == "demo", f"demo verify-audit failed: {res}")
+    check(
+        res["data"]["reconcile"] == {"status": "skipped", "checked": 0, "unverifiable": 0, "problems": []},
+        f"demo DBs (seed rows without audit entries) must report reconcile skipped: {res['data']}",
+    )
+    record_step(current_step, current_feature, current_entry, True, "demo verify-audit with seed rows and CLI writes reported reconcile status skipped")
+
+    current_step, current_feature, current_entry = "audit.noncanonical_changes", "audit-verify-chain", "./crm verify-audit"
+    for label, text in (
+        ("compact separators", '{"contacts":4}'),
+        ("duplicate key", '{"contacts": 4, "contacts": 4}'),
+    ):
+        nc_db = Path(work_dir) / f"noncanonical-{len(text)}.db"
+        shutil.copy2(va_base_db, nc_db)
+        nc_entries = p1_snapshot(nc_db)["audit_entries"]
+        nc_err = p1_attempt(nc_db, lambda c, t=text: p1_licence(c, "reset", "database", None, None, changes_text=t))
+        check(nc_err == "", f"{label}: appending a hashed entry failed: {nc_err}")
+        rc, res = run_crm(current_step, current_feature, ["verify-audit"], db_env=str(nc_db))
+        det = _check_audit_broken(rc, res, "noncanonical_changes", f"noncanonical {label}")
+        check(det["first_bad_id"] == len(nc_entries) + 1 and det["bad_count"] == 1, f"{label}: unexpected details {det}")
+    record_step(current_step, current_feature, current_entry, True, "correctly hashed entries whose changes are not canonical json.dumps (compact separators, duplicate key) failed verify-audit with noncanonical_changes")
+
     current_step, current_feature, current_entry = "isolation.working_tree", "init-create-and-idempotent", "stat"
     source_db_after = stat_file(source_db)
     check(

@@ -38,6 +38,76 @@ def skip_perf_on_ci(fn):
     return unittest.skipIf(bool(os.environ.get("CI")), PERF_CI_SKIP_REASON)(fn)
 
 
+DATA_TRIGGER_TABLES = ("contacts", "notes", "followups", "tiers")
+
+
+class around_data_triggers:
+    """Fixture connection for direct edits that bypass the schema v5 data triggers.
+
+    Drops the triggers on contacts/notes/followups/tiers, yields a plain sqlite3 connection inside one
+    transaction, then recreates the triggers with their exact SQL and commits, so the file still
+    classifies as `current`. Works on every Python (Connection.setconfig needs 3.12+).
+    """
+
+    def __init__(self, db_path: str) -> None:
+        self.db_path = db_path
+        self.conn: sqlite3.Connection | None = None
+        self.saved: list = []
+
+    def __enter__(self) -> sqlite3.Connection:
+        self.conn = sqlite3.connect(self.db_path, isolation_level=None)
+        self.conn.execute("BEGIN IMMEDIATE")
+        marks = ", ".join("?" for _ in DATA_TRIGGER_TABLES)
+        self.saved = self.conn.execute(
+            f"SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN ({marks})",
+            DATA_TRIGGER_TABLES,
+        ).fetchall()
+        for name, _ in self.saved:
+            self.conn.execute(f"DROP TRIGGER {name}")
+        return self.conn
+
+    def __exit__(self, exc_type, exc, tb) -> None:
+        assert self.conn is not None
+        try:
+            if exc_type is None:
+                for _, sql in self.saved:
+                    self.conn.execute(sql)
+                self.conn.execute("COMMIT")
+            else:
+                self.conn.execute("ROLLBACK")
+        finally:
+            self.conn.close()
+
+
+def audited_contact_add(crm_mod, conn, name, email, ts, actor="writer") -> dict:
+    """Schema v5 fixture write: dense id plus its audit licence, via crm's audited_write (caller owns the transaction)."""
+    cid = crm_mod.next_id(conn, "contacts")
+    contact = {"id": cid, "kind": "person", "name": name, "email": email, "created_at": ts, "tier": None}
+    crm_mod.audited_write(
+        conn, actor,
+        crm_mod.AuditDraft("contact.add", "contact", cid, contact, ts),
+        crm_mod.DataStatement(
+            "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, ?, ?, ?, ?)",
+            (cid, "person", name, email, ts),
+        ),
+    )
+    return contact
+
+
+def audited_note_add(crm_mod, conn, contact_id, channel, body, ts, actor="writer") -> dict:
+    nid = crm_mod.next_id(conn, "notes")
+    note = {"id": nid, "contact_id": contact_id, "channel": channel, "body": body, "created_at": ts}
+    crm_mod.audited_write(
+        conn, actor,
+        crm_mod.AuditDraft("note.add", "note", nid, note, ts),
+        crm_mod.DataStatement(
+            "INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (nid, contact_id, channel, body, ts),
+        ),
+    )
+    return note
+
+
 class CrmCliTest(unittest.TestCase):
     def setUp(self) -> None:
         self.tmpdir = tempfile.TemporaryDirectory()
@@ -860,6 +930,9 @@ class CrmCliTest(unittest.TestCase):
             "conn.execute('PRAGMA cache_size = 10')\n"
             "conn.execute('PRAGMA cache_spill = 10')\n"
             "conn.execute('BEGIN IMMEDIATE')\n"
+            # Uncommitted and rolled back by recovery: drop the v5 data triggers inside the same transaction.
+            "for (name,) in conn.execute(\"SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'contacts'\").fetchall():\n"
+            "    conn.execute(f'DROP TRIGGER {name}')\n"
             "for i in range(1, 200):\n"
             "    conn.execute("
             "        'INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)',"
@@ -1139,11 +1212,14 @@ class CrmCliTest(unittest.TestCase):
         conn = crm_mod.connect_sqlite(db_path)
         try:
             conn.execute("BEGIN IMMEDIATE")
-            crm_mod.create_schema(conn, mode, db_id)
-            conn.execute(
-                "INSERT INTO contacts (id, kind, name, email, created_at) "
-                "VALUES (1, 'person', 'Real Person', 'real@example.com', '2026-01-01T00:00:00Z')"
-            )
+            # The fixture row loads like seed rows: before the schema v5 data triggers exist.
+            crm_mod.create_schema(conn, mode, db_id, seed={
+                "contacts": [{
+                    "id": 1, "kind": "person", "name": "Real Person", "email": "real@example.com",
+                    "created_at": "2026-01-01T00:00:00Z",
+                }],
+                "notes": [], "followups": [], "tiers": [],
+            })
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -1193,7 +1269,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(res["mode"], "demo")
         self.assertEqual(res["data"]["kind"], "current")
         self.assertEqual(res["data"]["mode"], "demo")
-        self.assertEqual(res["data"]["schema_version"], 4)
+        self.assertEqual(res["data"]["schema_version"], 5)
         self.assertIsInstance(res["data"]["db_id"], str)
         self.assertRegex(res["data"]["db_id"], r"^[0-9a-f]{32}$")
         self.assertEqual(res["data"]["head_hash"], crm_mod.genesis_hash(res["data"]["db_id"], "demo"))
@@ -1336,7 +1412,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
         self.assertEqual(st_after["data"]["mode"], "demo")
-        self.assertEqual(st_after["data"]["schema_version"], 4)
+        self.assertEqual(st_after["data"]["schema_version"], 5)
         self.assertTrue(st_after["data"]["db_id"])
         self.assertRegex(st_after["data"]["head_hash"], r"^[0-9a-f]{64}$")
 
@@ -1400,7 +1476,7 @@ class CrmCliTest(unittest.TestCase):
                 orig_row,
             )
             # schema_version update is permitted for future migrations.
-            conn.execute("UPDATE crm_meta SET schema_version = 5")
+            conn.execute("UPDATE crm_meta SET schema_version = 6")
             conn.commit()
         finally:
             conn.close()
@@ -1556,7 +1632,7 @@ class CrmCliTest(unittest.TestCase):
             "CREATE TRIGGER crm_meta_no_delete BEFORE DELETE ON crm_meta BEGIN SELECT RAISE(ABORT, 'x'); END"
         )
         conn.execute(
-            f"INSERT INTO crm_meta VALUES (1, 4, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z', '{'0' * 64}')"
+            f"INSERT INTO crm_meta VALUES (1, 5, 'staging', '{'b' * 32}', '2026-01-01T00:00:00Z', '{'0' * 64}')"
         )
         conn.commit()
         conn.close()
@@ -1660,7 +1736,7 @@ class CrmCliTest(unittest.TestCase):
         crm_mod = self._load_crm_module()
         drops_observed: list[int] = []
 
-        def fail_after_drops(conn, mode, db_id):
+        def fail_after_drops(conn, mode, db_id, seed=None):
             remaining = conn.execute(
                 "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND substr(name,1,7) <> 'sqlite_'"
             ).fetchone()[0]
@@ -1679,7 +1755,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
         self.assertEqual(st_after["data"]["mode"], "demo")
-        self.assertEqual(st_after["data"]["schema_version"], 4)
+        self.assertEqual(st_after["data"]["schema_version"], 5)
         self.assertEqual(st_after["data"]["db_id"], orig_db_id)
         self.assertEqual(st_after["data"]["contacts"], orig_contacts)
 
@@ -1701,6 +1777,7 @@ class CrmCliTest(unittest.TestCase):
                     "audit_entries_no_update",
                     "audit_entries_no_delete",
                     "audit_entries_append_only",
+                    *crm_mod.DATA_TRIGGER_NAMES,
                 },
             )
             with self.assertRaises(sqlite3.IntegrityError):
@@ -1750,7 +1827,7 @@ class CrmCliTest(unittest.TestCase):
         code, st_after, _ = self.run_crm("status", db_path=demo_v2)
         self.assertEqual(code, 0)
         self.assertEqual(st_after["data"]["kind"], "current")
-        self.assertEqual(st_after["data"]["schema_version"], 4)
+        self.assertEqual(st_after["data"]["schema_version"], 5)
         self.assertNotEqual(st_after["data"]["db_id"], "d" * 32)
         self.assertRegex(st_after["data"]["head_hash"], r"^[0-9a-f]{64}$")
 
@@ -2105,10 +2182,13 @@ class CrmCliTest(unittest.TestCase):
         finally:
             conn.close()
 
-        self.assertTrue(res.ok)
+        # Every hash link holds; the entries whose stored text is not canonical JSON break as
+        # noncanonical_changes (schema v5), with no crash.
+        self.assertFalse(res.ok)
         self.assertEqual(res.entries, 7)
         self.assertEqual(res.head_hash, h7)
-        self.assertEqual(res.bad_count, 0)
+        self.assertEqual(res.bad_ids, (2, 3, 4, 6, 7))
+        self.assertEqual({b.reason for b in res.breaks}, {"noncanonical_changes"})
 
         # CLI audit emits strict JSON: NaN, 1e999, [-1e999], and >4300-digit ints are undecodable=true.
         proc = subprocess.run(
@@ -2484,7 +2564,7 @@ class CrmCliTest(unittest.TestCase):
             for i in range(500):
                 t0 = time.perf_counter()
                 conn.execute("BEGIN IMMEDIATE")
-                crm_mod.append_audit(
+                crm_mod._append_audit(
                     conn,
                     "perf-agent",
                     "contact.add",
@@ -2566,6 +2646,7 @@ class CrmCliTest(unittest.TestCase):
                 "bad_count": 0,
                 "bad_ids": [],
                 "first_bad_id": None,
+                "reconcile": {"status": "skipped", "checked": 0, "unverifiable": 0, "problems": []},
             },
         )
 
@@ -2601,6 +2682,7 @@ class CrmCliTest(unittest.TestCase):
                 "first_bad_id": None,
                 "known_bad": 0,
                 "new_bad_ids": [],
+                "reconcile": {"status": "skipped", "checked": 0, "unverifiable": 0, "problems": []},
             },
         )
         self.assertEqual(anchor.read_text(encoding="utf-8"), f"{db_id}:0:{gen}:0:0\n")
@@ -3636,7 +3718,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(st["mode"], "real")
         self.assertEqual(st["data"]["kind"], "current")
         self.assertEqual(st["data"]["mode"], "real")
-        self.assertEqual(st["data"]["schema_version"], 4)
+        self.assertEqual(st["data"]["schema_version"], 5)
         self.assertTrue(st["data"]["path_ok"])
         self.assertTrue(st["data"]["expect_mode_ok"])
         self.assertEqual(st["data"]["contacts"], 0)
@@ -4409,8 +4491,7 @@ class CrmCliTest(unittest.TestCase):
                 other = real_connect(path)
                 try:
                     other.execute("BEGIN IMMEDIATE")
-                    crm_mod.create_schema(other, "demo", "1" * 32)
-                    crm_mod.insert_seed_rows(other, seed)
+                    crm_mod.create_schema(other, "demo", "1" * 32, seed=seed)
                     other.execute("COMMIT")
                 finally:
                     other.close()
@@ -4826,6 +4907,7 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(Path(self.db_path).read_bytes(), src_bytes)
 
     def test_r5_backup_same_dir_refusal_behavior(self) -> None:
+        crm_mod = self._load_crm_module()
         base = Path(self.tmpdir.name)
 
         # (a) Same-dir --out including -journal, -wal, -shm, case variant, NFD variant, and parent symlink ->
@@ -4923,10 +5005,7 @@ class CrmCliTest(unittest.TestCase):
         try:
             self.assertEqual(wconn.execute("PRAGMA journal_mode=DELETE").fetchone()[0].lower(), "delete")
             wconn.execute("BEGIN IMMEDIATE")
-            wconn.execute(
-                "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-                ("person", "Active Journal Writer", None, "2026-12-08T00:00:00Z"),
-            )
+            audited_contact_add(crm_mod, wconn, "Active Journal Writer", None, "2026-12-08T00:00:00Z")
             self.assertTrue(live_journal.exists(), "expected SQLite rollback journal during open transaction")
             st_before = os.stat(live_journal)
             self.assertGreater(st_before.st_size, 0)
@@ -5325,15 +5404,7 @@ class CrmCliTest(unittest.TestCase):
             wconn = real_connect(self.db_path)
             try:
                 wconn.execute("BEGIN IMMEDIATE")
-                cur = wconn.execute(
-                    "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-                    ("person", "Post-Backup Contact", None, "2026-12-08T00:00:00Z"),
-                )
-                contact = {
-                    "id": int(cur.lastrowid), "kind": "person",
-                    "name": "Post-Backup Contact", "email": None, "created_at": "2026-12-08T00:00:00Z",
-                }
-                crm_mod.append_audit(wconn, "writer", "contact.add", "contact", contact["id"], contact, "2026-12-08T00:00:00Z")
+                audited_contact_add(crm_mod, wconn, "Post-Backup Contact", None, "2026-12-08T00:00:00Z", "writer")
                 wconn.execute("COMMIT")
             finally:
                 wconn.close()
@@ -5517,13 +5588,7 @@ class CrmCliTest(unittest.TestCase):
             self.assertEqual(setup_conn.execute("PRAGMA journal_mode").fetchone()[0].lower(), "delete")
             setup_conn.execute("BEGIN IMMEDIATE")
             for i in range(1, 301):
-                cur = setup_conn.execute(
-                    "INSERT INTO notes (contact_id, channel, body, created_at) VALUES (?, ?, ?, ?)",
-                    (1, "note", f"{i:04d}-{payload}", ts),
-                )
-                nid = int(cur.lastrowid)
-                note = {"id": nid, "contact_id": 1, "channel": "note", "body": f"{i:04d}-{payload}", "created_at": ts}
-                crm_mod.append_audit(setup_conn, "bulk-seed", "note.add", "note", nid, note, ts)
+                audited_note_add(crm_mod, setup_conn, 1, "note", f"{i:04d}-{payload}", ts, "bulk-seed")
             setup_conn.execute("COMMIT")
             page_count = int(setup_conn.execute("PRAGMA page_count").fetchone()[0])
             self.assertGreater(page_count, 512, f"expected DB > 512 pages, got {page_count}")
@@ -5543,15 +5608,7 @@ class CrmCliTest(unittest.TestCase):
                         wconn.execute("BEGIN IMMEDIATE")
                         wts = crm_mod.now_utc()
                         idx = writes[0] + 1
-                        cur = wconn.execute(
-                            "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-                            ("person", f"Tight {idx}", None, wts),
-                        )
-                        contact = {
-                            "id": int(cur.lastrowid), "kind": "person",
-                            "name": f"Tight {idx}", "email": None, "created_at": wts,
-                        }
-                        crm_mod.append_audit(wconn, "tight-writer", "contact.add", "contact", contact["id"], contact, wts)
+                        audited_contact_add(crm_mod, wconn, f"Tight {idx}", None, wts, "tight-writer")
                         wconn.execute("COMMIT")
                         writes[0] += 1
                     except Exception as exc:
@@ -5629,15 +5686,7 @@ class CrmCliTest(unittest.TestCase):
                         wconn.execute("BEGIN IMMEDIATE")
                         ts = crm_mod.now_utc()
                         idx = writes[0] + 1
-                        cur = wconn.execute(
-                            "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-                            ("person", f"Concurrent {idx}", None, ts),
-                        )
-                        contact = {
-                            "id": int(cur.lastrowid), "kind": "person",
-                            "name": f"Concurrent {idx}", "email": None, "created_at": ts,
-                        }
-                        crm_mod.append_audit(wconn, "p4-writer", "contact.add", "contact", contact["id"], contact, ts)
+                        audited_contact_add(crm_mod, wconn, f"Concurrent {idx}", None, ts, "p4-writer")
                         wconn.execute("COMMIT")
                         writes[0] += 1
                         time.sleep(0.002)
@@ -5729,13 +5778,7 @@ class CrmCliTest(unittest.TestCase):
             for i in range(1, 10001):
                 name = f"Contact {i}"
                 email = f"c{i}@example.com"
-                cur = conn.execute(
-                    "INSERT INTO contacts (kind, name, email, created_at) VALUES (?, ?, ?, ?)",
-                    ("person", name, email, ts),
-                )
-                cid = int(cur.lastrowid)
-                contact = {"id": cid, "kind": "person", "name": name, "email": email, "created_at": ts}
-                crm_mod.append_audit(conn, "perf-seed", "contact.add", "contact", cid, contact, ts)
+                audited_contact_add(crm_mod, conn, name, email, ts, "perf-seed")
             conn.execute("COMMIT")
         finally:
             conn.close()
@@ -5786,7 +5829,7 @@ class CrmCliTest(unittest.TestCase):
                 stmt = stmt.replace(old, "        created_at TEXT NOT NULL\n")
             if stmt.startswith("CREATE TABLE audit_entries"):
                 for old, new in (
-                    (",\n            'tier.add', 'tier.set', 'contact.tier'", ""),
+                    (", 'tier.add', 'tier.set', 'contact.tier', 'migrate'", ""),
                     (", 'database', 'tier')", ", 'database')"),
                 ):
                     self.assertIn(old, stmt)
@@ -5812,8 +5855,16 @@ class CrmCliTest(unittest.TestCase):
 
     def test_v4_manifest_and_v3_files_classify_as_older(self) -> None:
         crm_mod = self._load_crm_module()
-        self.assertEqual(crm_mod.SCHEMA_VERSION, 4)
+        self.assertEqual(crm_mod.SCHEMA_VERSION, 5)
         self.assertEqual(crm_mod.SCHEMA_MANIFESTS[4], crm_mod.SCHEMA_MANIFESTS[3] | {("table", "tiers")})
+        self.assertEqual(
+            crm_mod.SCHEMA_MANIFESTS[5],
+            crm_mod.SCHEMA_MANIFESTS[4]
+            | {("view", "audit_head")}
+            | {("trigger", name) for name in crm_mod.DATA_TRIGGER_NAMES},
+        )
+        self.assertEqual(len(crm_mod.DATA_TRIGGER_NAMES), 12)
+        self.assertEqual(crm_mod.SCHEMA_TABLE_COLUMNS[5], crm_mod.SCHEMA_TABLE_COLUMNS[4])
         self.assertNotIn(("table", "tiers"), crm_mod.SCHEMA_MANIFESTS[3])
         v4_cols = crm_mod.SCHEMA_TABLE_COLUMNS[4]
         self.assertEqual(v4_cols["tiers"], frozenset({"id", "name", "cadence_days"}))
@@ -5842,7 +5893,30 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(code, 0, res)
         self.assertEqual(res["data"]["tiers"], len(seed["tiers"]))
         code, st, _ = self.run_crm("status", db_path=demo_v3)
-        self.assertEqual((st["data"]["kind"], st["data"]["schema_version"]), ("current", 4))
+        self.assertEqual((st["data"]["kind"], st["data"]["schema_version"]), ("current", 5))
+
+        # Older real v4 (v5 minus view and data triggers): needs `crm migrate`, never resettable.
+        real_v4 = os.path.join(self.tmpdir.name, "older_real_v4.db")
+        conn = crm_mod.connect_sqlite(real_v4)
+        conn.execute("BEGIN IMMEDIATE")
+        crm_mod.create_schema(conn, "real", "e" * 32)
+        conn.execute("DROP VIEW audit_head")
+        for name in crm_mod.DATA_TRIGGER_NAMES:
+            conn.execute(f"DROP TRIGGER {name}")
+        conn.execute("UPDATE crm_meta SET schema_version = 4")
+        conn.execute("COMMIT")
+        conn.close()
+        before = Path(real_v4).read_bytes()
+        code, st, _ = self.run_crm("status", db_path=real_v4)
+        self.assertEqual((st["data"]["kind"], st["data"]["mode"], st["data"]["schema_version"]), ("older", "real", 4))
+        for argv in (("contact", "list"), ("verify-audit",), ("init",)):
+            code, err, _ = self.run_crm(*argv, db_path=real_v4)
+            self.assertEqual((code, err["error"]["code"]), (1, "db_error"), f"argv={argv}: {err}")
+            self.assertIn("needs migration", err["error"]["message"])
+            self.assertIn("crm migrate", err["error"]["message"])
+        code, err, _ = self.run_crm("reset", "--yes", "--actor", "ops", db_path=real_v4)
+        self.assertEqual((code, err["error"]["code"]), (1, "refused"))
+        self.assertEqual(Path(real_v4).read_bytes(), before)
 
         # Older real v3: needs migration, never resettable, bytes unchanged.
         real_v3 = os.path.join(self.tmpdir.name, "older_real_v3.db")
@@ -5869,8 +5943,15 @@ class CrmCliTest(unittest.TestCase):
 
     def test_tier_check_constraints_are_typed(self) -> None:
         self.init_db()
-        conn = sqlite3.connect(self.db_path)
+        # The table CHECKs are the subject here, so drop the v5 data triggers inside a transaction
+        # that is rolled back at the end (the triggers would refuse these writes first).
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
         try:
+            conn.execute("BEGIN IMMEDIATE")
+            for (trigger,) in conn.execute(
+                "SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'tiers'"
+            ).fetchall():
+                conn.execute(f"DROP TRIGGER {trigger}")
             for name, days, label in (
                 ("t-zero", 0, "cadence 0"),
                 ("t-367", 367, "cadence 367"),
@@ -5893,7 +5974,7 @@ class CrmCliTest(unittest.TestCase):
                 conn.execute("UPDATE tiers SET cadence_days = -1 WHERE name = 'key'")
             conn.execute("INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", ("x" * 40, 366))
             conn.execute("INSERT INTO tiers (name, cadence_days) VALUES (?, ?)", ("a-1", 1))
-            conn.rollback()
+            conn.execute("ROLLBACK")
         finally:
             conn.close()
 
@@ -6072,13 +6153,10 @@ class CrmCliTest(unittest.TestCase):
         self.assertEqual(va["data"]["entries"], audit_count())
 
         # A dangling tier_id (only possible through a direct SQLite edit with foreign keys off) reads as null.
-        conn = sqlite3.connect(self.db_path)
-        try:
-            conn.execute("PRAGMA foreign_keys = OFF")
-            conn.execute("UPDATE contacts SET tier_id = 99 WHERE id = 4")
-            conn.commit()
-        finally:
-            conn.close()
+        self._sql([
+            ("PRAGMA foreign_keys = OFF",),
+            ("UPDATE contacts SET tier_id = 99 WHERE id = 4",),
+        ])
         code, res, _ = self.run_crm("contact", "show", "4")
         self.assertEqual(code, 0, res)
         self.assertIsNone(res["data"]["contact"]["tier"])
@@ -6104,17 +6182,12 @@ class CrmCliTest(unittest.TestCase):
     # --- Cadence phase 2: cadence due and note list ---
 
     def _sql(self, statements: Sequence[tuple]) -> None:
-        conn = sqlite3.connect(self.db_path)
-        try:
+        with around_data_triggers(self.db_path) as conn:
             for stmt in statements:
                 conn.execute(*stmt)
-            conn.commit()
-        finally:
-            conn.close()
 
     def _fixture_contact(self, name: str, created_at: str, tier: str | None) -> int:
-        conn = sqlite3.connect(self.db_path)
-        try:
+        with around_data_triggers(self.db_path) as conn:
             tier_id = None
             if tier is not None:
                 tier_id = conn.execute("SELECT id FROM tiers WHERE name = ?", (tier,)).fetchone()[0]
@@ -6122,22 +6195,15 @@ class CrmCliTest(unittest.TestCase):
                 "INSERT INTO contacts (kind, name, email, created_at, tier_id) VALUES ('person', ?, NULL, ?, ?)",
                 (name, created_at, tier_id),
             )
-            conn.commit()
             return int(cur.lastrowid)
-        finally:
-            conn.close()
 
     def _fixture_note(self, contact_id: int, channel: str, created_at: str, body: str = "fixture") -> int:
-        conn = sqlite3.connect(self.db_path)
-        try:
+        with around_data_triggers(self.db_path) as conn:
             cur = conn.execute(
                 "INSERT INTO notes (contact_id, channel, body, created_at) VALUES (?, ?, ?, ?)",
                 (contact_id, channel, body, created_at),
             )
-            conn.commit()
             return int(cur.lastrowid)
-        finally:
-            conn.close()
 
     def _due(self, *args: str) -> dict:
         code, res, _ = self.run_crm("cadence", "due", *args)
@@ -6541,6 +6607,827 @@ class PerfCiSkipTest(unittest.TestCase):
             self.assertEqual(payload["unexpected_errors"], [], f"CI={ci_value!r}: {payload}")
             self.assertEqual(payload["entered"], list(PERF_TIMING_TESTS), f"CI={ci_value!r}: {payload}")
             self.assertEqual(payload["sentinel_hits"], list(PERF_TIMING_TESTS), f"CI={ci_value!r}: {payload}")
+
+
+def _load_crm_for_audit_tests():
+    name = "_crm_audit_p1_test_mod"
+    if name in sys.modules:
+        return sys.modules[name]
+    loader = importlib.machinery.SourceFileLoader(name, str(CRM_BIN))
+    spec = importlib.util.spec_from_loader(name, loader)
+    assert spec is not None
+    mod = importlib.util.module_from_spec(spec)
+    sys.modules[name] = mod
+    loader.exec_module(mod)
+    return mod
+
+
+AUDIT_TS = "2026-12-10T09:00:00Z"
+SQLITE3_CLI = "/usr/bin/sqlite3"
+
+
+class AuditTriggerMatrixTest(unittest.TestCase):
+    """Schema v5 licence triggers, attacked through a bare sqlite3.connect (foreign keys off, defaults).
+
+    Port of the design's exp9 matrix: 11 legitimate audit-first writes pass, 19 attacks are refused.
+    """
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "real.db")
+        conn = self.crm.connect_sqlite(self.db_path)
+        conn.execute("BEGIN IMMEDIATE")
+        self.crm.create_schema(conn, "real", "9" * 32)
+        conn.execute("COMMIT")
+        conn.close()
+        self.db = sqlite3.connect(self.db_path, isolation_level=None)
+        self.assertEqual(self.db.execute("PRAGMA foreign_keys").fetchone()[0], 0)
+
+    def tearDown(self) -> None:
+        self.db.close()
+        self.tmpdir.cleanup()
+
+    # -- helpers ---------------------------------------------------------------
+    def attempt(self, fn) -> str:
+        """Run fn in one transaction; return '' if it committed, else the SQLite error."""
+        c = self.db
+        c.execute("BEGIN IMMEDIATE")
+        try:
+            fn(c)
+        except sqlite3.Error as exc:
+            c.execute("ROLLBACK")
+            return str(exc) or "refused"
+        c.execute("COMMIT")
+        return ""
+
+    def assert_allowed(self, fn) -> None:
+        self.assertEqual(self.attempt(fn), "")
+
+    def assert_refused(self, fn) -> str:
+        before = self.snapshot()
+        err = self.attempt(fn)
+        self.assertNotEqual(err, "", "expected the write to be refused")
+        self.assertEqual(self.snapshot(), before, "a refused write changed the tables")
+        return err
+
+    def snapshot(self):
+        return {
+            t: self.db.execute(f"SELECT * FROM {t} ORDER BY id").fetchall()
+            for t in ("contacts", "notes", "followups", "tiers", "audit_entries")
+        }
+
+    def aud(self, c, action, entity_type, entity_id, changes) -> None:
+        self.crm._append_audit(c, "matrix", action, entity_type, entity_id, changes, AUDIT_TS)
+
+    @staticmethod
+    def nid(c, table) -> int:
+        return c.execute(f"SELECT COALESCE(MAX(id), 0) + 1 FROM {table}").fetchone()[0]
+
+    def contact(self, c, name="Exp One", email="e@x.com") -> None:
+        i = self.nid(c, "contacts")
+        self.aud(c, "contact.add", "contact", i, {
+            "id": i, "kind": "person", "name": name, "email": email, "created_at": AUDIT_TS, "tier": None,
+        })
+        c.execute(
+            "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, ?, ?, ?, ?)",
+            (i, "person", name, email, AUDIT_TS),
+        )
+
+    def tier_add(self, c, name="key", days=3) -> None:
+        i = self.nid(c, "tiers")
+        self.aud(c, "tier.add", "tier", i, {"id": i, "name": name, "cadence_days": days})
+        c.execute("INSERT INTO tiers (id, name, cadence_days) VALUES (?, ?, ?)", (i, name, days))
+
+    def note(self, c) -> None:
+        i = self.nid(c, "notes")
+        self.aud(c, "note.add", "note", i, {
+            "id": i, "contact_id": 1, "channel": "call", "body": "hi", "created_at": AUDIT_TS,
+        })
+        c.execute(
+            "INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (?, ?, ?, ?, ?)",
+            (i, 1, "call", "hi", AUDIT_TS),
+        )
+
+    def followup(self, c) -> None:
+        i = self.nid(c, "followups")
+        self.aud(c, "followup.add", "followup", i, {
+            "id": i, "contact_id": 1, "summary": "s", "due_at": "2026-12-11T00:00:00Z", "status": "open",
+            "created_at": AUDIT_TS, "closed_at": None,
+        })
+        c.execute(
+            "INSERT INTO followups (id, contact_id, summary, due_at, status, created_at, closed_at) "
+            "VALUES (?, ?, ?, ?, 'open', ?, NULL)",
+            (i, 1, "s", "2026-12-11T00:00:00Z", AUDIT_TS),
+        )
+
+    def contact_tier(self, c, frm, to, tier_id, contact_id=1) -> None:
+        self.aud(c, "contact.tier", "contact", contact_id, {"tier": {"from": frm, "to": to}})
+        c.execute("UPDATE contacts SET tier_id = ? WHERE id = ?", (tier_id, contact_id))
+
+    def seed_legit(self) -> None:
+        """The 11 legitimate writes of exp9, in order; each must commit."""
+        self.assert_allowed(self.contact)
+        self.assert_allowed(lambda c: self.contact(c, "No Mail", None))
+        self.assert_allowed(self.tier_add)
+        self.assert_allowed(lambda c: self.tier_add(c, "weekly", 7))
+        self.assert_allowed(self.note)
+        self.assert_allowed(self.followup)
+
+        def close(c):
+            self.aud(c, "followup.close", "followup", 1, {
+                "status": {"from": "open", "to": "closed"}, "closed_at": {"from": None, "to": AUDIT_TS},
+            })
+            c.execute("UPDATE followups SET status = 'closed', closed_at = ? WHERE id = 1", (AUDIT_TS,))
+
+        self.assert_allowed(close)
+
+        def tier_set(c):
+            self.aud(c, "tier.set", "tier", 1, {"cadence_days": {"from": 3, "to": 4}})
+            c.execute("UPDATE tiers SET cadence_days = 4 WHERE id = 1")
+
+        self.assert_allowed(tier_set)
+        self.assert_allowed(lambda c: self.contact_tier(c, None, "key", 1))
+        self.assert_allowed(lambda c: self.contact_tier(c, "key", "weekly", 2))
+        self.assert_allowed(lambda c: self.contact_tier(c, "weekly", None, None))
+
+    # -- the matrix -------------------------------------------------------------
+    def test_legitimate_audit_first_writes_pass(self) -> None:
+        self.seed_legit()
+        self.assertEqual(self.db.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0], 11)
+        conn = self.crm.connect_sqlite(self.db_path)
+        try:
+            result = self.crm.reconcile(conn, self.crm.fetch_audit_chain_rows(conn))
+            chain = self.crm.verify_chain(
+                self.crm.fetch_audit_chain_rows(conn), self.crm.genesis_hash("9" * 32, "real"),
+            )
+        finally:
+            conn.close()
+        self.assertTrue(chain.ok, chain)
+        self.assertEqual(result.problems, ())
+        self.assertEqual(result.checked, 2 + 1 + 1 + 2)
+
+    def test_unaudited_dml_refused(self) -> None:
+        self.seed_legit()
+        x = lambda sql, *p: (lambda c: c.execute(sql, p))
+        self.assert_refused(x("INSERT INTO contacts (id, kind, name, created_at) VALUES (3, 'person', 'Ghost', ?)", AUDIT_TS))
+        self.assert_refused(x("INSERT INTO notes (contact_id, channel, body, created_at) VALUES (1, 'note', 'x', ?)", AUDIT_TS))
+        self.assert_refused(x("INSERT INTO followups (id, contact_id, summary, due_at, status, created_at) VALUES (2, 1, 's', 'd', 'open', ?)", AUDIT_TS))
+        self.assert_refused(x("INSERT INTO tiers (id, name, cadence_days) VALUES (3, 'x', 5)"))
+        self.assert_refused(x("UPDATE contacts SET name = 'Evil' WHERE id = 1"))
+        self.assertIn("append-only", self.assert_refused(x("UPDATE notes SET body = 'Evil'")))
+        self.assert_refused(x("UPDATE followups SET status = 'open', closed_at = NULL"))
+        self.assert_refused(x("UPDATE tiers SET cadence_days = 1"))
+
+    def test_every_delete_refused(self) -> None:
+        self.seed_legit()
+        for table in ("notes", "contacts", "followups", "tiers"):
+            with self.subTest(table=table):
+                self.assert_refused(lambda c, t=table: c.execute(f"DELETE FROM {t}"))
+
+    def test_omitted_id_and_huge_id_refused(self) -> None:
+        self.seed_legit()
+
+        def omit_id_loop(c):  # one licence for id -1, three inserts that omit id
+            self.aud(c, "contact.add", "contact", -1, {
+                "id": -1, "kind": "person", "name": "L", "email": None, "created_at": AUDIT_TS, "tier": None,
+            })
+            for _ in range(3):
+                c.execute("INSERT INTO contacts (kind, name, created_at) VALUES ('person', 'L', ?)", (AUDIT_TS,))
+
+        self.assert_refused(omit_id_loop)
+
+        def omit_id_single(c):  # a matching next-id licence still does not license an id-less insert
+            self.aud(c, "contact.add", "contact", 3, {
+                "id": 3, "kind": "person", "name": "L", "email": None, "created_at": AUDIT_TS, "tier": None,
+            })
+            c.execute("INSERT INTO contacts (kind, name, created_at) VALUES ('person', 'L', ?)", (AUDIT_TS,))
+
+        self.assert_refused(omit_id_single)
+        huge = (1 << 63) - 1
+
+        def huge_id(c):
+            self.aud(c, "contact.add", "contact", huge, {
+                "id": huge, "kind": "person", "name": "H", "email": None, "created_at": AUDIT_TS, "tier": None,
+            })
+            c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (?, 'person', 'H', ?)", (huge, AUDIT_TS))
+
+        self.assert_refused(huge_id)
+
+    def test_replace_and_upsert_refused(self) -> None:
+        self.seed_legit()
+
+        def replace_tier(c):  # UNIQUE tiers.name: REPLACE would delete tier 1 without a delete trigger
+            self.aud(c, "tier.add", "tier", 3, {"id": 3, "name": "key", "cadence_days": 7})
+            c.execute("INSERT OR REPLACE INTO tiers (id, name, cadence_days) VALUES (3, 'key', 7)")
+
+        self.assert_refused(replace_tier)
+
+        def replace_contact(c):
+            self.aud(c, "contact.add", "contact", 1, {
+                "id": 1, "kind": "person", "name": "Evil", "email": None, "created_at": AUDIT_TS, "tier": None,
+            })
+            c.execute("INSERT OR REPLACE INTO contacts (id, kind, name, created_at) VALUES (1, 'person', 'Evil', ?)", (AUDIT_TS,))
+
+        self.assert_refused(replace_contact)
+        self.assert_refused(lambda c: c.execute("UPDATE OR REPLACE contacts SET id = 2 WHERE id = 1"))
+
+        def upsert(c):
+            self.aud(c, "contact.add", "contact", 3, {
+                "id": 3, "kind": "person", "name": "U", "email": None, "created_at": AUDIT_TS, "tier": None,
+            })
+            c.execute(
+                "INSERT INTO contacts (id, kind, name, created_at) VALUES (1, 'person', 'U', ?) "
+                "ON CONFLICT(id) DO UPDATE SET name = 'U'",
+                (AUDIT_TS,),
+            )
+
+        self.assert_refused(upsert)
+
+    def test_licence_mismatch_refused(self) -> None:
+        self.seed_legit()
+
+        def dangling_tier(c):  # tier_id 999 does not exist; licence says to: null
+            self.aud(c, "contact.tier", "contact", 1, {"tier": {"from": None, "to": None}})
+            c.execute("UPDATE contacts SET tier_id = 999 WHERE id = 1")
+
+        self.assert_refused(dangling_tier)
+
+        def note_for_missing_contact(c):
+            self.aud(c, "note.add", "note", 2, {"id": 2, "contact_id": 77, "channel": "note", "body": "x", "created_at": AUDIT_TS})
+            c.execute("INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (2, 77, 'note', 'x', ?)", (AUDIT_TS,))
+
+        self.assert_refused(note_for_missing_contact)
+
+        def text_id(c):
+            self.aud(c, "contact.add", "contact", 3, {
+                "id": "3", "kind": "person", "name": "T", "email": None, "created_at": AUDIT_TS, "tier": None,
+            })
+            c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (3, 'person', 'T', ?)", (AUDIT_TS,))
+
+        self.assert_refused(text_id)
+
+        def dupkey(c):  # a hand-written licence with a duplicate key: 7 keys, not 6
+            head_id, head_hash = c.execute("SELECT id, hash FROM audit_entries ORDER BY id DESC LIMIT 1").fetchone()
+            c.execute(
+                "INSERT INTO audit_entries (id, actor, action, entity_type, entity_id, changes, created_at, "
+                "changes_hash, prev_hash, hash) VALUES (?, 'x', 'contact.add', 'contact', 3, ?, ?, 'j', ?, 'j')",
+                (
+                    head_id + 1,
+                    '{"id": 3, "kind": "person", "name": "A", "name": "B", "email": null, '
+                    f'"created_at": "{AUDIT_TS}", "tier": null}}',
+                    AUDIT_TS,
+                    head_hash,
+                ),
+            )
+            c.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (3, 'person', 'A', ?)", (AUDIT_TS,))
+
+        self.assert_refused(dupkey)
+
+        def one_licence_two_rows(c):
+            self.aud(c, "contact.tier", "contact", 1, {"tier": {"from": None, "to": "key"}})
+            c.execute("UPDATE contacts SET tier_id = 1 WHERE id IN (1, 2)")
+
+        self.assert_refused(one_licence_two_rows)
+
+        def wrong_field(c):
+            i = self.nid(c, "notes")
+            self.aud(c, "note.add", "note", i, {"id": i, "contact_id": 1, "channel": "call", "body": "audited", "created_at": AUDIT_TS})
+            c.execute("INSERT INTO notes (id, contact_id, channel, body, created_at) VALUES (?, 1, 'call', 'other', ?)", (i, AUDIT_TS))
+
+        self.assert_refused(wrong_field)
+
+    def test_stale_from_value_refused(self) -> None:
+        self.seed_legit()
+
+        def set_5(c):
+            self.aud(c, "tier.set", "tier", 1, {"cadence_days": {"from": 4, "to": 5}})
+            c.execute("UPDATE tiers SET cadence_days = 5 WHERE id = 1")
+
+        self.assert_allowed(set_5)
+
+        def replay_old(c):  # re-append an earlier licence (from 3 to 4) while the tier holds 5
+            self.aud(c, "tier.set", "tier", 1, {"cadence_days": {"from": 3, "to": 4}})
+            c.execute("UPDATE tiers SET cadence_days = 4 WHERE id = 1")
+
+        self.assert_refused(replay_old)
+
+    def test_audit_head_is_newest_entry(self) -> None:
+        self.seed_legit()
+        head = self.db.execute("SELECT id FROM audit_head").fetchall()
+        self.assertEqual(head, [(11,)])
+
+
+@unittest.skipUnless(os.path.exists(SQLITE3_CLI), f"{SQLITE3_CLI} not installed")
+class AuditTriggerOffGapTest(unittest.TestCase):
+    """Triggers are per connection: a client can switch them off without DDL. Reconcile catches it."""
+
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "real", "crm.db")
+        self.env = {
+            k: v for k, v in os.environ.items() if not k.startswith("AGENT_CRM_")
+        }
+        self.env.update({"AGENT_CRM_DB": self.db_path, "AGENT_CRM_ACTOR": "gap-test"})
+        self.cli("init", "--mode", "real")
+        self.cli("contact", "add", "--kind", "person", "--name", "Ada")
+        self.cli("note", "add", "--contact", "1", "--body", "hello", "--channel", "call")
+        self.cli("followup", "add", "--contact", "1", "--summary", "s", "--due", "2026-12-11")
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def cli(self, *argv: str, expect_ok: bool = True) -> dict:
+        proc = subprocess.run(
+            [sys.executable, str(CRM_BIN), *argv], capture_output=True, text=True, env=self.env, timeout=30,
+        )
+        payload = json.loads(proc.stdout)
+        if expect_ok:
+            self.assertTrue(payload["ok"], payload)
+        return payload
+
+    def test_trigger_off_edit_succeeds_and_reconcile_fails(self) -> None:
+        clean = self.cli("verify-audit")
+        self.assertEqual(clean["data"]["reconcile"], {"status": "ok", "checked": 3, "unverifiable": 0, "problems": []})
+        plain = subprocess.run(
+            [SQLITE3_CLI, self.db_path, "UPDATE notes SET body = 'silently changed' WHERE id = 1;"],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertNotEqual(plain.returncode, 0)
+        self.assertIn("notes are append-only", plain.stderr)
+        proc = subprocess.run(
+            [
+                SQLITE3_CLI, self.db_path, ".dbconfig enable_trigger off",
+                "UPDATE notes SET body = 'silently changed' WHERE id = 1;",
+                "DELETE FROM followups;",
+                "INSERT INTO contacts (id, kind, name, created_at) VALUES (9, 'person', 'Ghost', 'x');",
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        self.assertEqual(proc.returncode, 0, proc.stderr)
+        status = self.cli("status")
+        self.assertEqual(status["data"]["kind"], "current")  # the schema is untouched
+        broken = self.cli("verify-audit", expect_ok=False)
+        self.assertEqual(broken["error"]["code"], "audit_broken")
+        details = broken["error"]["details"]
+        self.assertEqual(details["reason"], "reconcile_mismatch")
+        self.assertEqual(details["problems"], [
+            {"table": "contacts", "id": 9, "kind": "unaudited_row"},
+            {"table": "notes", "id": 1, "kind": "fields_differ"},
+            {"table": "followups", "id": 1, "kind": "audited_but_missing"},
+        ])
+        self.assertEqual(details["problem_count"], 3)
+
+    @unittest.skipUnless(hasattr(sqlite3.Connection, "setconfig"), "Connection.setconfig needs Python 3.12+")
+    def test_python_setconfig_gap(self) -> None:
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            conn.setconfig(sqlite3.SQLITE_DBCONFIG_ENABLE_TRIGGER, False)
+            conn.execute("UPDATE contacts SET name = 'Changed' WHERE id = 1")
+        finally:
+            conn.close()
+        broken = self.cli("verify-audit", expect_ok=False)
+        self.assertEqual(broken["error"]["details"]["problems"], [{"table": "contacts", "id": 1, "kind": "fields_differ"}])
+
+
+class AuditReconcileTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "real.db")
+        conn = self.crm.connect_sqlite(self.db_path)
+        conn.execute("BEGIN IMMEDIATE")
+        self.crm.create_schema(conn, "real", "7" * 32)
+        conn.execute("COMMIT")
+        conn.close()
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def write(self, draft_args, sql, params) -> None:
+        conn = self.crm.connect_sqlite(self.db_path)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            self.crm.audited_write(conn, "rec", self.crm.AuditDraft(*draft_args), self.crm.DataStatement(sql, params))
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def add_contact(self, name="Ada") -> None:
+        conn = self.crm.connect_sqlite(self.db_path)
+        i = self.crm.next_id(conn, "contacts")
+        conn.close()
+        changes = {"id": i, "kind": "person", "name": name, "email": None, "created_at": AUDIT_TS, "tier": None}
+        self.write(
+            ("contact.add", "contact", i, changes, AUDIT_TS),
+            "INSERT INTO contacts (id, kind, name, email, created_at) VALUES (?, ?, ?, ?, ?)",
+            (i, "person", name, None, AUDIT_TS),
+        )
+
+    def run_reconcile(self):
+        conn = self.crm.connect_sqlite(self.db_path)
+        try:
+            return self.crm.reconcile(conn, self.crm.fetch_audit_chain_rows(conn))
+        finally:
+            conn.close()
+
+    def raw_edit(self, *statements) -> None:
+        """Direct client that drops the data triggers, edits, and restores them (works on Python 3.9)."""
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            saved = conn.execute(
+                "SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name IN "
+                "('contacts', 'notes', 'followups', 'tiers', 'audit_entries')"
+            ).fetchall()
+            for name, _ in saved:
+                conn.execute(f"DROP TRIGGER {name}")
+            for stmt in statements:
+                conn.execute(stmt)
+            for _, sql in saved:
+                conn.execute(sql)
+            conn.execute("COMMIT")
+        finally:
+            conn.close()
+
+    def test_clean(self) -> None:
+        self.add_contact()
+        self.add_contact("Bob")
+        result = self.run_reconcile()
+        self.assertEqual((result.checked, result.unverifiable, result.problems), (2, 0, ()))
+
+    def test_empty_real_db_is_clean(self) -> None:
+        self.assertEqual(self.run_reconcile(), self.crm.ReconcileResult(0, 0, ()))
+
+    def test_unaudited_row(self) -> None:
+        self.add_contact()
+        self.raw_edit("INSERT INTO contacts (id, kind, name, created_at) VALUES (2, 'person', 'Ghost', 'x')")
+        self.assertEqual(
+            [p.as_dict() for p in self.run_reconcile().problems],
+            [{"table": "contacts", "id": 2, "kind": "unaudited_row"}],
+        )
+
+    def test_modified_and_missing(self) -> None:
+        self.add_contact()
+        self.add_contact("Bob")
+        self.raw_edit("UPDATE contacts SET email = 'x@y' WHERE id = 1", "DELETE FROM contacts WHERE id = 2")
+        self.assertEqual(
+            [p.as_dict() for p in self.run_reconcile().problems],
+            [
+                {"table": "contacts", "id": 1, "kind": "fields_differ"},
+                {"table": "contacts", "id": 2, "kind": "audited_but_missing"},
+            ],
+        )
+
+    def test_type_strict_comparison(self) -> None:
+        self.add_contact()
+        self.raw_edit("UPDATE contacts SET created_at = CAST('2026' AS BLOB) WHERE id = 1")
+        self.assertEqual(self.run_reconcile().problems[0].kind, "fields_differ")
+
+    def test_dangling_tier_id_differs(self) -> None:
+        self.add_contact()
+        self.raw_edit("UPDATE contacts SET tier_id = 999 WHERE id = 1")
+        self.assertEqual(
+            [p.as_dict() for p in self.run_reconcile().problems],
+            [{"table": "contacts", "id": 1, "kind": "fields_differ"}],
+        )
+
+    def test_tombstone_counts_as_unverifiable(self) -> None:
+        self.add_contact()
+        self.add_contact("Bob")
+        self.raw_edit(f"UPDATE audit_entries SET changes = '{self.crm.TOMBSTONE_CHANGES}' WHERE id = 1")
+        result = self.run_reconcile()
+        self.assertEqual((result.checked, result.unverifiable, result.problems), (1, 1, ()))
+
+    def test_tombstoned_entry_row_must_still_exist(self) -> None:
+        self.add_contact()
+        self.raw_edit(
+            f"UPDATE audit_entries SET changes = '{self.crm.TOMBSTONE_CHANGES}' WHERE id = 1",
+            "DELETE FROM contacts WHERE id = 1",
+        )
+        self.assertEqual(self.run_reconcile().problems[0].kind, "audited_but_missing")
+
+    def test_reset_entry_in_real_db_is_invalid(self) -> None:
+        conn = self.crm.connect_sqlite(self.db_path)
+        conn.execute("BEGIN IMMEDIATE")
+        self.crm._append_audit(conn, "x", "reset", "database", None, {"contacts": 0}, AUDIT_TS)
+        conn.execute("COMMIT")
+        conn.close()
+        problems = self.run_reconcile().problems
+        self.assertEqual([(p.kind, p.audit_id) for p in problems], [("invalid_entry", 1)])
+
+    def test_migrate_entry_is_a_noop(self) -> None:
+        self.add_contact()
+        conn = self.crm.connect_sqlite(self.db_path)
+        conn.execute("BEGIN IMMEDIATE")
+        self.crm._append_audit(conn, "x", "migrate", "database", None, {"from": 4, "to": 5}, AUDIT_TS)
+        conn.execute("COMMIT")
+        conn.close()
+        self.assertEqual(self.run_reconcile().problems, ())
+
+    def test_cli_fold_covers_every_write_command(self) -> None:
+        env = {k: v for k, v in os.environ.items() if not k.startswith("AGENT_CRM_")}
+        db = os.path.join(self.tmpdir.name, "cli", "crm.db")
+        env.update({"AGENT_CRM_DB": db, "AGENT_CRM_ACTOR": "fold"})
+        for argv in (
+            ["init", "--mode", "real"],
+            ["tier", "add", "--name", "key", "--cadence-days", "3"],
+            ["tier", "set", "--name", "key", "--cadence-days", "4"],
+            ["contact", "add", "--kind", "person", "--name", "Ada", "--email", "a@x"],
+            ["contact", "tier", "1", "--tier", "key"],
+            ["note", "add", "--contact", "1", "--body", "b"],
+            ["followup", "add", "--contact", "1", "--summary", "s", "--due", "2026-12-11"],
+            ["followup", "close", "1"],
+            ["contact", "tier", "1", "--clear"],
+        ):
+            proc = subprocess.run([sys.executable, str(CRM_BIN), *argv], capture_output=True, text=True, env=env, timeout=30)
+            self.assertEqual(proc.returncode, 0, proc.stdout)
+        proc = subprocess.run([sys.executable, str(CRM_BIN), "verify-audit"], capture_output=True, text=True, env=env, timeout=30)
+        payload = json.loads(proc.stdout)
+        self.assertEqual(payload["data"]["reconcile"], {"status": "ok", "checked": 4, "unverifiable": 0, "problems": []})
+
+
+class AuditWritePathTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def test_audited_write_rolls_back_when_no_row_changes(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "crm.db")
+            conn = self.crm.connect_sqlite(path)
+            conn.execute("BEGIN IMMEDIATE")
+            self.crm.create_schema(conn, "demo", "1" * 32, seed=self.crm.load_demo_seed())
+            conn.execute("COMMIT")
+            conn.execute("BEGIN IMMEDIATE")
+            with self.assertRaises(self.crm.CrmError) as ctx:
+                self.crm.audited_write(
+                    conn, "x",
+                    self.crm.AuditDraft("tier.set", "tier", 99, {"cadence_days": {"from": 1, "to": 2}}, AUDIT_TS),
+                    self.crm.DataStatement("UPDATE tiers SET cadence_days = 2 WHERE id = 99", ()),
+                )
+            self.assertEqual(ctx.exception.code, "db_error")
+            conn.execute("ROLLBACK")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM audit_entries").fetchone()[0], 0)
+            conn.close()
+
+    def test_seed_rows_load_before_data_triggers(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "crm.db")
+            conn = self.crm.connect_sqlite(path)
+            conn.execute("BEGIN IMMEDIATE")
+            self.crm.create_schema(conn, "demo", "1" * 32, seed=self.crm.load_demo_seed())
+            conn.execute("COMMIT")
+            self.assertEqual(self.crm.classify(conn), "current")
+            self.assertEqual(conn.execute("SELECT COUNT(*) FROM contacts").fetchone()[0], 4)
+            with self.assertRaises(sqlite3.IntegrityError):
+                conn.execute("INSERT INTO contacts (id, kind, name, created_at) VALUES (5, 'person', 'x', 'y')")
+            conn.close()
+
+    def test_audit_action_check_is_generated_from_one_tuple(self) -> None:
+        stmt = next(s for s in self.crm.SCHEMA_STMTS if "CREATE TABLE audit_entries" in s)
+        for action in self.crm.AUDIT_ACTIONS:
+            self.assertIn(f"'{action}'", stmt)
+        self.assertIn("'migrate'", stmt)
+
+    def test_only_allowed_functions_write_audited_tables(self) -> None:
+        """Source scan: data DML only in DataStatement(...) or insert_seed_rows; audit INSERT only in _append_audit."""
+        import ast
+
+        source = CRM_BIN.read_text(encoding="utf-8")
+        tree = ast.parse(source)
+        data_dml = re.compile(
+            r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|REPLACE\s+INTO|UPDATE\s+(?:OR\s+\w+\s+)?|DELETE\s+FROM)\s+"
+            r"[\"`\[]?(contacts|notes|followups|tiers|audit_entries)\b",
+            re.IGNORECASE,
+        )
+        dynamic_dml = re.compile(r"\b(?:INSERT\s+(?:OR\s+\w+\s+)?INTO|UPDATE|DELETE\s+FROM)\s+$", re.IGNORECASE)
+        allowed = {"insert_seed_rows": {"contacts", "notes", "followups", "tiers"}, "_append_audit": {"audit_entries"}}
+        offenders = []
+
+        def visit(node, func, in_data_statement):
+            if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+                func = node.name
+            if isinstance(node, ast.Call):
+                callee = node.func
+                name = callee.id if isinstance(callee, ast.Name) else getattr(callee, "attr", None)
+                if name == "DataStatement":
+                    for arg in [*node.args[:1], *[k.value for k in node.keywords if k.arg == "sql"]]:
+                        for sub in ast.walk(arg):
+                            sub._in_data_statement = True  # type: ignore[attr-defined]
+            if isinstance(node, ast.Constant) and isinstance(node.value, str):
+                text = node.value
+                for match in data_dml.finditer(text):
+                    table = match.group(1).lower()
+                    ok = (
+                        (getattr(node, "_in_data_statement", False) and table != "audit_entries")
+                        or table in allowed.get(func or "", set())
+                    )
+                    if not ok:
+                        offenders.append((func, node.lineno, text[:60]))
+                if dynamic_dml.search(text) and func != "next_id":
+                    offenders.append((func, node.lineno, text[:60]))
+            for child in ast.iter_child_nodes(node):
+                visit(child, func, in_data_statement)
+
+        visit(tree, None, False)
+        self.assertEqual(offenders, [], "un-audited writes to audited tables found in crm")
+        self.assertIn("_append_audit", source)
+        self.assertNotRegex(source, r"\bdef append_audit\b", "append_audit must stay private (_append_audit)")
+        callers = {
+            n.name for n in ast.walk(tree)
+            if isinstance(n, ast.FunctionDef)
+            and any(isinstance(c, ast.Call) and getattr(c.func, "id", None) == "_append_audit" for c in ast.walk(n))
+        }
+        self.assertEqual(callers, {"audited_write", "handle_reset"})
+
+    def test_handlers_append_audit_before_data(self) -> None:
+        """audited_write appends the licence first; the data statement runs second."""
+        calls = []
+
+        class Spy:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def execute(self, sql, params=()):
+                calls.append(sql.split()[0:3])
+                return self.inner.execute(sql, params)
+
+            def __getattr__(self, item):
+                return getattr(self.inner, item)
+
+        with tempfile.TemporaryDirectory() as tmp:
+            path = os.path.join(tmp, "crm.db")
+            conn = self.crm.connect_sqlite(path)
+            conn.execute("BEGIN IMMEDIATE")
+            self.crm.create_schema(conn, "real", "2" * 32)
+            changes = {"id": 1, "name": "key", "cadence_days": 3}
+            self.crm.audited_write(
+                Spy(conn), "x", self.crm.AuditDraft("tier.add", "tier", 1, changes, AUDIT_TS),
+                self.crm.DataStatement("INSERT INTO tiers (id, name, cadence_days) VALUES (?, ?, ?)", (1, "key", 3)),
+            )
+            conn.execute("COMMIT")
+            conn.close()
+        inserts = [c for c in calls if c[0] == "INSERT"]
+        self.assertEqual([c[2] for c in inserts], ["audit_entries", "tiers"])
+
+
+class AuditSchemaDigestTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def setUp(self) -> None:
+        self.tmpdir = tempfile.TemporaryDirectory()
+        self.db_path = os.path.join(self.tmpdir.name, "crm.db")
+        conn = self.crm.connect_sqlite(self.db_path)
+        conn.execute("BEGIN IMMEDIATE")
+        self.crm.create_schema(conn, "demo", "3" * 32, seed=self.crm.load_demo_seed())
+        conn.execute("COMMIT")
+        conn.close()
+
+    def tearDown(self) -> None:
+        self.tmpdir.cleanup()
+
+    def kind_after(self, *statements) -> str:
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        for stmt in statements:
+            conn.execute(stmt)
+        conn.close()
+        conn = self.crm.connect_sqlite(self.db_path)
+        try:
+            return self.crm.classify(conn)
+        finally:
+            conn.close()
+
+    def test_fresh_schema_is_current_and_has_manifest(self) -> None:
+        conn = self.crm.connect_sqlite(self.db_path)
+        rows = conn.execute("SELECT type, name FROM sqlite_master WHERE substr(name,1,7) <> 'sqlite_'").fetchall()
+        conn.close()
+        self.assertEqual(frozenset((r[0], r[1]) for r in rows), self.crm.V5_OBJECTS)
+        self.assertEqual(len([r for r in rows if r[0] == "trigger"]), 18)
+        self.assertEqual(self.kind_after(), "current")
+
+    def test_neutered_same_name_trigger_is_damaged(self) -> None:
+        self.assertEqual(
+            self.kind_after(
+                "DROP TRIGGER notes_no_update",
+                "CREATE TRIGGER notes_no_update BEFORE UPDATE ON notes WHEN 0 BEGIN SELECT RAISE(ABORT, 'notes are append-only'); END",
+            ),
+            "damaged",
+        )
+
+    def test_changed_view_is_damaged(self) -> None:
+        self.assertEqual(
+            self.kind_after(
+                "DROP VIEW audit_head",
+                "CREATE VIEW audit_head AS SELECT id, action, entity_type, entity_id, changes FROM audit_entries ORDER BY id ASC LIMIT 1",
+            ),
+            "damaged",
+        )
+
+    def test_rebuilt_table_without_check_is_damaged(self) -> None:
+        conn = sqlite3.connect(self.db_path, isolation_level=None)
+        triggers = conn.execute("SELECT sql FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'notes'").fetchall()
+        conn.close()
+        self.assertEqual(
+            self.kind_after(
+                "CREATE TABLE notes_new (id INTEGER PRIMARY KEY, contact_id INTEGER NOT NULL REFERENCES contacts(id), "
+                "channel TEXT NOT NULL, body TEXT NOT NULL, created_at TEXT NOT NULL)",
+                "INSERT INTO notes_new SELECT * FROM notes",
+                "DROP TABLE notes",
+                "ALTER TABLE notes_new RENAME TO notes",
+                *[t[0] for t in triggers],
+            ),
+            "damaged",
+        )
+
+    def test_whitespace_and_quoted_names_are_normalised(self) -> None:
+        a = 'CREATE TABLE "notes" (\n    id INTEGER)'
+        b = "CREATE TABLE notes ( id INTEGER)"
+        self.assertEqual(self.crm.normalize_sql(a), self.crm.normalize_sql(b))
+        self.assertNotEqual(self.crm.normalize_sql("x GLOB '*[^a-z]*'"), self.crm.normalize_sql("x GLOB '*^a-z*'"))
+
+    def test_json1_missing_is_a_clear_db_error(self) -> None:
+        real_connect = sqlite3.connect
+
+        class NoJson:
+            def __init__(self, inner):
+                self.inner = inner
+
+            def execute(self, sql, *a):
+                if "json_valid" in sql:
+                    raise sqlite3.OperationalError("no such function: json_valid")
+                return self.inner.execute(sql, *a)
+
+            def __getattr__(self, item):
+                return getattr(self.inner, item)
+
+        # The probe result is cached per process; clear it so the patched connect is probed.
+        with mock.patch.object(self.crm, "_JSON1_OK", None), \
+                mock.patch.object(self.crm.sqlite3, "connect", lambda *a, **k: NoJson(real_connect(*a, **k))):
+            with self.assertRaises(self.crm.CrmError) as ctx:
+                self.crm.connect_sqlite(self.db_path)
+        self.assertEqual(ctx.exception.code, "db_error")
+        self.assertIn("JSON1", ctx.exception.message)
+
+    def test_json1_probe_never_waits_on_the_database_lock(self) -> None:
+        # The probe runs on an in-memory database, so a locked file costs no extra busy timeout.
+        self.crm.connect_sqlite(self.db_path).close()
+        locker = sqlite3.connect(self.db_path, isolation_level=None)
+        try:
+            locker.execute("BEGIN EXCLUSIVE")
+            with mock.patch.object(self.crm, "_JSON1_OK", None):
+                t0 = time.monotonic()
+                conn = self.crm.connect_sqlite(self.db_path)
+                elapsed = time.monotonic() - t0
+                conn.close()
+        finally:
+            locker.execute("ROLLBACK")
+            locker.close()
+        self.assertLess(elapsed, 1.0)
+
+
+class AuditCanonicalChangesTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.crm = _load_crm_for_audit_tests()
+
+    def test_canonical_detection(self) -> None:
+        canon = self.crm.is_canonical_changes
+        self.assertTrue(canon(json.dumps({"id": 1, "name": "Aé", "email": None})))
+        self.assertFalse(canon('{"id":1}'))
+        self.assertFalse(canon('{"id": 1, "id": 1}'))
+        self.assertFalse(canon('{"name": "Aé"}'.replace("\\u00e9", "é")))
+        self.assertFalse(canon('{"x": NaN}'))
+        self.assertFalse(canon("not json"))
+
+    def test_verify_chain_reports_noncanonical_changes(self) -> None:
+        crm = self.crm
+        gen = crm.genesis_hash("4" * 32, "demo")
+        rows = []
+        prev = gen
+        for i, text in enumerate(['{"id": 1}', '{"id":2}', '{"a": 1, "a": 1}', crm.TOMBSTONE_CHANGES], start=1):
+            c_hash = crm.changes_digest(text)
+            row = crm.AuditRow(i, "x", "contact.add", "contact", i, c_hash, AUDIT_TS)
+            h = crm.audit_hash(prev, row)
+            rows.append((i, "x", "contact.add", "contact", i, text, AUDIT_TS, c_hash, prev, h))
+            prev = h
+        result = crm.verify_chain(rows, gen)
+        self.assertEqual(
+            [(b.id, b.reason) for b in result.breaks], [(2, "noncanonical_changes"), (3, "noncanonical_changes")],
+        )
+        self.assertEqual(result.redacted, 1)
 
 
 if __name__ == "__main__":
