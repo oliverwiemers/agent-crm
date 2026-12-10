@@ -61,6 +61,16 @@ export function isBatchable(def: CommandDef): boolean {
   return def.batchable ?? (def.kind === 'write' && !def.sensitive && !def.bootstrap && !def.sends);
 }
 
+export type McpTool = 'acrm_run' | 'acrm_run_sensitive' | 'acrm_send_email';
+
+/**
+ * Which MCP tool runs a command. Sends and sensitive commands each have their own tool, so an agent harness that can only gate by tool name
+ * can ask the person about those and allow the rest. The MCP server routes by this, and `help <command>` reports it.
+ */
+export function mcpToolFor(def: CommandDef): McpTool {
+  return def.sends ? 'acrm_send_email' : def.sensitive ? 'acrm_run_sensitive' : 'acrm_run';
+}
+
 export class Registry {
   private readonly byName = new Map<string, CommandDef>();
 

@@ -458,3 +458,94 @@ test('reverting a suppression add is not_revertible with a hint about suppressio
   assert.doesNotMatch(err.hint, /agent/);
   assert.equal((await env.ok('suppression list')).items.length, 1);
 });
+
+const DROP_AUDIT_TRIGGERS = (db: ReturnType<typeof rawConnection>): void => {
+  for (const name of ['audit_op_upd', 'audit_op_del', 'audit_change_upd', 'audit_change_del']) db.exec(`DROP TRIGGER acrm_${name}`);
+};
+
+test('audit verify with the anchor from audit head is ok, and stays ok after more operations', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await busy(env);
+  const anchor = await env.ok('audit head');
+  const first = await env.ok('audit verify', { anchor_seq: anchor.seq, anchor_hash: anchor.hash });
+  assert.equal(first.ok, true);
+  assert.deepEqual(first.anchor, { seq: anchor.seq, ok: true, found_hash: anchor.hash, detail: first.anchor.detail });
+  assert.equal(typeof first.anchor.detail, 'string');
+  await env.ok('company add', { name: 'Later' });
+  await env.ok('company add', { name: 'Later 2' });
+  const later = await env.ok('audit verify', { anchor_seq: anchor.seq, anchor_hash: anchor.hash });
+  assert.equal(later.ok, true);
+  assert.equal(later.anchor.ok, true);
+  assert.equal(later.anchor.found_hash, anchor.hash);
+  // without an anchor the result has none
+  assert.equal((await env.ok('audit verify')).anchor, undefined);
+  // a wrong hash, and a seq that exists but whose hash is another's
+  const wrong = await env.ok('audit verify', { anchor_seq: anchor.seq, anchor_hash: 'f'.repeat(64) });
+  assert.equal(wrong.ok, false);
+  assert.equal(wrong.anchor.ok, false);
+  assert.equal(wrong.anchor.found_hash, anchor.hash);
+  assert.equal(wrong.chain_ok, true);
+});
+
+test('audit verify reports a failed anchor after the tail of the log is removed', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await busy(env);
+  await env.ok('company add', { name: 'Tail 1' });
+  await env.ok('company add', { name: 'Tail 2' });
+  const anchor = await env.ok('audit head');
+  const tamper = rawConnection(env.rt);
+  try {
+    DROP_AUDIT_TRIGGERS(tamper);
+    const keep = anchor.seq - 2;
+    tamper.prepare('DELETE FROM audit_change WHERE op_id IN (SELECT id FROM audit_op WHERE seq > ?)').run(keep);
+    tamper.prepare('DELETE FROM audit_op WHERE seq > ?').run(keep);
+  } finally { tamper.close(); }
+  const plain = await env.ok('audit verify');
+  assert.equal(plain.chain_ok, true, 'the cut itself is invisible without an anchor');
+  const cut = await env.ok('audit verify', { anchor_seq: anchor.seq, anchor_hash: anchor.hash });
+  assert.equal(cut.ok, false);
+  assert.equal(cut.anchor.ok, false);
+  assert.equal(cut.anchor.found_hash, null);
+  assert.match(cut.anchor.detail, /cut short/);
+});
+
+test('audit verify reports a failed anchor when the anchored op was altered and its stored hash text left as it was', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await busy(env);
+  const anchor = await env.ok('audit head');
+  const tamper = rawConnection(env.rt);
+  try {
+    DROP_AUDIT_TRIGGERS(tamper);
+    tamper.prepare("UPDATE audit_op SET reason = 'rewritten' WHERE seq = ?").run(anchor.seq);
+    // the stored text still equals the anchor: only a recomputation shows the change
+    assert.equal((tamper.prepare('SELECT hash FROM audit_op WHERE seq = ?').get(anchor.seq) as { hash: string }).hash, anchor.hash);
+  } finally { tamper.close(); }
+  const r = await env.ok('audit verify', { anchor_seq: anchor.seq, anchor_hash: anchor.hash });
+  assert.equal(r.ok, false);
+  assert.equal(r.chain_ok, false);
+  assert.equal(r.anchor.ok, false);
+  assert.match(r.anchor.found_hash, /^[0-9a-f]{64}$/);
+  assert.notEqual(r.anchor.found_hash, anchor.hash);
+  assert.match(r.anchor.detail, /recomputed/);
+});
+
+test('audit verify with only one of anchor_seq and anchor_hash is validation', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const head = await env.ok('audit head');
+  for (const args of [{ anchor_seq: head.seq }, { anchor_hash: head.hash }]) {
+    const e = failure(await env.run('audit verify', args));
+    assert.equal(e.code, 'validation');
+    assert.match(e.hint, /anchor_seq/);
+  }
+  assert.equal(failure(await env.run('audit verify', { anchor_seq: 0, anchor_hash: head.hash })).code, 'validation');
+  assert.equal(failure(await env.run('audit verify', { anchor_seq: 1.5, anchor_hash: head.hash })).code, 'validation');
+  // the documentation shows the pair going from head to verify
+  for (const name of ['audit head', 'audit verify']) {
+    const help = await env.ok('help', { command: name.split(' ')[0], verb: name.split(' ')[1] });
+    assert.match(`${help.summary} ${help.examples.join(' ')}`, /anchor/, name);
+  }
+});

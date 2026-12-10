@@ -134,6 +134,6 @@ Rules for the whole install:
 
 ## Later
 
-- To update the app: `~/.agent-crm/app/bin/acrm update --as <name>`. Expect `ok` `true`. It runs `git pull --ff-only` and refuses when the folder has local changes. If a command fails with `schema_changed` because the database is newer than the code, `update` cannot start either: run the `git -C ... pull --ff-only` command from the error's `hint`, then run the failed command again.
+- To update the app: `~/.agent-crm/app/bin/acrm update --as <name> --attest-human "<the person's words>"` (ask the person first). Expect `ok` `true`. It runs `git pull --ff-only` and refuses when the folder has local changes. If a command fails with `schema_changed` because the database is newer than the code, `update` cannot start either: run the `git -C ... pull --ff-only` command from the error's `hint`, then run the failed command again.
 - To see every command: `~/.agent-crm/app/bin/acrm help`. To see one command's arguments: `~/.agent-crm/app/bin/acrm help person upsert`.
 - The person's security notes are in `docs/security.md`. Do not change the permission settings of your harness for the CRM yourself.

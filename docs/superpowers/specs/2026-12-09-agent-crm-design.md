@@ -76,7 +76,7 @@ Name: **agent-crm**. Command: `acrm`. Home directory: `~/.agent-crm` (override w
 bin/acrm            POSIX sh launcher: resolves its real path, runs node with
                     --disable-warning=ExperimentalWarning on src/cli.ts
 src/cli.ts          argv -> registry -> one JSON object on stdout
-src/mcp.ts          stdio JSON-RPC server, three tools
+src/mcp.ts          stdio JSON-RPC server, four tools
 src/registry.ts     every command: name, description, JSON Schema for args,
                     role needed, flags (read/write, sensitive, sends), handler
 src/core/           db (open, pragmas, functions, migrations), schema and
@@ -204,8 +204,8 @@ What the design does give:
 
 - Mistakes and well-meaning but wrong agents are caught: nothing changes without a log entry, sends need approval by default, limits cap the damage, everything in the CRM is revertible.
 - Partial tampering is detected by `audit verify`. A full rewrite is detected by comparing `audit head` with an anchor stored elsewhere.
-- The real human gate is the agent harness's own permission prompt on `acrm email send` (or the `acrm_send_email` MCP tool). The install guide tells agents not to allowlist it. For that gate to hold against ordinary use, a send has exactly one spelling: the group and verb are always the first two words after `acrm`, global flags are rejected before them, `--json` carries args only and never the command, and neither `batch` nor `acrm_run` will send. The skill tells agents to pass identity as `--as` after the verb and not as an environment prefix, so the command always starts with `acrm email send`. `docs/security.md` gives the exact rule to configure per harness, checked against that harness's documentation, and says what it does not stop (an agent deliberately wrapping the command in another shell).
-- Sensitive commands need `--attest-human "<the person's words>"`, recorded verbatim: sends in `ask` mode, `policy set`, role or send-mode changes on agents, connecting or disconnecting an email account, `email resolve`, `suppression remove`.
+- The real human gate is the agent harness's own permission prompt on `acrm email send` (or the `acrm_send_email` MCP tool). The install guide tells agents not to allowlist it. For that gate to hold against ordinary use, a send has exactly one spelling: the group and verb are always the first two words after `acrm`, global flags are rejected before them, `--json` carries args only and never the command, and neither `batch` nor `acrm_run` will send. Over MCP the same holds for the sensitive commands: they run only through `acrm_run_sensitive`, so a harness that can gate only by tool name can ask the person for sends and for sensitive commands and allow the rest. The skill tells agents to pass identity as `--as` after the verb and not as an environment prefix, so the command always starts with `acrm email send`. `docs/security.md` gives the exact rule to configure per harness, checked against that harness's documentation, and says what it does not stop (an agent deliberately wrapping the command in another shell).
+- Sensitive commands need `--attest-human "<the person's words>"`, recorded verbatim: sends in `ask` mode, `policy set`, role or send-mode changes on agents, connecting or disconnecting an email account, `email resolve`, `suppression remove`, `update`.
 
 Roles: `reader` reads; `writer` also changes CRM data, drafts, and sends subject to the send mode; `admin` also manages agents, policy, email accounts, and reverts. The first agent registered by `setup` is admin; later ones default to writer.
 
@@ -226,12 +226,12 @@ Each is a named property test. Random command sequences are generated with fast-
 | I9 | No send when suppressed, do_not_email, over a limit, mode `off`, or mode `ask` without the approval code for the exact current content |
 | I10 | `revert` restores the pre-op rows exactly or refuses and changes nothing |
 | I11 | Same idempotency key and args returns the stored result and runs once; same key with different args is a conflict |
-| I12 | CLI and MCP give the same result for the same command and args; every command is reachable from both, except that MCP `acrm_run` cannot send |
+| I12 | CLI and MCP give the same result for the same command and args; every command is reachable from both, except that a send is reachable over MCP only through `acrm_send_email` and a sensitive command only through `acrm_run_sensitive` |
 | I13 | No two people share an email; no two companies share a domain |
 | I14 | Token and secret values never appear in the database, stdout, the log, or exports |
 | I15 | Running `setup` twice changes nothing the second time |
 | I16 | Every command prints exactly one JSON object on stdout, on success and on failure |
-| I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb |
+| I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb. A sensitive command is likewise reachable over MCP only through `acrm_run_sensitive`, and `acrm_run` refuses it, so a harness can require approval per tool |
 | I18 | I1, I2, and I3 still hold across a schema migration that adds a column and rebuilds a table |
 | I19 | A suppression is removed only by `suppression remove` with an attestation |
 
@@ -256,10 +256,11 @@ Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":fals
 
 `search` uses FTS5 and falls back to a LIKE scan when FTS5 is missing; `doctor` reports which.
 
-**MCP.** `acrm mcp` speaks JSON-RPC over stdio (hand-written; `initialize`, `ping`, `tools/list`, `tools/call`) and exposes three tools:
+**MCP.** `acrm mcp` speaks JSON-RPC over stdio (hand-written; `initialize`, `ping`, `tools/list`, `tools/call`) and exposes four tools:
 
 - `acrm_help`: the command list, or one command's schema
-- `acrm_run`: any command except a send
+- `acrm_run`: any command except a send and the sensitive commands
+- `acrm_run_sensitive`: only the sensitive commands (`policy set`, `agent update`, `suppression remove`, `email resolve`, `account connect|finish|disconnect`, `update`); it takes `attest_human`, the person's own words, and is annotated as having outside effects
 - `acrm_send_email`: the only tool that can send, annotated as having outside effects
 
 Identity comes from `ACRM_AGENT` in the server's env; the client name and version from `initialize` go into the evidence.

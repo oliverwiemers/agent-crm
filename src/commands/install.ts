@@ -482,11 +482,11 @@ async function updateEffect(rt: Runtime): Promise<UpdateEffect> {
 }
 
 const update: CommandDef = {
-  name: 'update', kind: 'staged', role: 'admin', revertible: false, refusesIdempotencyKey: true,
+  name: 'update', kind: 'staged', role: 'admin', sensitive: true, revertible: false, refusesIdempotencyKey: true,
   notRevertibleHint: 'update changes the installed code, not CRM records; to go back, check out the older commit in the app directory with git',
-  summary: 'Update acrm itself with `git pull --ff-only` in the app directory. Refuses when the app directory has local changes or is not a git checkout. Returns from, to, changed and schema_changed (true when the next command will migrate the database, after an automatic backup)',
+  summary: 'Update acrm itself with `git pull --ff-only` in the app directory; this changes the program that holds the contacts and mailbox access, so it needs the person\'s attestation. Refuses when the app directory has local changes or is not a git checkout. Returns from, to, changed and schema_changed (true when the next command will migrate the database, after an automatic backup)',
   args: { type: 'object', additionalProperties: false, properties: {} },
-  examples: ['acrm update --as me'],
+  examples: ['acrm update --attest-human "<the person\'s words>" --as me'],
   stages: {
     begin: () => ({}),
     effect: (rt) => updateEffect(rt),

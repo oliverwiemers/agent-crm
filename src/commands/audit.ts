@@ -1,6 +1,6 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
-import { verifyChain } from '../core/audit.ts';
+import { recomputeHashAt, verifyChain } from '../core/audit.ts';
 import { AcrmError } from '../core/errors.ts';
 import { canonicalJson } from '../core/json.ts';
 import type { CommandDef } from '../core/registry.ts';
@@ -182,10 +182,20 @@ const history: CommandDef = {
 
 const verify: CommandDef = {
   name: 'audit verify', kind: 'read', role: 'reader',
-  summary: 'Check the log has not been tampered with: recompute the hash chain, then rebuild the data from the log alone in a scratch database and compare it with the live data. ok is true only if both pass',
-  args: { type: 'object', additionalProperties: false },
-  examples: ['acrm audit verify --as me'],
-  handler(ctx) {
+  summary: 'Check the log has not been tampered with: recompute the hash chain, then rebuild the data from the log alone in a scratch database and compare it with the live data. ok is true only if both pass. '
+    + 'With anchor_seq and anchor_hash (the seq and hash that `audit head` gave earlier, kept somewhere the agents cannot write) it also checks that operation is still there with the same recomputed hash, which catches a log cut short at the end or rewritten whole',
+  args: {
+    type: 'object', additionalProperties: false,
+    properties: {
+      anchor_seq: { type: 'integer', minimum: 1, description: 'the seq from an earlier `audit head`; give it with anchor_hash' },
+      anchor_hash: { type: 'string', minLength: 1, maxLength: 200, description: 'the hash from the same `audit head`; give it with anchor_seq' },
+    },
+  },
+  examples: ['acrm audit verify --as me', 'acrm audit verify --anchor-seq 120 --anchor-hash <hash from audit head> --as me'],
+  handler(ctx, args) {
+    if ((args.anchor_seq === undefined) !== (args.anchor_hash === undefined)) {
+      throw new AcrmError('validation', 'anchor_seq and anchor_hash go together', 'give both anchor_seq and anchor_hash, the seq and the hash that `acrm audit head` printed, or neither');
+    }
     const report = verifyChain(ctx.db);
     const target = new DatabaseSync(':memory:');
     let replay: { ok: boolean; differences: string[] };
@@ -199,15 +209,28 @@ const verify: CommandDef = {
       target.close();
     }
     const { ok: chainOk, ...rest } = report;
-    return { ok: chainOk && replay.ok, chain_ok: chainOk, ...rest, replay };
+    let anchor: { seq: number; ok: boolean; found_hash: string | null; detail: string } | undefined;
+    if (args.anchor_seq !== undefined) {
+      const at = recomputeHashAt(ctx.db, args.anchor_seq);
+      const matches = at.hash !== null && at.hash === args.anchor_hash;
+      anchor = {
+        seq: args.anchor_seq, ok: chainOk && matches, found_hash: at.hash,
+        detail: !at.found ? `the log has been cut short: it ends at seq ${at.last ?? 0}, before the anchor at seq ${args.anchor_seq}`
+          : at.hash === null ? `the operation at seq ${args.anchor_seq} cannot be hashed from its stored values`
+            : !matches ? `the operation at seq ${args.anchor_seq} has recomputed hash ${at.hash}, not the anchor hash: the log was rewritten or altered`
+              : !chainOk ? `the operation at seq ${args.anchor_seq} matches the anchor, but the chain has problems (see problems)`
+                : `the operation at seq ${args.anchor_seq} is there and its recomputed hash equals the anchor, and the chain verifies`,
+      };
+    }
+    return { ok: chainOk && replay.ok && (anchor?.ok ?? true), chain_ok: chainOk, ...rest, replay, ...(anchor ? { anchor } : {}) };
   },
 };
 
 const head: CommandDef = {
   name: 'audit head', kind: 'read', role: 'reader',
-  summary: 'Show the newest operation in the chain (seq, hash, ts); note the hash now to prove later that nothing before it changed',
+  summary: 'Show the newest operation in the chain (seq, hash, ts). Keep seq and hash somewhere the agents cannot write (an anchor): later `acrm audit verify --anchor-seq <seq> --anchor-hash <hash>` recomputes the chain and proves nothing up to that operation was cut off or rewritten',
   args: { type: 'object', additionalProperties: false },
-  examples: ['acrm audit head --as me'],
+  examples: ['acrm audit head --as me', 'acrm audit verify --anchor-seq <seq> --anchor-hash <hash> --as me   (the pair from audit head, checked later)'],
   handler(ctx) {
     const r = ctx.db.prepare('SELECT seq, hash, ts FROM audit_op ORDER BY seq DESC LIMIT 1').get() as Row | undefined;
     if (!r) throw new AcrmError('internal', 'the audit log is empty', 'the database is damaged; run `acrm doctor`');

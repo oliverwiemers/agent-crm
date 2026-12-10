@@ -123,3 +123,25 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
   const changes = (db.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n;
   return { ok: problems.length === 0, ops, changes, head: prevHash, problems };
 }
+
+/**
+ * The hash of the op at `seq`, recomputed from the values stored in its row and its changes (not read from the stored `hash` column).
+ * `found` is false when the log has no such op; `hash` is null when the stored values cannot be hashed.
+ */
+export function recomputeHashAt(db: DatabaseSync, seq: number): { found: boolean; hash: string | null; last: number | null } {
+  const last = (db.prepare('SELECT max(seq) AS last FROM audit_op').get() as { last: number | null }).last;
+  const stmt = db.prepare('SELECT * FROM audit_op WHERE seq = ?');
+  stmt.setReadBigInts(true);
+  const raw = stmt.get(seq) as Raw | undefined;
+  if (raw === undefined) return { found: false, hash: null, last };
+  const { row, unsafe } = narrow(raw);
+  const changesStmt = db.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id');
+  changesStmt.setReadBigInts(true);
+  const changeRows = (changesStmt.all((row as unknown as OpRow).id) as Raw[]).map(narrow);
+  if (unsafe.length > 0 || changeRows.some((c) => c.unsafe.length > 0)) return { found: true, hash: null, last };
+  try {
+    return { found: true, hash: chainHash((row as unknown as OpRow).prev_hash, row as unknown as OpRow, changeRows.map((c) => c.row) as unknown as ChangeRow[]), last };
+  } catch {
+    return { found: true, hash: null, last };
+  }
+}

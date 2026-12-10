@@ -4,7 +4,7 @@ import { dirname, join } from 'node:path';
 import { AcrmError } from '../core/errors.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
 import { nearest } from '../core/suggest.ts';
-import { isBatchable } from '../core/registry.ts';
+import { isBatchable, mcpToolFor } from '../core/registry.ts';
 import type { CommandDef } from '../core/registry.ts';
 import type { Runtime } from '../core/types.ts';
 import type { Schema } from '../core/validate.ts';
@@ -83,7 +83,7 @@ const setup: CommandDef = {
       `Check the install: ${launcher} doctor`,
       `See every command: ${launcher} help (pass --as ${agent.name} after the command)`,
       ...skillSteps(skill),
-      `Optional, to use the CRM as MCP tools: ${launcher} mcp is the server (acrm_help, acrm_run, acrm_send_email); register it with mcp.snippet, which setup does not run for you`,
+      `Optional, to use the CRM as MCP tools: ${launcher} mcp is the server (acrm_help, acrm_run, acrm_run_sensitive, acrm_send_email); register it with mcp.snippet, which setup does not run for you`,
       `To send email, ask the person whether to connect Gmail or Outlook and follow ${join(ctx.rt.paths.appDir, 'docs', 'email-gmail.md')} or ${join(ctx.rt.paths.appDir, 'docs', 'email-outlook.md')}`,
     ];
     if (blocker) nextSteps.push(`${blocker} exists but is not a directory, so acrm was not linked there and it was left alone; use ${launcher} directly`);
@@ -145,7 +145,7 @@ const help: CommandDef = {
     if (args.command === undefined && args.verb === undefined) {
       return {
         commands: m.registry.list().map((d) => ({ name: d.name, summary: d.summary, kind: d.kind, role: d.role })).sort((a, b) => a.name.localeCompare(b.name)),
-        also: ['`acrm mcp` runs the MCP server (tools acrm_help, acrm_run, acrm_send_email); it is not a command in this list', '`acrm doctor` checks the install and says how to fix each problem'],
+        also: ['`acrm mcp` runs the MCP server (tools acrm_help, acrm_run, acrm_run_sensitive, acrm_send_email); it is not a command in this list', '`acrm doctor` checks the install and says how to fix each problem'],
       };
     }
     if (args.command === undefined) throw new AcrmError('validation', '"verb" needs "command"', 'give the whole name, for example `acrm help agent list`');
@@ -157,7 +157,7 @@ const help: CommandDef = {
     }
     return {
       name: def.name, summary: def.summary, kind: def.kind, role: def.role, usage: usageLine(def), args: def.args, positional: def.positional ?? [],
-      sensitive: def.sensitive === true, requires_reason: def.requiresReason === true, batchable: isBatchable(def), examples: def.examples ?? [],
+      sensitive: def.sensitive === true, requires_reason: def.requiresReason === true, batchable: isBatchable(def), mcp_tool: mcpToolFor(def), examples: def.examples ?? [],
     };
   },
 };

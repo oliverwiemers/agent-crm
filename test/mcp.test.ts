@@ -39,6 +39,7 @@ test('initialize negotiates the version and reports serverInfo', async (t) => {
     assert.match(r.result.instructions, /acrm_help/);
     assert.match(r.result.instructions, /ACRM_AGENT/);
     assert.match(r.result.instructions, /acrm_send_email/);
+    assert.match(r.result.instructions, /acrm_run_sensitive/);
   }
   for (const unknown of ['1999-01-01', '2026-07-28', 'banana']) {
     assert.equal((await mcp.request('initialize', { protocolVersion: unknown, capabilities: {}, clientInfo: CLIENT })).result.protocolVersion, '2025-11-25', unknown);
@@ -61,7 +62,7 @@ test('server/discover and per-request metadata serve the newest revision without
 
   const list = await mcp.request('tools/list', { _meta: MODERN_META });
   assert.equal(list.result.resultType, 'complete');
-  assert.equal(list.result.tools.length, 3);
+  assert.equal(list.result.tools.length, 4);
   assert.equal(typeof list.result.ttlMs, 'number');
   assert.ok(['public', 'private'].includes(list.result.cacheScope));
   const call = envelopeOf(await mcp.request('tools/call', { name: 'acrm_run', arguments: { command: 'agent whoami' }, _meta: MODERN_META }));
@@ -81,11 +82,11 @@ test('server/discover and per-request metadata serve the newest revision without
   assert.equal(legacy.result.ttlMs, undefined);
 });
 
-test('tools/list returns exactly acrm_help, acrm_run, acrm_send_email with input schemas', async (t) => {
+test('tools/list returns exactly acrm_help, acrm_run, acrm_run_sensitive, acrm_send_email with input schemas', async (t) => {
   const { mcp } = await started(t);
   const { result } = await mcp.request('tools/list');
-  assert.deepEqual(result.tools.map((x: any) => x.name), ['acrm_help', 'acrm_run', 'acrm_send_email']);
-  const [help, run, sendEmail] = result.tools;
+  assert.deepEqual(result.tools.map((x: any) => x.name), ['acrm_help', 'acrm_run', 'acrm_run_sensitive', 'acrm_send_email']);
+  const [help, run, sensitive, sendEmail] = result.tools;
   for (const tool of result.tools) {
     assert.equal(tool.inputSchema.type, 'object');
     assert.equal(tool.inputSchema.additionalProperties, false);
@@ -98,6 +99,14 @@ test('tools/list returns exactly acrm_help, acrm_run, acrm_send_email with input
   assert.deepEqual(Object.keys(run.inputSchema.properties).sort(), ['args', 'attest_human', 'command', 'fields', 'idempotency_key', 'reason', 'session']);
   assert.deepEqual(sendEmail.inputSchema.required, ['email_id', 'reason']);
   assert.deepEqual(Object.keys(sendEmail.inputSchema.properties).sort(), ['approval_code', 'attest_human', 'email_id', 'reason', 'session']);
+  assert.deepEqual(sensitive.inputSchema.required, ['command', 'attest_human']);
+  assert.deepEqual(Object.keys(sensitive.inputSchema.properties).sort(), ['args', 'attest_human', 'command', 'idempotency_key', 'reason', 'session']);
+  assert.deepEqual({ ro: sensitive.annotations.readOnlyHint, d: sensitive.annotations.destructiveHint, ow: sensitive.annotations.openWorldHint }, { ro: false, d: true, ow: true });
+  assert.match(sensitive.description, /attest_human/);
+  assert.match(sensitive.description, /own words/);
+  assert.match(sensitive.description, /confirm/);
+  assert.match(run.description, /acrm_run_sensitive/);
+  assert.match(run.description, /acrm_send_email/);
   assert.equal(help.annotations.readOnlyHint, true);
   assert.deepEqual({ ro: run.annotations.readOnlyHint, d: run.annotations.destructiveHint, ow: run.annotations.openWorldHint }, { ro: false, d: true, ow: false });
   assert.deepEqual({ ro: sendEmail.annotations.readOnlyHint, ow: sendEmail.annotations.openWorldHint }, { ro: false, ow: true });
@@ -211,7 +220,7 @@ test('acrm_send_email follows the same approval flow as the CLI', async (t) => {
     assert.equal((db.raw.prepare('SELECT interface FROM audit_op WHERE id = ?').get(sent.op) as any).interface, 'mcp');
   } finally { db.close(); }
   // schema failures are results the model can read
-  for (const args of [{}, { email_id: d.id }, { email_id: 5, reason: 'r' }, { email_id: d.id, reason: 'r', extra: 1 }]) {
+  for (const args of [{}, { email_id: 5, reason: 'r' }, { email_id: d.id, reason: 'r', extra: 1 }]) {
     const r = await callTool(mcp, 'acrm_send_email', args);
     assert.equal(r.result.isError, true, JSON.stringify(args));
     assert.equal(envelopeOf(r).error.code, 'usage');
@@ -438,7 +447,7 @@ test('refusals made by the front end are logged like the CLI logs its own, and c
     ['acrm_run', { command: 'email send', args: { id: 'eml_x', apiKey: 'SECRET-1' } }, 'usage: email send'],
     ['acrm_run', {}, 'acrm_run'],
     ['acrm_run', { command: 5, reason: 'r' }, 'acrm_run'],
-    ['acrm_send_email', { email_id: 'eml_x' }, 'acrm_send_email'],
+    ['acrm_send_email', { reason: 'r' }, 'acrm_send_email'],
   ];
   const seen: any[] = [];
   for (const [tool, args, command] of attempts) {
@@ -477,4 +486,77 @@ test('an unknown command is refused by the same code as the CLI: same message, h
     assert.match(viaMcp.op, /^op_/);
   }
   assert.match(envelopeOf(await callTool(mcp, 'acrm_run', { command: 'person addd' })).error.hint, /did you mean `acrm person add`/);
+});
+
+const sensitiveCommands = (env: TestEnv) => env.registry.list().filter((d) => d.sensitive);
+
+test('I17: acrm_run refuses every sensitive command and names acrm_run_sensitive; the refusal is logged with an op', async (t) => {
+  const { env, mcp } = await started(t);
+  const defs = sensitiveCommands(env);
+  assert.ok(defs.length >= 7, defs.map((d) => d.name).join(', '));
+  for (const def of defs) {
+    const e = envelopeOf(await callTool(mcp, 'acrm_run', { command: def.name, args: { secret: 'S-1' }, reason: 'try', attest_human: 'I approve' }));
+    assert.equal(e.ok, false, def.name);
+    assert.equal(e.error.code, 'usage', def.name);
+    assert.match(e.error.hint, /acrm_run_sensitive/, def.name);
+    assert.match(e.op, /^op_/, def.name);
+    const op = await env.ok('audit show', { op: e.op });
+    assert.deepEqual({ interface: op.interface, command: op.command, ok: op.ok, error: op.error_code, change_count: op.change_count }, { interface: 'mcp', command: `usage: ${def.name}`, ok: false, error: 'usage', change_count: 0 });
+    assert.deepEqual(op.args, { _arg_names: ['secret'] });
+  }
+  // nothing ran
+  assert.equal((await env.ok('policy get', { key: 'email.send_mode' })).value, 'ask');
+});
+
+test('I17: acrm_run_sensitive refuses every non-sensitive command and names the right tool', async (t) => {
+  const { env, mcp } = await started(t);
+  for (const def of env.registry.list().filter((d) => !d.sensitive)) {
+    const e = envelopeOf(await callTool(mcp, 'acrm_run_sensitive', { command: def.name, args: {}, attest_human: 'I approve' }));
+    assert.equal(e.ok, false, def.name);
+    assert.equal(e.error.code, 'usage', def.name);
+    assert.match(e.error.hint, def.sends ? /acrm_send_email/ : /acrm_run\b(?!_)/, def.name);
+    assert.match(e.op, /^op_/, def.name);
+    assert.equal((await env.ok('audit show', { op: e.op })).command, `usage: ${def.name}`);
+  }
+  // an unknown command gets the same refusal as through acrm_run
+  const viaRun = envelopeOf(await callTool(mcp, 'acrm_run', { command: 'frobnicate' }));
+  const viaSensitive = envelopeOf(await callTool(mcp, 'acrm_run_sensitive', { command: 'frobnicate', attest_human: 'x' }));
+  assert.deepEqual({ ...viaSensitive, op: undefined }, { ...viaRun, op: undefined });
+});
+
+test('acrm_run_sensitive policy set with attest_human succeeds and the op records the attestation and interface mcp', async (t) => {
+  const { env, mcp } = await started(t);
+  const e = envelopeOf(await callTool(mcp, 'acrm_run_sensitive', { command: 'policy set', args: { key: 'email.daily_cap', value: 7 }, reason: 'the person asked', attest_human: 'Yes, set the daily cap to 7', session: 's9' }));
+  assert.equal(e.ok, true, JSON.stringify(e));
+  const op = await env.ok('audit show', { op: e.op });
+  assert.deepEqual({ interface: op.interface, attest: op.attest_human, reason: op.reason, session: op.session, command: op.command }, { interface: 'mcp', attest: 'Yes, set the daily cap to 7', reason: 'the person asked', session: 's9', command: 'policy set' });
+  assert.equal((await env.ok('policy get', { key: 'email.daily_cap' })).value, 7);
+});
+
+test('acrm_run_sensitive without attest_human answers attestation_required, identical to the CLI envelope', async (t) => {
+  const { env, mcp } = await started(t);
+  const before = (await env.ok('policy get', { key: 'email.daily_cap' })).value;
+  const viaMcp = envelopeOf(await callTool(mcp, 'acrm_run_sensitive', { command: 'policy set', args: { key: 'email.daily_cap', value: 7 }, reason: 'r' }));
+  const viaCli = JSON.parse((await env.cli(['policy', 'set', 'email.daily_cap', '7', '--reason', 'r', '--as', 'tester'])).stdout);
+  assert.equal(viaMcp.error.code, 'attestation_required');
+  assert.deepEqual({ ...viaMcp, op: undefined }, { ...viaCli, op: undefined });
+  assert.match(viaMcp.op, /^op_/);
+  assert.equal((await env.ok('policy get', { key: 'email.daily_cap' })).value, before);
+});
+
+test('acrm_send_email without reason answers reason_required, identical to the CLI envelope', async (t) => {
+  const { env, mcp } = await started(t);
+  await addAccount(env);
+  const d = await env.ok('email draft', { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi' });
+  const viaMcp = envelopeOf(await callTool(mcp, 'acrm_send_email', { email_id: d.id }));
+  const viaCli = JSON.parse((await env.cli(['email', 'send', d.id, '--as', 'tester'])).stdout);
+  assert.equal(viaMcp.error.code, 'reason_required');
+  assert.deepEqual({ ...viaMcp, op: undefined }, { ...viaCli, op: undefined });
+});
+
+test('help <command> reports mcp_tool for an ordinary, a sensitive and a sending command', async (t) => {
+  const { mcp } = await started(t);
+  for (const [command, tool] of [['person add', 'acrm_run'], ['batch', 'acrm_run'], ['policy set', 'acrm_run_sensitive'], ['account connect', 'acrm_run_sensitive'], ['email send', 'acrm_send_email']]) {
+    assert.equal(envelopeOf(await callTool(mcp, 'acrm_help', { command })).data.mcp_tool, tool, command);
+  }
 });

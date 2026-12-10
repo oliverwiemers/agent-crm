@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { HARNESSES, renderSkill, SHARED_AGENT_NAME, shellWord } from '../src/commands/install.ts';
 import { realGateway } from '../src/email/gateway.ts';
 import { readSecret, writeSecret } from '../src/email/secrets.ts';
-import { addAccount, fakeFetch, fakeMail, idToken, makeEnv } from './helpers.ts';
+import { addAccount, fakeFetch, fakeMail, idToken, makeEnv, mcpSession } from './helpers.ts';
 import type { FetchReply, TestEnv } from './helpers.ts';
 
 const SKILL_TEMPLATE = readFileSync(new URL('../skill/SKILL.md', import.meta.url), 'utf8');
@@ -411,6 +411,8 @@ test('doctor and update appear in help with their kinds', async (t) => {
 
 // ---- update ----
 
+const ATTEST = { attestHuman: 'Yes, update acrm to the newest version' };
+
 function git(cwd: string, ...args: string[]): string {
   const r = spawnSync('git', ['-c', 'user.name=t', '-c', 'user.email=t@example.com', '-c', 'commit.gpgsign=false', ...args], { cwd, encoding: 'utf8', env: { PATH: process.env.PATH!, HOME: cwd, GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_SYSTEM: '/dev/null' } });
   assert.equal(r.status, 0, `git ${args.join(' ')}: ${r.stderr}`);
@@ -445,11 +447,11 @@ test('update reports from and to commits, and whether the next command migrates'
   t.after(env.dispose);
   env.rt.paths.appDir = app;
   const from = git(app, 'rev-parse', 'HEAD');
-  const same = await env.ok('update');
+  const same = await env.ok('update', {}, ATTEST);
   assert.deepEqual({ from: same.from, to: same.to, changed: same.changed }, { from, to: from, changed: false });
   newUpstreamCommit(upstream, 99);
   const to = git(upstream, 'rev-parse', 'HEAD');
-  const out = await env.ok('update');
+  const out = await env.ok('update', {}, ATTEST);
   assert.deepEqual({ from: out.from, to: out.to, changed: out.changed, schema_changed: out.schema_changed }, { from, to, changed: true, schema_changed: true });
   assert.equal(git(app, 'rev-parse', 'HEAD'), to);
   assert.match(out.next, /doctor/);
@@ -461,10 +463,10 @@ test('update says schema_changed false when the new code has the same schema, an
   t.after(env.dispose);
   env.rt.paths.appDir = app;
   newUpstreamCommit(upstream, 1);
-  assert.equal((await env.ok('update')).schema_changed, false);
+  assert.equal((await env.ok('update', {}, ATTEST)).schema_changed, false);
   writeFileSync(join(upstream, 'src', 'cli.ts'), 'not javascript at all (');
   git(upstream, 'commit', '-q', '-am', 'broken');
-  assert.equal((await env.ok('update')).schema_changed, null);
+  assert.equal((await env.ok('update', {}, ATTEST)).schema_changed, null);
 });
 
 test('update refuses with conflict when the app directory has local changes or is not a git checkout', async (t) => {
@@ -475,7 +477,7 @@ test('update refuses with conflict when the app directory has local changes or i
   newUpstreamCommit(upstream, 1);
   const before = git(app, 'rev-parse', 'HEAD');
   writeFileSync(join(app, 'a.txt'), 'edited');
-  const dirty = await env.run('update');
+  const dirty = await env.run('update', {}, ATTEST);
   assert.equal(dirty.ok, false);
   assert.equal((dirty as { error: { code: string } }).error.code, 'conflict');
   assert.match((dirty as { error: { message: string } }).error.message, /local changes/);
@@ -485,7 +487,7 @@ test('update refuses with conflict when the app directory has local changes or i
   const plain = mkdtempSync(join(tmpdir(), 'acrm-nogit-'));
   t.after(() => rmSync(plain, { recursive: true, force: true }));
   env.rt.paths.appDir = plain;
-  const none = await env.run('update');
+  const none = await env.run('update', {}, ATTEST);
   assert.equal((none as { error: { code: string } }).error.code, 'conflict');
   assert.match((none as { error: { message: string } }).error.message, /not a git checkout/);
 });
@@ -496,7 +498,7 @@ test('update: a pull that fails is provider_error with git\'s message', async (t
   t.after(env.dispose);
   env.rt.paths.appDir = app;
   git(app, 'remote', 'set-url', 'origin', join(app, '..', 'gone'));
-  const out = await env.run('update');
+  const out = await env.run('update', {}, ATTEST);
   assert.equal(out.ok, false);
   assert.equal((out as { error: { code: string } }).error.code, 'provider_error');
   assert.match((out as { error: { message: string } }).error.message, /^git said: .*(fatal|error)/is);
@@ -637,7 +639,7 @@ test('update ignores GIT_* variables of the caller', async (t) => {
   t.after(env.dispose);
   env.rt.paths.appDir = app;
   newUpstreamCommit(upstream, 1);
-  const out = await env.ok('update');
+  const out = await env.ok('update', {}, ATTEST);
   assert.equal(out.changed, true);
   assert.equal(git(app, 'rev-parse', 'HEAD'), git(upstream, 'rev-parse', 'HEAD'));
 });
@@ -652,7 +654,7 @@ test('update on a detached HEAD or a branch with no upstream is a clear provider
     if (kind === 'detached') git(app, 'checkout', '-q', '--detach');
     else git(app, 'checkout', '-q', '-b', 'feature');
     const before = git(app, 'rev-parse', 'HEAD');
-    const out = await env.run('update');
+    const out = await env.run('update', {}, ATTEST);
     assert.equal(out.ok, false, kind);
     const error = (out as { error: { code: string; message: string; hint: string } }).error;
     assert.equal(error.code, 'provider_error', kind);
@@ -660,4 +662,51 @@ test('update on a detached HEAD or a branch with no upstream is a clear provider
     assert.match(error.hint, /upstream|network/, kind);
     assert.equal(git(app, 'rev-parse', 'HEAD'), before, kind);
   }
+});
+
+test('update is sensitive: without --attest-human it is attestation_required and runs no git command; with it, it works as before', async (t) => {
+  const { upstream, app } = appRepo(t);
+  const env = makeEnv();
+  t.after(env.dispose);
+  env.rt.paths.appDir = app;
+  const from = git(app, 'rev-parse', 'HEAD');
+  newUpstreamCommit(upstream, 7);
+  const to = git(upstream, 'rev-parse', 'HEAD');
+  const refused = await env.run('update');
+  assert.equal(refused.ok, false);
+  assert.equal((refused as any).error.code, 'attestation_required');
+  assert.equal(git(app, 'rev-parse', 'HEAD'), from, 'nothing was pulled');
+  const cli = JSON.parse((await env.cli(['update', '--as', 'tester'])).stdout);
+  assert.equal(cli.error.code, 'attestation_required');
+  assert.equal(git(app, 'rev-parse', 'HEAD'), from);
+  const done = await env.ok('update', {}, ATTEST);
+  assert.equal(done.to, to);
+  const help = await env.ok('help', { command: 'update' });
+  assert.equal(help.sensitive, true);
+  assert.equal(help.mcp_tool, 'acrm_run_sensitive');
+  assert.equal(help.batchable, false);
+});
+
+test('update over MCP: acrm_run refuses it and names acrm_run_sensitive; acrm_run_sensitive runs it', async (t) => {
+  const { upstream, app } = appRepo(t);
+  const env = makeEnv({ env: { ACRM_AGENT: 'tester' } });
+  t.after(env.dispose);
+  env.rt.paths.appDir = app;
+  await env.ok('agent whoami');
+  const from = git(app, 'rev-parse', 'HEAD');
+  newUpstreamCommit(upstream, 7);
+  const to = git(upstream, 'rev-parse', 'HEAD');
+  const mcp = mcpSession(env);
+  t.after(() => mcp.end());
+  const call = async (name: string, args: unknown): Promise<any> => (await mcp.request('tools/call', { name, arguments: args })).result.structuredContent;
+  const refused = await call('acrm_run', { command: 'update', attest_human: 'Yes' });
+  assert.equal(refused.error.code, 'usage');
+  assert.match(refused.error.hint, /acrm_run_sensitive/);
+  assert.equal(git(app, 'rev-parse', 'HEAD'), from);
+  const bare = await call('acrm_run_sensitive', { command: 'update' });
+  assert.equal(bare.error.code, 'attestation_required');
+  assert.equal(git(app, 'rev-parse', 'HEAD'), from);
+  const ok = await call('acrm_run_sensitive', { command: 'update', attest_human: 'Yes, update acrm to the newest version' });
+  assert.equal(ok.ok, true, JSON.stringify(ok));
+  assert.equal(ok.data.to, to);
 });

@@ -1,5 +1,5 @@
 /**
- * The MCP server: newline-delimited JSON-RPC 2.0 on stdio, three tools over the same registry and pipeline as the CLI.
+ * The MCP server: newline-delimited JSON-RPC 2.0 on stdio, four tools over the same registry and pipeline as the CLI.
  *
  * Specification pages read for this file (2026-12-10; where they disagreed with the researcher's notes the pages decided):
  *   https://modelcontextprotocol.io/specification/2025-11-25/basic/lifecycle      (initialize, version negotiation, initialized)
@@ -18,7 +18,8 @@
 import { StringDecoder } from 'node:string_decoder';
 import { AcrmError } from './core/errors.ts';
 import { execute, refuse } from './core/pipeline.ts';
-import type { Registry } from './core/registry.ts';
+import { mcpToolFor } from './core/registry.ts';
+import type { McpTool, Registry } from './core/registry.ts';
 import type { Envelope, Globals, Invocation, Runtime } from './core/types.ts';
 import { validate } from './core/validate.ts';
 import type { Schema } from './core/validate.ts';
@@ -44,8 +45,8 @@ const INVALID_PARAMS = -32602;
 const INTERNAL_ERROR = -32603;
 const UNSUPPORTED_VERSION = -32022;
 
-const INSTRUCTIONS = 'Call acrm_help first: it lists the CRM commands. Your identity is the server\'s ACRM_AGENT setting; it cannot be passed in a call. '
-  + 'Emails are sent only with acrm_send_email, never through acrm_run.';
+const INSTRUCTIONS = 'Call acrm_help first: it lists the CRM commands and names the tool that runs each (mcp_tool). Your identity is the server\'s ACRM_AGENT setting; it cannot be passed in a call. '
+  + 'Commands that need the person\'s approval (policy, agents, accounts, lifting an email block) run only with acrm_run_sensitive, and emails are sent only with acrm_send_email; acrm_run refuses both.';
 
 const helpArgs: Schema = {
   type: 'object', additionalProperties: false,
@@ -63,6 +64,17 @@ const runArgs: Schema = {
     fields: { type: 'array', minItems: 1, items: { type: 'string', minLength: 1 }, description: 'keep only these fields of each record in the answer' },
   },
 };
+const sensitiveArgs: Schema = {
+  type: 'object', additionalProperties: false, required: ['command', 'attest_human'],
+  properties: {
+    command: { type: 'string', minLength: 1, maxLength: 100, description: 'a sensitive command, for example "policy set"; acrm_help shows which commands are sensitive' },
+    args: runArgs.properties!.args!,
+    reason: { type: 'string', description: 'why this change is made; the log keeps it. Some commands require it' },
+    attest_human: { type: 'string', description: 'the person\'s own words approving this exact action, quoted as they said them. Never invent it' },
+    session: runArgs.properties!.session!,
+    idempotency_key: runArgs.properties!.idempotency_key!,
+  },
+};
 const sendArgs: Schema = {
   type: 'object', additionalProperties: false, required: ['email_id', 'reason'],
   properties: {
@@ -74,7 +86,11 @@ const sendArgs: Schema = {
   },
 };
 
-interface Tool { name: string; description: string; inputSchema: Schema; annotations: Record<string, boolean> }
+/**
+ * `inputSchema` is what the model is told. `optional` names declared-required fields the front end does not enforce: a call without them goes to the
+ * pipeline, which answers `reason_required` or `attestation_required` exactly as the command line does.
+ */
+interface Tool { name: McpTool | 'acrm_help'; description: string; inputSchema: Schema; annotations: Record<string, boolean>; optional?: string[] }
 
 const TOOLS: Tool[] = [
   {
@@ -88,9 +104,18 @@ const TOOLS: Tool[] = [
     name: 'acrm_run',
     description: 'Run one CRM command, for example command "person add" with args {"name":"Ada","email":"ada@example.com"}. The answer is an envelope: '
       + '{ok:true,data,op} or {ok:false,error:{code,message,hint,details}}; on an error follow the hint. Every change is logged under your agent identity and can be undone with "audit revert". '
-      + 'Give a reason with writes. Use the "batch" command for many writes as one all-or-nothing operation. It cannot send email (use acrm_send_email). Call acrm_help first.',
+      + 'Give a reason with writes. Use the "batch" command for many writes as one all-or-nothing operation. Sensitive commands (policy, agents, accounts) run with acrm_run_sensitive and emails are sent with acrm_send_email; this tool refuses both. Call acrm_help first.',
     inputSchema: runArgs,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
+  },
+  {
+    name: 'acrm_run_sensitive',
+    description: 'Run a command that changes what the CRM may do: policy set, agent update, suppression remove, email resolve, account connect, finish or disconnect. acrm_help marks them (mcp_tool). '
+      + 'attest_human holds the person\'s own words approving this exact action; ask the person, quote them, never invent it. Your harness may ask the person to confirm this call. '
+      + 'The answer is the envelope acrm_run gives. Other commands are refused: use acrm_run.',
+    inputSchema: sensitiveArgs,
+    annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    optional: ['attest_human'],
   },
   {
     name: 'acrm_send_email',
@@ -99,6 +124,7 @@ const TOOLS: Tool[] = [
       + 'The answer is the same envelope acrm_run gives.',
     inputSchema: sendArgs,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: true },
+    optional: ['reason'],
   },
 ];
 
@@ -146,7 +172,8 @@ function toolResult(envelope: Envelope): Json {
 
 /** What a call to the tool must look like; a misfit is a `usage` refusal the model can read and correct. */
 function checkArguments(tool: Tool, raw: unknown): { ok: true; value: Json } | { ok: false; error: AcrmError } {
-  const checked = validate(tool.inputSchema, raw === undefined ? {} : raw);
+  const enforced: Schema = { ...tool.inputSchema, required: (tool.inputSchema.required ?? []).filter((name) => !(tool.optional ?? []).includes(name)) };
+  const checked = validate(enforced, raw === undefined ? {} : raw);
   if (checked.ok) return { ok: true, value: checked.value as Json };
   const first = checked.errors[0]!;
   const where = first.path === '' ? 'arguments' : first.path;
@@ -184,8 +211,15 @@ async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: Json | 
   }
   const command = (a.command as string).trim().split(/\s+/).join(' ');
   const args = isObject(a.args) ? a.args : {};
-  if (registry.get(command)?.sends) {
-    return refuse(rt, registry, invocation(command, args, globalsFrom(a)), new AcrmError('usage', `"${command}" sends email and cannot be run with acrm_run`, 'send a drafted email with the acrm_send_email tool (email_id and reason); draft it first with acrm_run, command "email draft"'));
+  const def = registry.get(command);
+  // A command runs only through the tool its definition names; the others refuse it, name that tool, and log the refusal.
+  if (def !== undefined && mcpToolFor(def) !== tool.name) {
+    const right = mcpToolFor(def);
+    const why = def.sends ? 'sends email' : def.sensitive ? 'needs the person\'s attestation' : 'is not a sensitive command';
+    const how = right === 'acrm_send_email' ? 'send a drafted email with the acrm_send_email tool (email_id and reason); draft it first with acrm_run, command "email draft"'
+      : right === 'acrm_run_sensitive' ? 'run it with the acrm_run_sensitive tool: ask the person, then pass their own words as attest_human'
+        : 'run it with the acrm_run tool';
+    return refuse(rt, registry, invocation(command, args, globalsFrom(a)), new AcrmError('usage', `"${command}" ${why} and cannot be run with ${tool.name}`, how));
   }
   return run(command, args, globalsFrom(a));
 }
