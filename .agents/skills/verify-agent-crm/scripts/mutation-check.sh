@@ -26,6 +26,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -1927,6 +1928,22 @@ if list_only_raw not in ("", "0", "1"):
     sys.exit(2)
 list_only = list_only_raw == "1"
 
+
+def parse_verify_timeout(raw: str) -> int:
+    """Parse MUTANT_VERIFY_TIMEOUT (seconds, positive integer). Empty/unset means 600."""
+    if raw == "":
+        return 600
+    if not (raw.isascii() and raw.isdigit()) or raw.startswith("0"):
+        print(
+            f"FAIL: invalid MUTANT_VERIFY_TIMEOUT={raw!r}: expected a positive integer number of seconds (e.g. 600)",
+            file=sys.stderr,
+        )
+        sys.exit(2)
+    return int(raw)
+
+
+verify_timeout = parse_verify_timeout(os.environ.get("MUTANT_VERIFY_TIMEOUT", ""))
+
 # Select by index in the fixed MUTANTS order; skipped mutants never enter the run loop,
 # so they cannot be counted as caught, missed, or wrong-step.
 if shard is None:
@@ -1948,16 +1965,32 @@ orig_crm = (source_dir / "crm").read_text(encoding="utf-8")
 orig_demo = (source_dir / "demo.json").read_text(encoding="utf-8")
 
 
+class VerifyTimeout(Exception):
+    pass
+
+
 def run_verify_against(repo_copy: Path, ev_dir: Path) -> Tuple[int, Optional[str], str]:
+    """Run verify-loop.sh against repo_copy. Raises VerifyTimeout after verify_timeout seconds,
+    having killed the whole process group so no verify-loop child keeps running."""
     env = os.environ.copy()
     env["VERIFY_EVIDENCE_DIR"] = str(ev_dir)
-    proc = subprocess.run(
+    proc = subprocess.Popen(
         [str(verify_script), str(repo_copy)],
         env=env,
-        capture_output=True,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
         text=True,
-        timeout=120,
+        start_new_session=True,
     )
+    try:
+        proc.communicate(timeout=verify_timeout)
+    except subprocess.TimeoutExpired:
+        try:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
+            pass
+        proc.communicate()
+        raise VerifyTimeout()
     summaries = sorted(ev_dir.glob("run.*/summary.json"))
     if len(summaries) != 1:
         return proc.returncode, None, f"expected 1 per-run summary.json, found {len(summaries)}"
@@ -1978,7 +2011,15 @@ try:
     ctrl_crm.write_text(orig_crm, encoding="utf-8")
     ctrl_crm.chmod(ctrl_crm.stat().st_mode | stat.S_IXUSR)
     (ctrl_repo / "demo.json").write_text(orig_demo, encoding="utf-8")
-    ctrl_rc, ctrl_failed, ctrl_detail = run_verify_against(ctrl_repo, ctrl_ev)
+    try:
+        ctrl_rc, ctrl_failed, ctrl_detail = run_verify_against(ctrl_repo, ctrl_ev)
+    except VerifyTimeout:
+        print(
+            f"[FAIL] control (unmutated) timed out after {verify_timeout}s; "
+            f"raise MUTANT_VERIFY_TIMEOUT (seconds, default 600) if the verify loop is just slow",
+            file=sys.stderr,
+        )
+        sys.exit(1)
     if ctrl_rc != 0 or ctrl_failed is not None:
         print(f"[FAIL] control (unmutated) exited {ctrl_rc}: {ctrl_detail}", file=sys.stderr)
         sys.exit(1)
@@ -1986,6 +2027,7 @@ try:
 
     caught = 0
     missed: List[str] = []
+    timed_out: List[str] = []
     wrong_step: List[str] = []
     group_counts: dict[str, List[int]] = {}
 
@@ -2003,7 +2045,13 @@ try:
         m_crm.chmod(m_crm.stat().st_mode | stat.S_IXUSR)
         (m_repo / "demo.json").write_text(orig_demo, encoding="utf-8")
 
-        rc, failed_step, detail = run_verify_against(m_repo, m_ev)
+        try:
+            rc, failed_step, detail = run_verify_against(m_repo, m_ev)
+        except VerifyTimeout:
+            # A mutant that hangs the verify loop is never counted as caught.
+            timed_out.append(name)
+            print(f"[TIMEOUT] ({group}) {name}: verify loop killed after {verify_timeout}s (expected failed_step={expected_step}); not caught")
+            continue
         if rc == 0:
             missed.append(name)
             print(f"[MISSED] ({group}) {name}: exited 0 (expected failed_step={expected_step})")
@@ -2020,9 +2068,11 @@ try:
     print(f"Mutation check summary: {caught}/{len(selected_mutants)} caught on expected step ({breakdown})")
     if missed:
         print(f"Uncaught mutants: {', '.join(missed)}", file=sys.stderr)
+    if timed_out:
+        print(f"Timed out (not caught, MUTANT_VERIFY_TIMEOUT={verify_timeout}s): {', '.join(timed_out)}", file=sys.stderr)
     if wrong_step:
         print(f"Wrong failing step: {', '.join(wrong_step)}", file=sys.stderr)
-    if missed or wrong_step:
+    if missed or timed_out or wrong_step:
         sys.exit(1)
 finally:
     shutil.rmtree(tmp_root, ignore_errors=True)

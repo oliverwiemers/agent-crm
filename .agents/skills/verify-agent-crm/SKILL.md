@@ -37,6 +37,7 @@ To verify mutant detection after changing `verify-loop.sh` or `crm` (also accept
 - `VERIFY_PYTHON` (`verify-loop.sh`, `mutation-check.sh`): Python 3.9+ executable for the driver scripts (default: `python3`).
 - `MUTANT_SHARD` (`mutation-check.sh`): `k/n` (1-based, `1 <= k <= n`) runs only the mutants at index `i` with `i % n == k-1` in the script's fixed order, prints `shard k/n: X of Y mutants`, and the summary counts only that shard. The unmutated control run still runs in every shard. Unset or empty runs all mutants; an invalid value exits 2 before anything runs. CI's `mutants` job sets it from the `shard` matrix in `.github/workflows/verify.yml`.
 - `MUTANT_LIST_ONLY` (`mutation-check.sh`): `1` prints the selected mutant names (one per line, respecting `MUTANT_SHARD`) and exits 0 without running the control or any mutant.
+- `MUTANT_VERIFY_TIMEOUT` (`mutation-check.sh`): per-run timeout in seconds (positive integer, default 600) for each `verify-loop.sh` subprocess, control and mutants alike. On timeout the whole process group is killed; a timed-out control fails the script (exit 1) with a message naming the limit, and a timed-out mutant is reported as `[TIMEOUT]` and counted as not caught. An invalid value exits 2 before anything runs.
 
 ## Evidence
 
