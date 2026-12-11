@@ -15,7 +15,7 @@ The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-cr
 ## What your agents can do with it
 
 - Keep people, companies, deals, tasks and notes, and find them again by name, tag or words in a note.
-- Start each session with a short brief: what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
+- Start each session with a short brief: which people are due a call, email or meeting (you give each person a tier, such as every 3, 7 or 30 days), what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
 - Import a list of contacts in one step, all or nothing (the agent first turns your spreadsheet into one JSON object per line).
 - Draft emails for you, and send them from your own Gmail or Outlook address once you have connected it (see below).
 - Tell you what happened: who changed what, when and why.

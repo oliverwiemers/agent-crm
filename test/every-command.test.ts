@@ -53,6 +53,7 @@ const TABLE: Table = {
   search: () => ({ args: { query: 'ada' } }),
   context: (f) => ({ args: { id: f.person } }),
   brief: () => ({ args: {} }),
+  'cadence due': () => ({ args: {} }),
   'audit log': () => ({ args: {} }),
   'audit show': (f) => ({ args: { op: f.revertible } }),
   'audit history': (f) => ({ args: { id: f.company } }),

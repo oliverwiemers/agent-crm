@@ -8,6 +8,7 @@ import { presentPerson } from './people.ts';
 import { ensureLowerFunction, present, requireRow, tableForId } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
 import { cutText } from '../core/validate.ts';
+import { cadenceDue } from './cadence.ts';
 
 type Row = Record<string, unknown>;
 
@@ -150,7 +151,7 @@ const taskBrief = (r: Row): Row => ({ id: r.id, title: r.title, due_at: r.due_at
 
 const brief: CommandDef = {
   name: 'brief', kind: 'read', role: 'reader',
-  summary: `The call to make at the start of a session: open tasks overdue or due today (UTC), deals by stage and currency with totals, open deals with no activity in ${STALE_DEAL_DAYS} days, counts of draft, failed and unknown emails, and what each agent did in the last 24 hours. Each capped list is {items, total, truncated}`,
+  summary: `The call to make at the start of a session: the people whose relationship clock has run out (cadence, most overdue first), open tasks overdue or due today (UTC), deals by stage and currency with totals, open deals with no activity in ${STALE_DEAL_DAYS} days, counts of draft, failed and unknown emails, and what each agent did in the last 24 hours. Each capped list is {items, total, truncated}`,
   args: { type: 'object', additionalProperties: false, properties: {} },
   examples: ['acrm brief --as me'],
   handler(ctx) {
@@ -179,7 +180,9 @@ const brief: CommandDef = {
     const since = new Date(Date.parse(now) - DAY_MS).toISOString();
     const agents = rowsOf(ctx, `SELECT agent_name AS agent, SUM(ok = 1 AND change_count > 0) AS writes, SUM(ok = 0) AS failures FROM audit_op
       WHERE ts >= ? AND agent_name IS NOT NULL GROUP BY agent_name HAVING writes > 0 OR failures > 0 ORDER BY writes DESC, agent_name`, since);
+    const { due, total, truncated } = cadenceDue(ctx, { asOf: now, limit: DEFAULT_LIMIT });
     return {
+      cadence: { items: due, total, truncated },
       tasks: { overdue: mapItems(overdue, taskBrief), due_today: mapItems(dueToday, taskBrief) },
       deals: { by_stage: byStage, stale: staleDeals },
       emails,

@@ -314,7 +314,7 @@ function addProperties(spec: EntitySpec, nullable: boolean): Record<string, Sche
   return props;
 }
 
-function encodeCursor(row: Row): string {
+export function encodeCursor(row: Row): string {
   return Buffer.from(JSON.stringify([row.created_at, row.id])).toString('base64url');
 }
 
