@@ -6,6 +6,7 @@ import { tmpdir } from 'node:os';
 import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
 import { checkAnchorFile, syncAnchorFile } from '../src/core/anchor-file.ts';
+import { recomputeHashAt } from '../src/core/audit.ts';
 import { makeEnv, rawConnection } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
 import { RUNS } from './property/arbitraries.ts';
@@ -309,9 +310,9 @@ test('doctor: no policy is ok; a missing file, an unreadable file, a bad line an
   assert.equal((await anchorCheckOf(env)).check.ok, true);
 });
 
-test('property: with the policy set, every line passes the check, one line per distinct head, and the last verify is ok', async () => {
+test('I22: with the policy set, every line equals the recomputed hash at its seq, one line per distinct head, and after a stored value changes verify is not ok and the file is unchanged', async () => {
   const step = fc.constantFrom('company', 'person', 'verify');
-  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 10 }), async (steps) => {
+  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 10 }), fc.nat(10_000), async (steps, victim) => {
     const env = makeEnv();
     const dir = mkdtempSync(join(tmpdir(), 'acrm-anchor-prop-'));
     try {
@@ -339,6 +340,22 @@ test('property: with the policy set, every line passes the check, one line per d
         assert.equal(checked.checkpoints, heads.size);
       } finally { raw.close(); }
       assert.equal(lines(file).length, heads.size);
+      await env.ok('company add', { name: 'After the last line' }); // a head the file does not hold yet, so a verify that passed would add it
+      const raw2 = rawConnection(env.rt);
+      try {
+        for (const l of lines(file)) {
+          const [seq, hash] = l.split(':') as [string, string];
+          assert.equal(recomputeHashAt(raw2, Number(seq)).hash, hash, `line ${l} equals the recomputed hash`);
+        }
+        // change one stored value of any operation, with the append-only triggers out of the way
+        const last = (raw2.prepare('SELECT max(seq) AS n FROM audit_op').get() as { n: number }).n;
+        for (const name of ['audit_op_upd', 'audit_op_del', 'audit_change_upd', 'audit_change_del']) raw2.exec(`DROP TRIGGER acrm_${name}`);
+        raw2.prepare("UPDATE audit_op SET command = command || 'x' WHERE seq = ?").run(1 + (victim % last));
+      } finally { raw2.close(); }
+      const bytes = readFileSync(file);
+      const after = await env.ok('audit verify');
+      assert.equal(after.ok, false);
+      assert.deepEqual(readFileSync(file), bytes);
     } finally { env.dispose(); rmSync(dir, { recursive: true, force: true }); }
   }), { numRuns: RUNS });
 });

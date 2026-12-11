@@ -145,7 +145,7 @@ test('a refused command of another kind (a validation error, an unknown agent) a
   raw.close();
 });
 
-test('the second stage of a staged command is still recorded when the triggers change during its effect', async (t) => {
+test('I21 (the exception): the second stage of a staged command is still recorded when the triggers change during its effect', async (t) => {
   let dropTrigger: () => void = () => {};
   const staged: CommandDef = {
     name: 'fake stage', summary: 'staged fake', kind: 'staged', role: 'writer', args: { type: 'object', additionalProperties: false },

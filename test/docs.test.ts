@@ -193,6 +193,12 @@ test('the first-live-send checklist says the tests use fake providers and that n
   assert.match(text, /fake Gmail and Outlook providers/);
   assert.match(text, /have not sent a real message/);
   assert.match(text, /Nothing on this page has been ticked/);
+  const drafts = text.split('\n').filter((l) => l.includes('acrm email draft'));
+  assert.equal(drafts.length, 2, 'one draft command in each provider part');
+  for (const d of drafts) assert.match(d, /--account-id <acct_id>/, 'a draft names the account it sends from');
+  const parts = text.split(/^## /m).filter((p) => /^(Gmail|Outlook)\n/.test(p));
+  assert.equal(parts.length, 2);
+  for (const part of parts) assert.match(part, /details\.preview\.from/, 'each part tells the owner to check the sender in the preview');
   for (const word of ['approval_required', 'doctor --online', 'email resolve', 'Sent', 'Allow public client flows', 'Testing', 'Gmail API']) assert.ok(text.includes(word), `the checklist never mentions ${word}`);
 });
 

@@ -518,3 +518,38 @@ test('a dry run still answers while the database triggers do not match, and a re
   assert.equal((e.data as any).ok, true);
   assert.equal((failure(await batch(env, [person('A')])).details as any).reason, 'trigger_mismatch');
 });
+
+test('a dry run names each bad entry by its index (from 0, blank lines skipped); a line that is not JSON stops it at that line', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const good = JSON.stringify(person('A', 'a@x.example'));
+  const bad = JSON.stringify({ command: 'person addd', args: { name: 'B' } });
+  // line 1 is blank, line 2 is entry 0, line 3 is blank, line 4 is entry 1 (bad)
+  const withBlanks = await env.cli(['batch', '--dry-run', '--as', 'tester'], `\n${good}\n\n${bad}\n`);
+  const body = JSON.parse(withBlanks.stdout);
+  assert.equal(body.ok, true);
+  assert.deepEqual(body.data.errors.map((x: any) => x.index), [1], 'index 1, not line 4');
+  assert.equal(body.data.entries, 2);
+
+  const notJson = await env.cli(['batch', '--dry-run', '--as', 'tester'], `${good}\n${bad}\nnot json\n`);
+  const refused = JSON.parse(notJson.stdout);
+  assert.equal(refused.ok, false);
+  assert.equal(refused.error.code, 'usage');
+  assert.match(refused.error.message, /line 3 is not valid JSON/);
+  assert.equal(count(env, 'people'), 0);
+});
+
+test('the texts that describe the dry run say entries and index, not lines', () => {
+  const summary = buildRegistry().get('batch')!.summary;
+  assert.match(summary, /index/);
+  assert.doesNotMatch(summary, /bad line/);
+  const root = join(import.meta.dirname, '..');
+  assert.doesNotMatch(readFileSync(join(root, 'skill/SKILL.md'), 'utf8'), /every bad line/);
+  assert.doesNotMatch(readFileSync(join(root, 'docs/superpowers/specs/2026-12-09-agent-crm-design.md'), 'utf8'), /every bad line/);
+});
+
+test('a command that declares readOnlyWhen must have a handler, so a staged command cannot', () => {
+  const base = { summary: 'x y z w v u t', args: { type: 'object', additionalProperties: false } as const, role: 'writer' as const };
+  assert.throws(() => new Registry([{ ...base, name: 'fake stage', kind: 'staged', readOnlyWhen: () => true, stages: { begin: () => ({}), effect: async () => null, end: () => ({ ok: true, data: {} }) } }]), /readOnlyWhen/);
+  assert.doesNotThrow(() => new Registry([{ ...base, name: 'fake read', kind: 'write', readOnlyWhen: () => true, handler: () => ({}) }]));
+});

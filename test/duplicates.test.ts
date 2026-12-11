@@ -69,6 +69,23 @@ test('limit caps each list and sets truncated', async (t) => {
   assert.equal(failure(await env.run('person duplicates', { limit: 501 })).code, 'validation');
 });
 
+test('groups are ordered by count descending, then name', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  for (const name of ['Zed', 'Zed', 'Amy', 'Amy', 'Bob', 'Bob', 'Bob']) await env.ok('person add', { name });
+  const d = await env.ok('person duplicates');
+  assert.deepEqual(d.same_name.items.map((g: any) => [g.name, g.count]), [['bob', 3], ['amy', 2], ['zed', 2]]);
+});
+
+test('a group lists at most 20 people and still reports its full count', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  for (let i = 0; i < 23; i++) await env.ok('person add', { name: 'Same Name' });
+  const group = (await env.ok('person duplicates')).same_name.items[0];
+  assert.equal(group.count, 23);
+  assert.equal(group.people.length, 20);
+});
+
 test('it changes nothing', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);

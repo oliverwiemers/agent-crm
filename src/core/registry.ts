@@ -87,6 +87,7 @@ export class Registry {
   constructor(defs: CommandDef[]) {
     for (const def of defs) {
       if (this.byName.has(def.name)) throw new Error(`duplicate command name: ${def.name}`);
+      if (def.readOnlyWhen !== undefined && def.handler === undefined) throw new Error(`${def.name} declares readOnlyWhen but has no handler to run as a read`);
       this.byName.set(def.name, def);
     }
   }

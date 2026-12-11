@@ -30,7 +30,7 @@ function notBatchable(def: CommandDef): AcrmError {
 
 const batch: CommandDef = {
   name: 'batch', kind: 'write', role: 'writer', batchable: false,
-  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. With --dry-run it checks every entry, lists every error and changes nothing. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself`,
+  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. With --dry-run it checks every entry, lists every bad entry by its index (counted from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself`,
   args: {
     type: 'object', additionalProperties: false, required: ['commands'],
     properties: {

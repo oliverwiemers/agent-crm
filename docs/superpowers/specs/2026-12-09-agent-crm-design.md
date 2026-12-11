@@ -249,7 +249,7 @@ Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":fals
 
 **Commands.**
 
-- System: `setup`, `doctor`, `help`, `version`, `update`, `export` (JSONL of everything except secrets), `backup` (a checked copy of the database, admin only, to `backups/` unless `--out` is given; `export --out` and `backup --out` follow one path rule), `batch` (JSONL of commands on stdin, one transaction, all or nothing; `--dry-run` checks every entry, lists every error and changes nothing), `brief`, `context <id>`, `search <query>`
+- System: `setup`, `doctor`, `help`, `version`, `update`, `export` (JSONL of everything except secrets), `backup` (a checked copy of the database, admin only, to `backups/` unless `--out` is given; `export --out` and `backup --out` follow one path rule), `batch` (JSONL of commands on stdin, one transaction, all or nothing; `--dry-run` checks every entry, lists every bad entry by its `index` (from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line, as in a real batch), `brief`, `context <id>`, `search <query>`
 - `agent register|list|show|update|whoami`
 - `tier list|add|set`: the cadence tiers. A person's tier is set with `person add|update|upsert --tier <name>` (`--tier null` clears it) and listed with `person list --tier`
 - `cadence due [--as-of] [--tier] [--limit]`: the people whose clock has run out at that time, most overdue first. The clock is the newest call, email or meeting at or before `as_of` (the person's creation time when there is none); a note never moves it

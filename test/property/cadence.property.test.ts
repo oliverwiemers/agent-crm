@@ -19,6 +19,18 @@ const peopleArb = fc.array(fc.record({ tier: fc.constantFrom(null, 'key', 'weekl
 const activityArb = fc.record({ kind: fc.constantFrom(...KINDS), person: fc.nat(10), at: hours });
 const activitiesArb = fc.array(activityArb, { maxLength: 8 });
 
+/** The newest activity of any kind at or before as_of, by time then id, per person: what `last_activity` must show. */
+function lastActivity(acts: { id: string; kind: string; person: string; at: number }[], person: string): { id: string; kind: string } | null {
+  const mine = acts.filter((a) => a.person === person && t0 + a.at * 3_600_000 <= AS_OF_END);
+  mine.sort((a, b) => b.at - a.at || (a.id < b.id ? 1 : a.id > b.id ? -1 : 0));
+  return mine[0] ? { id: mine[0].id, kind: mine[0].kind } : null;
+}
+/** The time of the newest call, email or meeting at or before as_of, or null. */
+function lastInteraction(acts: { kind: string; person: string; at: number }[], person: string): string | null {
+  const mine = acts.filter((a) => a.person === person && CLOCK_KINDS.has(a.kind) && t0 + a.at * 3_600_000 <= AS_OF_END);
+  return mine.length > 0 ? iso(Math.max(...mine.map((a) => a.at))) : null;
+}
+
 /** A second, straightforward answer: who is due, as "id:overdue" in the stated order. */
 function reference(people: { id: string; tier: string | null; created: number }[], acts: { kind: string; person: string; at: number }[]): string[] {
   const out: { id: string; overdue: number; cadence: number }[] = [];
@@ -33,7 +45,7 @@ function reference(people: { id: string; tier: string | null; created: number }[
   return out.map((o) => `${o.id}:${o.overdue}`);
 }
 
-test('cadence due: matches a second implementation; later activities and notes never change it', async () => {
+test('I20: cadence due: matches a second implementation; later activities and notes never change it', async () => {
   await fc.assert(fc.asyncProperty(peopleArb, activitiesArb, activitiesArb, async (peopleSpec, acts, extra) => {
     const env = makeEnv();
     try {
@@ -43,12 +55,12 @@ test('cadence due: matches a second implementation; later activities and notes n
         const made = await env.ok('person add', { name: `P${i}`, ...(p.tier ? { tier: p.tier } : {}) });
         people.push({ id: made.id, tier: p.tier, created: p.created });
       }
-      const log: { kind: string; person: string; at: number }[] = [];
+      const log: { id: string; kind: string; person: string; at: number }[] = [];
       const add = async (a: { kind: string; person: number; at: number }): Promise<void> => {
         const person = people[a.person % people.length]!;
         env.clock.set(iso(a.at));
-        await env.ok('activity add', { kind: a.kind, body: 'b', person_id: person.id, occurred_at: iso(a.at) });
-        log.push({ kind: a.kind, person: person.id, at: a.at });
+        const made = await env.ok('activity add', { kind: a.kind, body: 'b', person_id: person.id, occurred_at: iso(a.at) });
+        log.push({ id: made.id, kind: a.kind, person: person.id, at: a.at });
       };
       for (const a of acts) await add(a);
       const project = (r: any): string[] => r.due.map((d: any) => `${d.person.id}:${d.overdue_days}`);
@@ -57,6 +69,11 @@ test('cadence due: matches a second implementation; later activities and notes n
       assert.equal(before.total, before.due.length);
       assert.equal(before.truncated, false);
       assert.ok(before.due.every((d: any) => d.overdue_days >= 0));
+      const shown = (r: any, acts2: typeof log): unknown[] => r.due.map((d: any) => [d.last_interaction_at, d.last_activity === null ? null : { id: d.last_activity.id, kind: d.last_activity.kind }, lastInteraction(acts2, d.person.id), lastActivity(acts2, d.person.id)]);
+      for (const [shownInteraction, shownActivity, expectedInteraction, expectedActivity] of shown(before, log) as any[]) {
+        assert.equal(shownInteraction, expectedInteraction);
+        assert.deepEqual(shownActivity, expectedActivity);
+      }
 
       // after as_of any kind; before as_of only notes
       const later = extra.map((a) => ({ ...a, at: 24 * 46 + a.at % 500 }));
@@ -66,6 +83,11 @@ test('cadence due: matches a second implementation; later activities and notes n
       assert.deepEqual(project(after), project(before));
       assert.deepEqual(after.due.map((d: any) => [d.due_at, d.last_interaction_at]), before.due.map((d: any) => [d.due_at, d.last_interaction_at]));
       assert.equal(after.total, before.total);
+      // a note before as_of may be newer than the last call, so last_activity may change; it must still be the newest activity of any kind at or before as_of
+      for (const [shownInteraction, shownActivity, expectedInteraction, expectedActivity] of shown(after, log) as any[]) {
+        assert.equal(shownInteraction, expectedInteraction);
+        assert.deepEqual(shownActivity, expectedActivity);
+      }
     } finally { env.dispose(); }
   }), { numRuns: RUNS });
 });
