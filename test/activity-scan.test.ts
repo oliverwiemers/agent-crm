@@ -87,8 +87,30 @@ test('an unknown --before-id is not_found; with --cursor it is a validation erro
 test('since forms: a date that does not exist or is not in the stated form is a validation error', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);
-  for (const bad of ['2026-02-30', '2026-03-01T09:00:00+01:00', '2026-03-01t09:00:00z', '2026-03-01T09:00:00.000Z', '2026-3-1', 'last week', '']) {
+  for (const bad of ['2026-02-30', '2026-03-01T09:00:00+01:00', '2026-03-01t09:00:00z', '2026-03-01T09:00:00.0Z', '2026-3-1', 'last week', '']) {
     assert.equal((await fails(env, { since: bad })).code, 'validation', JSON.stringify(bad));
   }
   assert.match((await fails(env, { since: '2026-02-30' })).hint, /such as 2026-03-01/);
+});
+
+test('--since takes a time copied from an answer (milliseconds, as acrm prints them) and gives what the second form gives', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const ada = await env.ok('person add', { name: 'Ada' });
+  env.clock.set('2026-12-11T00:00:00.000Z');
+  const at = await env.ok('activity add', { body: 'x', person_id: ada.id });
+  env.clock.advance(1);
+  await env.ok('activity add', { body: 'y', person_id: ada.id });
+  assert.equal(at.occurred_at, '2026-12-11T00:00:00.000Z');
+  const copied = await env.ok('activity list', { since: at.occurred_at });
+  assert.equal(copied.items.length, 2);
+  assert.deepEqual(copied, await env.ok('activity list', { since: '2026-12-11T00:00:00Z' }));
+  assert.equal((await env.ok('activity list', { since: '2026-12-11T00:00:00.001Z' })).items.length, 1, 'the milliseconds count');
+  const forms = /such as 2026-03-01, a time such as 2026-03-01T09:00:00Z, or a time with milliseconds such as 2026-03-01T09:00:00\.000Z/;
+  for (const bad of ['2026-12-11T00:00:00.00Z', '2026-03-01T09:00:00+01:00', '2026-03-01T09:00:00.0000Z']) {
+    const e = await fails(env, { since: bad });
+    assert.equal(e.code, 'validation', bad);
+    assert.match(e.hint, forms, bad);
+  }
+  assert.match(JSON.stringify(await env.ok('help', { command: 'activity list' })), /2026-03-01T09:00:00\.000Z/);
 });

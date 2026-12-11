@@ -1,6 +1,6 @@
 // The anchor file: one line `<seq>:<hash>` per audit check, kept where the agents are not expected to write.
-import { closeSync, constants, fstatSync, futimesSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { accessSync, closeSync, constants, fstatSync, futimesSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
+import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { recomputeHashAt } from './audit.ts';
 import { inside, real } from './outpath.ts';
@@ -23,25 +23,66 @@ function realOrNearest(path: string): string {
   return join(realOrNearest(parent), basename(full));
 }
 
-const existsLink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
-
 /** The path the rule judges and the one that is opened: the real path of the file, else the real parent plus the name. */
 function judgedPath(path: string): string {
   try { return realpathSync.native(path); } catch { return join(realOrNearest(dirname(path)), basename(path)); }
 }
 
+/** What is wrong with an anchor path, as a value the code can branch on (doctor picks its fix by it), and in words. */
+export type AnchorPathKind = 'not_absolute' | 'dangling_link' | 'not_a_directory' | 'unreadable' | 'inside_home' | 'inside_app';
+export interface AnchorPathProblem { kind: AnchorPathKind; detail: string; folder?: string }
+
+const codeOf = (e: unknown): string | undefined => (e as { code?: string }).code;
+
+/** The folders on the way to `path`, from the top, without `path` itself. */
+const foldersTo = (path: string): string[] => {
+  const out: string[] = [];
+  let at = parse(path).root;
+  for (const part of path.slice(at.length).split(sep).filter(Boolean).slice(0, -1)) out.push(at = join(at, part));
+  return out;
+};
+
+/** Why looking up `path` failed with `e` (not a missing file): a part of the path that is not a directory, or a folder that cannot be searched. */
+function lookupProblem(path: string, e: unknown): AnchorPathProblem {
+  const code = codeOf(e);
+  if (code === 'ENOTDIR') {
+    for (const at of foldersTo(path)) {
+      try { if (!statSync(at).isDirectory()) return { kind: 'not_a_directory', detail: `${at} is on the path to the anchor file but is not a directory` }; } catch { break; }
+    }
+    return { kind: 'not_a_directory', detail: `a part of ${path} is not a directory` };
+  }
+  if (code === 'EACCES' || code === 'EPERM') {
+    for (const at of foldersTo(path)) {
+      try { accessSync(at, constants.X_OK); } catch {
+        return { kind: 'unreadable', detail: `the folder ${at} on the path to the anchor file cannot be read by your account`, folder: at };
+      }
+    }
+  }
+  return { kind: 'unreadable', detail: `${path} cannot be looked up (${why(e)})` };
+}
+
 /** Null when the path may hold the anchor file; else what is wrong. Judged by real paths, the way `backup --out` is. */
-export function anchorPathProblem(rt: Runtime, path: string): string | null {
-  if (!isAbsolute(path)) return 'the anchor path must be an absolute path';
-  try {
-    if (lstatSync(path).isSymbolicLink()) realpathSync.native(path);
-  } catch (e) {
-    if ((e as { code?: string }).code !== 'ENOENT' || existsLink(path)) return `${path} is a symbolic link that leads nowhere`;
+export function checkAnchorPath(rt: Runtime, path: string): AnchorPathProblem | null {
+  if (!isAbsolute(path)) return { kind: 'not_absolute', detail: 'the anchor path must be an absolute path' };
+  let link = false;
+  try { link = lstatSync(path).isSymbolicLink(); } catch (e) {
+    if (codeOf(e) !== 'ENOENT') return lookupProblem(path, e);
+  }
+  if (link) {
+    try { realpathSync.native(path); } catch (e) {
+      if (codeOf(e) === 'ENOENT' || codeOf(e) === 'ELOOP') return { kind: 'dangling_link', detail: `${path} is a symbolic link that leads nowhere` };
+      return { kind: 'unreadable', detail: `${path} is a symbolic link whose target cannot be looked up (${why(e)})` };
+    }
   }
   const where = realOrNearest(path);
-  if (inside(where, real(rt.paths.home))) return `the anchor file must be outside ${rt.paths.home}, where the agents write`;
-  if (inside(where, real(rt.paths.appDir))) return `the anchor file must be outside the acrm program directory ${rt.paths.appDir}`;
+  if (inside(where, real(rt.paths.home))) return { kind: 'inside_home', detail: `the anchor file must be outside ${rt.paths.home}, where the agents write` };
+  if (inside(where, real(rt.paths.appDir))) return { kind: 'inside_app', detail: `the anchor file must be outside the acrm program directory ${rt.paths.appDir}` };
   return null;
+}
+
+/** {@link checkAnchorPath} in words only. */
+export function anchorPathProblem(rt: Runtime, path: string): string | null {
+  return checkAnchorPath(rt, path)?.detail ?? null;
 }
 
 /** What is wrong, as a value the code can branch on; it is not part of any answer. */

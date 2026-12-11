@@ -8,7 +8,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { verifyChain } from '../core/audit.ts';
 import { AcrmError } from '../core/errors.ts';
-import { launcherPath } from '../core/launcher.ts';
+import { launcherPath, newerHint } from '../core/launcher.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
 import { fileStamp, newFileTarget } from '../core/outpath.ts';
 import { shellWord } from '../core/shell.ts';
@@ -131,8 +131,6 @@ export function renderSkill(template: string, vars: SkillVars): string {
 }
 
 const templatePath = (rt: Runtime): string => join(rt.paths.appDir, 'skill', 'SKILL.md');
-/** What to do when the database is newer than the code: the manual update, since `acrm update` cannot start on such a database. */
-export const newerHint = (rt: Runtime): string => `update the code by hand with: git -C ${shellWord(rt.paths.appDir)} pull --ff-only, then run the command that failed again`;
 const userHome = (rt: Runtime): string => rt.env.HOME || homedir();
 
 function readTemplate(rt: Runtime): string {

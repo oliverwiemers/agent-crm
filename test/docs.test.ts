@@ -407,3 +407,33 @@ test('SECURITY.md and CONTRIBUTING.md say what they must', () => {
   const contributing = read('CONTRIBUTING.md');
   for (const needle of ['npm ci', 'npm test', 'npm run typecheck', 'runtime dependenc', 'invariant']) assert.ok(contributing.includes(needle), `CONTRIBUTING.md never mentions ${needle}`);
 });
+
+test('no command in a document, a help text or a hint writes a choice as a|b, which a shell runs as a pipe', () => {
+  const glued = /[\w>]\|[\w<-]/;
+  const problems: string[] = [];
+  for (const path of COMMAND_DOCS) {
+    let fenced = false;
+    for (const raw of render(path).split('\n')) {
+      if (/^\s*```/.test(raw)) { fenced = !fenced; continue; }
+      const spans = fenced ? [raw] : [...raw.matchAll(/`([^`]+)`/g)].map((m) => m[1]!);
+      for (const span of spans) if (glued.test(span)) problems.push(`${path}: ${span.trim()}`);
+    }
+  }
+  const flagChoice = /--[a-z][a-z-]* [\w<>-]+\|[\w<>-]/;
+  for (const def of registry.list()) {
+    const text = JSON.stringify({ summary: def.summary, examples: def.examples, args: def.args, argHints: def.argHints });
+    if (flagChoice.test(text)) problems.push(`help ${def.name}: ${flagChoice.exec(text)![0]}`);
+  }
+  const sources = (readdirSync(join(ROOT, 'src'), { recursive: true }) as string[]).filter((f) => f.endsWith('.ts'));
+  for (const file of sources) {
+    for (const [i, l] of read(join('src', file)).split('\n').entries()) if (flagChoice.test(l)) problems.push(`src/${file}:${i + 1}: ${flagChoice.exec(l)![0]}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('the first-live-send checklist is linked from the README\'s known limitation and from INSTALL.md\'s hand-over', () => {
+  const readme = read('README.md');
+  const limitation = readme.slice(readme.indexOf('## Known limitation'), readme.indexOf('\n## ', readme.indexOf('## Known limitation') + 1));
+  assert.match(limitation, /\(docs\/first-live-send\.md\)/);
+  assert.match(read('INSTALL.md'), /`~\/\.agent-crm\/app\/docs\/first-live-send\.md`/);
+});

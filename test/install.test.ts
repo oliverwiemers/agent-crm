@@ -874,3 +874,24 @@ test('every hint an install command gives that runs a sensitive command shows --
   }
   assert.ok(checked >= 3, `${checked}: ${JSON.stringify(texts)}`);
 });
+
+test('update on a database whose triggers do not match is refused with trigger_mismatch and pulls nothing; the hint names the pull by hand', async (t) => {
+  const { upstream, app } = appRepo(t);
+  const env = makeEnv();
+  t.after(env.dispose);
+  env.rt.paths.appDir = app;
+  const from = git(app, 'rev-parse', 'HEAD');
+  newUpstreamCommit(upstream, 2);
+  const raw = env.openRaw();
+  raw.raw.exec('DROP TRIGGER acrm_audit_people_ins');
+  raw.close();
+  const answer = await env.run('update', {}, ATTEST);
+  assert.equal(answer.ok, false, JSON.stringify(answer));
+  if (answer.ok) return;
+  assert.equal(answer.error.code, 'conflict');
+  assert.equal((answer.error.details as { reason: string }).reason, 'trigger_mismatch');
+  assert.equal('op' in answer, false);
+  assert.equal(git(app, 'rev-parse', 'HEAD'), from, 'nothing was pulled');
+  assert.ok(answer.error.hint.includes(`git -C ${shellWord(app)} pull --ff-only`), answer.error.hint);
+  assert.match(answer.error.hint, /`acrm update --attest-human "<the person's words>"` is refused as well/);
+});

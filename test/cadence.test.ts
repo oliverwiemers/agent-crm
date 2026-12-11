@@ -174,13 +174,33 @@ test('email record for a person moves that person\'s clock', async (t) => {
 
 test('as-of forms: a date that does not exist or is not in the stated form is a validation error', async (t) => {
   const { env } = await setup(t);
-  for (const bad of ['2026-02-30', '2026-03-01T09:00:00+01:00', '2026-03-01t09:00:00z', '2026-03-01T09:00:00.000Z', '2026-3-1', '2026-03-01T24:00:00Z', '2026-03-01T09:60:00Z', 'yesterday', '', ' 2026-03-01', '2026-03-01 ']) {
+  for (const bad of ['2026-02-30', '2026-03-01T09:00:00+01:00', '2026-03-01t09:00:00z', '2026-03-01T09:00:00.0Z', '2026-3-1', '2026-03-01T24:00:00Z', '2026-03-01T09:60:00Z', 'yesterday', '', ' 2026-03-01', '2026-03-01 ']) {
     const e = await fails(env, 'cadence due', { as_of: bad });
     assert.equal(e.code, 'validation', JSON.stringify(bad));
   }
-  assert.match((await fails(env, 'cadence due', { as_of: '2026-02-30' })).hint, /such as 2026-03-01 or a time such as 2026-03-01T09:00:00Z/);
+  assert.match((await fails(env, 'cadence due', { as_of: '2026-02-30' })).hint, FORMS_HINT);
   assert.equal((await env.ok('cadence due', { as_of: '2026-03-01T09:00:00Z' })).as_of, '2026-03-01T09:00:00.000Z');
   assert.equal((await env.ok('cadence due', { as_of: '2024-02-29' })).as_of, '2024-02-29T23:59:59.000Z');
+});
+
+const FORMS_HINT = /such as 2026-03-01, a time such as 2026-03-01T09:00:00Z, or a time with milliseconds such as 2026-03-01T09:00:00\.000Z/;
+
+test('as-of takes a time copied from an answer (milliseconds, as acrm prints them) and gives what the second form gives', async (t) => {
+  const { env, f } = await setup(t);
+  assert.equal(f.note.occurred_at, '2026-01-20T08:00:00.000Z');
+  const copied = await env.ok('cadence due', { as_of: f.note.occurred_at });
+  assert.equal(copied.as_of, '2026-01-20T08:00:00.000Z');
+  assert.deepEqual(copied, await env.ok('cadence due', { as_of: '2026-01-20T08:00:00Z' }));
+  assert.equal((await env.ok('cadence due', { as_of: '2026-01-20T08:00:00.500Z' })).as_of, '2026-01-20T08:00:00.500Z');
+  assert.equal((await env.ok('cadence due', { as_of: '2026-01-20' })).as_of, '2026-01-20T23:59:59.000Z', 'a date still means the end of that day');
+  for (const bad of ['2026-12-11T00:00:00.00Z', '2026-03-01T09:00:00+01:00', '2026-03-01T09:00:00.000+01:00', '2026-03-01T09:00:00.0000Z']) {
+    const e = await fails(env, 'cadence due', { as_of: bad });
+    assert.equal(e.code, 'validation', bad);
+    assert.match(e.hint, FORMS_HINT, bad);
+  }
+  assert.equal('2026-03-01T09:00:00.0000Z'.length, 25);
+  const help = JSON.stringify(await env.ok('help', { command: 'cadence due' }));
+  assert.match(help, /2026-03-01T09:00:00\.000Z/);
 });
 
 test('utcPoint and dayIndex', () => {

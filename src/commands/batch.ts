@@ -1,5 +1,5 @@
 import { AcrmError } from '../core/errors.ts';
-import { loggableArgs, toAcrmError, validationError } from '../core/pipeline.ts';
+import { loggableArgs, toAcrmError, triggerMismatch, validationError } from '../core/pipeline.ts';
 import { ROLE_RANK, isBatchable } from '../core/registry.ts';
 import type { CommandDef, Registry } from '../core/registry.ts';
 import { nearest } from '../core/suggest.ts';
@@ -30,7 +30,7 @@ function notBatchable(def: CommandDef): AcrmError {
 
 const batch: CommandDef = {
   name: 'batch', kind: 'write', role: 'writer', batchable: false,
-  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. With --dry-run it checks every entry, lists every bad entry by its index (counted from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself`,
+  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. With --dry-run it checks every entry, lists every bad entry by its index (counted from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line, and a database whose triggers do not match adds one error with index null, the refusal the real batch would get. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself`,
   args: {
     type: 'object', additionalProperties: false, required: ['commands'],
     properties: {
@@ -71,7 +71,10 @@ const batch: CommandDef = {
     const entries = args.commands as Entry[];
 
     if (args.dry_run === true) {
-      const errors: { index: number; code: string; message: string; hint: string; details?: unknown }[] = [];
+      const errors: { index: number | null; code: string; message: string; hint: string; details?: unknown }[] = [];
+      // The real batch would be refused before any entry ran: say so first, with the same words, under no index.
+      const mismatch = triggerMismatch(ctx.rt, ctx.db);
+      if (mismatch !== null) errors.push({ index: null, code: mismatch.code, message: mismatch.message, hint: mismatch.hint, details: { reason: 'trigger_mismatch' } });
       entries.forEach((entry, index) => {
         try { checkEntry(ctx.registry, ctx.actor.role, ctx.globals.reason, entry); } catch (e) {
           if (!(e instanceof AcrmError)) throw e;

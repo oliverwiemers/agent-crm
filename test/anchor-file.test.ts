@@ -312,7 +312,7 @@ test('doctor: no policy is ok; a missing file, an unreadable file, a bad line an
 
 test('I22: with the policy set, every line equals the recomputed hash at its seq, one line per distinct head, and after a stored value changes verify is not ok and the file is unchanged', async () => {
   const step = fc.constantFrom('company', 'person', 'verify');
-  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 10 }), fc.nat(10_000), async (steps, victim) => {
+  await fc.assert(fc.asyncProperty(fc.array(step, { minLength: 1, maxLength: 10 }), fc.nat(10_000), fc.boolean(), async (steps, victim, onLine) => {
     const env = makeEnv();
     const dir = mkdtempSync(join(tmpdir(), 'acrm-anchor-prop-'));
     try {
@@ -342,6 +342,7 @@ test('I22: with the policy set, every line equals the recomputed hash at its seq
       assert.equal(lines(file).length, heads.size);
       await env.ok('company add', { name: 'After the last line' }); // a head the file does not hold yet, so a verify that passed would add it
       const raw2 = rawConnection(env.rt);
+      let changed = 0;
       try {
         for (const l of lines(file)) {
           const [seq, hash] = l.split(':') as [string, string];
@@ -349,12 +350,27 @@ test('I22: with the policy set, every line equals the recomputed hash at its seq
         }
         // change one stored value of any operation, with the append-only triggers out of the way
         const last = (raw2.prepare('SELECT max(seq) AS n FROM audit_op').get() as { n: number }).n;
+        // Half the time the changed operation is one the file holds a line for.
+        const held = lines(file).map((l) => Number(l.split(':')[0]));
+        changed = onLine ? held[victim % held.length]! : 1 + (victim % last);
         for (const name of ['audit_op_upd', 'audit_op_del', 'audit_change_upd', 'audit_change_del']) raw2.exec(`DROP TRIGGER acrm_${name}`);
-        raw2.prepare("UPDATE audit_op SET command = command || 'x' WHERE seq = ?").run(1 + (victim % last));
+        raw2.prepare("UPDATE audit_op SET command = command || 'x' WHERE seq = ?").run(changed);
       } finally { raw2.close(); }
       const bytes = readFileSync(file);
       const after = await env.ok('audit verify');
       assert.equal(after.ok, false);
+      // What failed is the changed operation: the chain names its seq. A line is recomputed from its own operation's stored values (its
+      // stored prev_hash included), so the anchor file fails only when it holds a line at that very seq; otherwise it stays good and gains nothing.
+      assert.equal(after.chain_ok, false);
+      assert.ok(after.problems.some((p: { seq: number | null; kind: string }) => p.seq === changed && p.kind === 'hash_mismatch'), JSON.stringify(after.problems));
+      const at = lines(file).findIndex((l) => Number(l.split(':')[0]) === changed);
+      if (at === -1) {
+        assert.equal(after.anchor_file.ok, true, JSON.stringify(after.anchor_file));
+        assert.equal(after.anchor_file.detail, 'nothing was added because the verification did not pass');
+      } else {
+        assert.equal(after.anchor_file.ok, false, JSON.stringify(after.anchor_file));
+        assert.match(after.anchor_file.detail, new RegExp(`^line ${at + 1}: the log has another hash at seq ${changed};`));
+      }
       assert.deepEqual(readFileSync(file), bytes);
     } finally { env.dispose(); rmSync(dir, { recursive: true, force: true }); }
   }), { numRuns: RUNS });
@@ -426,7 +442,7 @@ test('doctor: each kind of problem names its own next command', async (t) => {
   // the directory is missing
   setRaw(join(dir, 'gone', 'a.txt'));
   let c = (await anchorCheckOf(env)).check;
-  assert.match(c.fix!, new RegExp(`create the directory ${join(dir, 'gone')}.*audit verify --as <your-name>`));
+  assert.match(c.fix!, new RegExp(`^plug in the drive or mount the folder that holds ${join(dir, 'gone')}, or create the directory, then run .*audit verify --as <your-name>$`));
   assert.doesNotMatch(c.detail, /last confirmed/);
   // the file is missing
   setRaw(join(dir, 'a.txt'));
@@ -490,3 +506,56 @@ test('syncAnchorFile: a last line ahead of this head is ok and adds nothing; the
     assert.deepEqual(readFileSync(file), bytes);
   } finally { raw.close(); }
 });
+
+test('a path through a file is reported as such, not as a link that leads nowhere; policy set refuses it and doctor says to set another path', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = outside(t);
+  writeFileSync(join(dir, 'plain.txt'), 'x');
+  const path = join(dir, 'plain.txt', 'anchor.txt');
+  const refused = await setFile(env, path) as { error: { code: string; message: string } };
+  assert.equal(refused.error.code, 'validation');
+  assert.doesNotMatch(refused.error.message, /leads nowhere/);
+  assert.match(refused.error.message, new RegExp(`${join(dir, 'plain.txt')} is on the path to the anchor file but is not a directory`));
+  await env.ok('policy set', { key: 'audit.anchor_path', value: join(dir, 'ok.txt') }, GATE);
+  rawPolicy(env, path);
+  const c = (await anchorCheckOf(env)).check;
+  assert.equal(c.ok, false);
+  assert.match(c.detail, /is on the path to the anchor file but is not a directory/);
+  assert.match(c.fix!, /policy set audit\.anchor_path <path> --as <your-name>/);
+  const v = await env.ok('audit verify');
+  assert.equal(v.ok, false);
+  assert.match(v.anchor_file.detail, /is not a directory/);
+  assert.doesNotMatch(v.anchor_file.detail, /leads nowhere/);
+});
+
+test('a folder on the path that cannot be read is reported as such, with chmod for that folder in doctor\'s fix', async (t) => {
+  if (process.getuid?.() === 0) { t.skip('root can read anything'); return; }
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'acrm-anchor-')));
+  const locked = join(dir, 'locked');
+  mkdirSync(locked);
+  // Hooks run in the order they are registered: the folder must be readable again before the tree is removed.
+  t.after(() => chmodSync(locked, 0o700));
+  t.after(() => rmSync(dir, { recursive: true, force: true }));
+  await env.ok('policy set', { key: 'audit.anchor_path', value: join(locked, 'anchor.txt') }, GATE);
+  chmodSync(locked, 0o000);
+  const c = (await anchorCheckOf(env)).check;
+  assert.equal(c.ok, false);
+  assert.doesNotMatch(c.detail, /leads nowhere/);
+  assert.match(c.detail, new RegExp(`the folder ${locked} on the path to the anchor file cannot be read by your account`));
+  assert.match(c.fix!, new RegExp(`chmod u\\+rx ${locked}, then run .*audit verify --as <your-name>`));
+  const refused = await setFile(env, join(locked, 'other.txt')) as { error: { code: string; message: string } };
+  assert.equal(refused.error.code, 'validation');
+  assert.match(refused.error.message, /cannot be read by your account/);
+});
+
+/** Writes the policy row directly, past the rule `policy set` applies, to see what doctor and verify say about a path that stopped fitting. */
+function rawPolicy(env: TestEnv, value: string): void {
+  const raw = rawConnection(env.rt);
+  try {
+    for (const { name } of raw.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'policy'").all() as { name: string }[]) raw.exec(`DROP TRIGGER "${name}"`);
+    raw.prepare('INSERT OR REPLACE INTO policy(id, value, created_at, updated_at) VALUES (?, ?, ?, ?)').run('audit.anchor_path', JSON.stringify(value), 'x', 'x');
+  } finally { raw.close(); }
+}

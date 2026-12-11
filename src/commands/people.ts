@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import type { CommandDef } from '../core/registry.ts';
 import { crudCommands, upsertCommand } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
-import { tierByName } from './tiers.ts';
+import { TIER_NAME_PATTERN, tierByName } from './tiers.ts';
 
 /** A person row as an agent sees it: `tier` (the tier's name, or null) in place of `tier_id`. */
 export function presentPerson(db: DatabaseSync, row: Record<string, unknown>): Record<string, unknown> {
@@ -26,7 +26,7 @@ export const personSpec: EntitySpec = {
     { name: 'company_id', type: 'string', ref: 'companies', filter: true, maxLength: 100 },
     { name: 'tags', type: 'tags' },
     { name: 'custom', type: 'custom' },
-    { name: 'tier', type: 'string', maxLength: 100, nullable: true, filter: true, byName: { column: 'tier_id', find: tierByName }, description: 'the name of a cadence tier (see `tier list`); null clears it' },
+    { name: 'tier', type: 'string', maxLength: 40, pattern: TIER_NAME_PATTERN, nullable: true, filter: true, byName: { column: 'tier_id', find: tierByName }, description: 'the name of a cadence tier (see `tier list`): lower-case letters, digits and hyphens, 1 to 40 characters; null clears it' },
     { name: 'do_not_email', type: 'boolean', filter: true, description: 'true also puts the email address on the suppression list; clearing it later does not lift that (only `suppression remove` does, which also clears this flag)' },
   ],
   show: presentPerson,

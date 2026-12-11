@@ -1,11 +1,12 @@
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
-import { utcPoint } from '../core/clock.ts';
+import { UTC_POINT_FORMS, UTC_POINT_MAX_CHARS, utcPoint } from '../core/clock.ts';
 import { cutText } from '../core/validate.ts';
 import { crudCommands, encodeCursor, getRow } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 
 const KINDS = ['note', 'call', 'meeting', 'email', 'other'];
+const SINCE_HINT = `give --since as ${UTC_POINT_FORMS}`;
 
 export const activitySpec: EntitySpec = {
   name: 'activity', table: 'activities', idPrefix: 'act', searchField: 'body',
@@ -22,10 +23,10 @@ export const activitySpec: EntitySpec = {
   ],
   extraFilters: {
     since: {
-      schema: { type: 'string', maxLength: 20, description: 'only activities that happened at or after this UTC date (2026-03-01) or time (2026-03-01T09:00:00Z)' },
+      schema: { type: 'string', maxLength: UTC_POINT_MAX_CHARS, description: 'only activities that happened at or after this UTC date (2026-03-01), time (2026-03-01T09:00:00Z) or time with milliseconds (2026-03-01T09:00:00.000Z, as acrm prints times)' },
       clause(_ctx, value: string) {
         const point = utcPoint(value, 'start');
-        if (point === null) throw new AcrmError('validation', `since "${cutText(value, 30)}" is not a UTC date or time in the accepted form`, 'give --since as a UTC date such as 2026-03-01 or a time such as 2026-03-01T09:00:00Z');
+        if (point === null) throw new AcrmError('validation', `since "${cutText(value, 30)}" is not a UTC date or time in the accepted form`, SINCE_HINT);
         return { sql: 'occurred_at >= ?', params: [point] };
       },
     },
@@ -59,6 +60,7 @@ function scanList(base: CommandDef): CommandDef {
         before_id: { type: 'string', maxLength: 100, description: 'an activity id: only the activities after it in this list order (use the last id of the previous page); not together with cursor' },
       },
     },
+    argHints: { ...base.argHints, since: SINCE_HINT },
     examples: ['acrm activity list --limit 50 --as me', 'acrm activity list --since 2026-03-01 --limit 50 --as me', 'acrm activity list --limit 50 --before-id act_<id> --as me'],
     handler(ctx, args) {
       const { before_id: beforeId, ...rest } = args;

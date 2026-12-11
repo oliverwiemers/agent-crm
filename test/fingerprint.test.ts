@@ -2,11 +2,12 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
 import { existsSync, readdirSync } from 'node:fs';
-import { dirname } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildRegistry } from '../src/commands/index.ts';
 import { openDb } from '../src/core/db.ts';
 import { initial } from '../src/core/schema/001_initial.ts';
+import { shellWord } from '../src/core/shell.ts';
 import { Registry } from '../src/core/registry.ts';
 import type { CommandDef } from '../src/core/registry.ts';
 import { expectedTriggers, regenerateTriggers, triggerProblems } from '../src/core/triggers.ts';
@@ -125,13 +126,25 @@ test('a dropped trigger is reported as missing, an added one as extra, a rewritt
   raw.close();
 });
 
-test('a refused command of another kind (a validation error, an unknown agent) appends nothing while the triggers mismatch', async (t) => {
+test('a refused command of another kind (a validation error, a permission refusal, an unknown agent, a failed read) appends nothing while the triggers mismatch', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);
   await env.ok('person add', { name: 'Ada' });
+  await env.ok('agent register', { name: 'rita', kind: 'generic', role: 'reader' });
   const raw = rawConnection(env.rt);
   rewrite(raw, 'acrm_audit_people_upd', "'update'", "'updatf'");
   const ops = count(raw, 'audit_op');
+  const reads = count(raw, 'access_log');
+
+  const denied = await env.run('person add', { name: 'Y' }, { as: 'rita' });
+  assert.equal(failure(denied).code, 'permission_denied');
+  assert.equal('op' in denied, false);
+  const missing = await env.run('person get', { id: 'per_nobody' });
+  assert.equal(failure(missing).code, 'not_found');
+  assert.equal('op' in missing, false);
+  assert.equal(count(raw, 'access_log'), reads, 'a failed read is not in the read log either');
+  await env.ok('person list');
+  assert.equal(count(raw, 'access_log'), reads + 1, 'a read that answered is in the read log, as always');
 
   const invalid = await env.run('person add', {});
   assert.equal(failure(invalid).code, 'validation');
@@ -261,6 +274,24 @@ test('the what-to-do text says to check a restored copy with doctor and to try a
   assert.ok(fix.startsWith(MISMATCH), fix);
   assert.match(fix, /doctor.* on a restored copy before writing to it/);
   assert.match(fix, /older backup/);
+});
+
+test('the refusal and the doctor fix name the upgrade by hand for this home\'s app directory, and say that acrm update is refused as well', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  env.rt.paths.appDir = join(env.home, 'the app');
+  const raw = rawConnection(env.rt);
+  raw.exec('DROP TRIGGER acrm_audit_people_ins');
+  raw.close();
+  const pull = `git -C ${shellWord(env.rt.paths.appDir)} pull --ff-only`;
+  const refused = /`acrm update --attest-human "<the person's words>"` is refused as well/;
+  const err = failure(await env.run('person add', { name: 'Ada' }));
+  assert.ok(err.hint.startsWith(MISMATCH), err.hint);
+  assert.ok(err.hint.includes(pull), err.hint);
+  assert.match(err.hint, refused);
+  const fix = (await doctor(env)).by.triggers!.fix!;
+  assert.ok(fix.includes(pull), fix);
+  assert.match(fix, refused);
 });
 
 // A change here means every existing database will refuse writes until a migration regenerates its triggers,

@@ -46,7 +46,7 @@ Read [docs/security.md](docs/security.md) for the full list of what acrm does an
 
 ## Known limitation
 
-Sending through real Gmail and Outlook is covered by tests against simulated providers. It has not yet been confirmed against the live services, so treat your first real send as the final test.
+Sending through real Gmail and Outlook is covered by tests against simulated providers. It has not yet been confirmed against the live services, so treat your first real send as the final test. [docs/first-live-send.md](docs/first-live-send.md) is the checklist for it.
 
 ## Requirements
 

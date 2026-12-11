@@ -506,17 +506,23 @@ test('a reader cannot dry-run (the role check is the batch\'s own)', async (t) =
   assert.equal(failure(await env.run('batch', { commands: [person('A')], dry_run: true }, { as: 'rita' })).code, 'permission_denied');
 });
 
-test('a dry run still answers while the database triggers do not match, and a real batch is refused', async (t) => {
+test('a dry run while the database triggers do not match answers ok false with the refusal a real batch gets, still checks the entries, and the real batch is refused', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);
   await env.ok('agent whoami');
   const db = env.openRaw();
   db.raw.exec('DROP TRIGGER acrm_audit_people_del');
   db.close();
-  const e = await dry(env, [person('A')]);
+  const e = await dry(env, [person('A'), { command: 'person add', args: {} }]);
   assert.ok(e.ok, JSON.stringify(e));
-  assert.equal((e.data as any).ok, true);
-  assert.equal((failure(await batch(env, [person('A')])).details as any).reason, 'trigger_mismatch');
+  assert.equal('op' in e, false);
+  const data = e.data as { ok: boolean; errors: { index: number | null; code: string; message: string; hint: string; details?: any }[] };
+  assert.equal(data.ok, false);
+  const refusal = failure(await batch(env, [person('A')]));
+  assert.equal((refusal.details as any).reason, 'trigger_mismatch');
+  assert.deepEqual(data.errors[0], { index: null, code: 'conflict', message: refusal.message, hint: refusal.hint, details: { reason: 'trigger_mismatch' } });
+  assert.deepEqual(data.errors.slice(1).map((x) => [x.index, x.code]), [[1, 'validation']], 'the entries are still checked');
+  assert.equal((await dry(env, [person('A')]).then((r) => (r as any).data.errors.length)), 1);
 });
 
 test('a dry run names each bad entry by its index (from 0, blank lines skipped); a line that is not JSON stops it at that line', async (t) => {

@@ -1,10 +1,11 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendOp } from './audit.ts';
 import { AcrmError } from './errors.ts';
 import { sha256Hex } from './json.ts';
 import type { Db } from './db.ts';
+import { shellWord } from './shell.ts';
 import { initial } from './schema/001_initial.ts';
 import { cadence } from './schema/002_cadence.ts';
 import { createSearchIndex, dropGeneratedTriggers, regenerateTriggers } from './triggers.ts';
@@ -80,6 +81,11 @@ export function runMigrations(rt: Runtime, db: Db, migrations: Migration[]): voi
       const stamp = rt.deps.clock.now().replace(/[:.]/g, '-');
       const target = join(rt.paths.backupsDir, `crm-v${openedAt}-${stamp}.db`);
       raw.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
+      // The copy holds every contact, like the database: readable by this user only. If that cannot be set, no schema step runs.
+      try { chmodSync(target, 0o600); } catch (e) {
+        throw new AcrmError('internal', `the copy made before the migration, ${target}, could not be made private (${e instanceof Error ? e.message : String(e)})`,
+          `run chmod 600 ${shellWord(target)}, or move that file out of ${rt.paths.backupsDir}, then run the command again; the database was not changed`);
+      }
       backedUp = true;
     }
     raw.exec('BEGIN IMMEDIATE');

@@ -5,6 +5,7 @@ import { tmpdir } from 'node:os';
 import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { verifyChain } from '../src/core/audit.ts';
+import { seededIds } from '../src/core/ids.ts';
 import { makeEnv, rawConnection } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
 
@@ -289,4 +290,54 @@ test('doctor says so when backups/ cannot be read, rather than "no backup yet"',
   assert.equal(check.level, 'warn');
   assert.match(check.detail, /could not be read/);
   assert.match(check.fix!, /chmod 700 .*backups/);
+});
+
+test('the restore steps of docs/security.md with an anchor file: the old file fails doctor and verify until audit.anchor_path names a new file', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = tmp(t);
+  const GATE = { reason: 'test', attestHuman: 'the owner said so' };
+  const oldFile = join(dir, 'anchor-old.txt');
+  await env.ok('policy set', { key: 'audit.anchor_path', value: oldFile }, GATE);
+  await withPeople(env, 2);
+  assert.equal((await env.ok('audit verify')).ok, true);
+  const copy = await env.ok('backup', { out: join(dir, 'copy.db') });
+  for (const name of ['After 1', 'After 2', 'After 3']) await env.ok('person add', { name });
+  assert.equal((await env.ok('audit verify')).ok, true, 'the anchor file now holds a line after the backup');
+  const before = readFileSync(oldFile);
+
+  // Steps 2 to 5: a new directory, the copy as crm.db, modes 0700 and 0600, the agents pointed at it.
+  const restoredHome = join(dir, 'acrm-restored');
+  mkdirSync(restoredHome, { mode: 0o700 });
+  copyFileSync(copy.path, join(restoredHome, 'crm.db'));
+  chmodSync(join(restoredHome, 'crm.db'), 0o600);
+  // Another id seed: the copy already holds the ids the first seed gives.
+  const restored = makeEnv({ setup: false, env: { ACRM_HOME: restoredHome }, overrides: { ids: seededIds(2) } });
+  t.after(restored.dispose);
+  const doctor = async (): Promise<{ ok: boolean; detail: string; fix: string | null }> => {
+    const res = await restored.cli(['doctor']);
+    return (JSON.parse(res.stdout) as { data: { checks: { name: string; ok: boolean; detail: string; fix: string | null }[] } }).data.checks.find((c) => c.name === 'anchor')!;
+  };
+
+  // Step 6, before the new step: what the page says the person sees.
+  const stale = await doctor();
+  assert.equal(stale.ok, false);
+  assert.match(stale.detail, /the log ends at seq \d+, before this seq \d+/);
+  assert.match(stale.fix!, /do not delete the anchor file/);
+  assert.match(stale.fix!, /after a restore from a backup/);
+  assert.match(stale.fix!, /policy set audit\.anchor_path <new-path> --as <your-name> --reason "<why>" --attest-human "<the person's words>"/);
+  const failed = await restored.ok('audit verify');
+  assert.equal(failed.ok, false);
+  assert.equal(failed.chain_ok, true, 'the restored log itself is good');
+  assert.equal(failed.anchor_file.ok, false);
+  assert.deepEqual(readFileSync(oldFile), before, 'the old file is kept as it was');
+
+  // The new step: a new anchor file; the old one stays.
+  const newFile = join(dir, 'anchor-new.txt');
+  await restored.ok('policy set', { key: 'audit.anchor_path', value: newFile }, GATE);
+  const verified = await restored.ok('audit verify');
+  assert.equal(verified.ok, true, JSON.stringify(verified));
+  assert.equal(verified.anchor_file.appended, true);
+  assert.equal((await doctor()).ok, true);
+  assert.deepEqual(readFileSync(oldFile), before);
 });

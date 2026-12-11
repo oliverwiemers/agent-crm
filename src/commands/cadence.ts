@@ -1,6 +1,6 @@
 import type { SQLInputValue } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
-import { DAY_MS, dayIndex, utcPoint } from '../core/clock.ts';
+import { DAY_MS, UTC_POINT_FORMS, UTC_POINT_MAX_CHARS, dayIndex, utcPoint } from '../core/clock.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { cutText } from '../core/validate.ts';
 import { tierByName } from './tiers.ts';
@@ -59,23 +59,26 @@ export function cadenceDue(ctx: HandlerCtx, opts: { asOf: string; tierId?: strin
   return { due, total: found.length, truncated: found.length > due.length };
 }
 
+const AS_OF_HINT = `give --as-of as ${UTC_POINT_FORMS}`;
+
 const due: CommandDef = {
   name: 'cadence due', kind: 'read', role: 'reader',
   summary: 'List the people whose relationship clock has run out, most overdue first: each with tier, last call, email or meeting, last activity of any kind, days overdue and open tasks. A note does not move the clock. Only people with a tier are listed. Returns as_of, due, total and truncated',
   args: {
     type: 'object', additionalProperties: false,
     properties: {
-      as_of: { type: 'string', maxLength: 20, description: 'a UTC date (2026-03-01, meaning the end of that day) or time (2026-03-01T09:00:00Z); now by default. Activities after it are ignored' },
+      as_of: { type: 'string', maxLength: UTC_POINT_MAX_CHARS, description: 'a UTC date (2026-03-01, meaning the end of that day), time (2026-03-01T09:00:00Z) or time with milliseconds (2026-03-01T09:00:00.000Z, as acrm prints times); now by default. Activities after it are ignored' },
       tier: { type: 'string', maxLength: 100, description: 'only people in this tier (a name from `tier list`)' },
       limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `default ${DEFAULT_LIMIT}` },
     },
   },
+  argHints: { as_of: AS_OF_HINT },
   examples: ['acrm cadence due --as me', 'acrm cadence due --tier key --limit 50 --as me', 'acrm cadence due --as-of 2026-03-01 --as me'],
   handler(ctx, args) {
     let asOf = ctx.now;
     if (args.as_of !== undefined) {
       const point = utcPoint(args.as_of, 'end');
-      if (point === null) throw new AcrmError('validation', `as_of "${cutText(String(args.as_of), 30)}" is not a UTC date or time in the accepted form`, 'give --as-of as a UTC date such as 2026-03-01 or a time such as 2026-03-01T09:00:00Z');
+      if (point === null) throw new AcrmError('validation', `as_of "${cutText(String(args.as_of), 30)}" is not a UTC date or time in the accepted form`, AS_OF_HINT);
       asOf = point;
     }
     const tierId = args.tier === undefined ? undefined : tierByName(ctx.db, args.tier).id;

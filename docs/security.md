@@ -86,7 +86,7 @@ The file is plain text. Each line is `<seq>:<hash>`, the `seq` and `hash` that `
 
 `audit verify --check-file <path>` takes a copy of the file from somewhere else, reads it, and compares every line with the log. It never creates, appends to or touches that file. The answer gains `check_file`. Use it with a copy from the drive or the other account: that is the check that an agent could not have changed.
 
-`acrm doctor` shows the check `anchor`. With no policy set it only warns. With one set, it fails when the file is missing, cannot be read, has a bad line, or was last confirmed more than `audit.anchor_max_age_hours` ago (168 by default). Its detail always says how old the file is and how many checkpoints it holds. "Last confirmed" is the file's modification time, which `audit verify` sets when it passes. Anyone can set that time with one command, so the age catches forgetting and not an attacker. If `doctor` reports a bad line, compare the file with a backup of it. Do not delete it: a deleted file hides what was wrong.
+`acrm doctor` shows the check `anchor`. With no policy set it passes and says that no anchor file is set. With one set, it fails when the file is missing, cannot be read, has a bad line, or was last confirmed more than `audit.anchor_max_age_hours` ago (168 by default). Its detail always says how old the file is and how many checkpoints it holds. "Last confirmed" is the file's modification time, which `audit verify` sets when it passes. Anyone can set that time with one command, so the age catches forgetting and not an attacker. If `doctor` reports a bad line, compare the file with a backup of it. Do not delete it: a deleted file hides what was wrong.
 
 `audit head` also prints `db_id`, the first 16 characters of the hash of the first log entry. It names the database and never changes, so you can see that a copy of the anchor file belongs to this database.
 
@@ -105,7 +105,7 @@ ACRM_AGENT=<name> sh ~/.agent-crm/app/scripts/anchor-verify.sh <url or folder of
 
 `ACRM_AGENT` is the agent name passed to acrm as `--as`. `ACRM_BIN` names the launcher (the default is `bin/acrm` of this program) and `ACRM_HOME` is passed on to acrm. Each script prints one line and exits 0 (`OK:`), 1 (`ALARM:`), 2 (`ERROR:`, a usage or setup problem) or 3 (`RETRY:`, the network failed). A failure to fetch, push or clone is `RETRY:`, never an alarm; for `anchor-verify.sh` that includes a mistyped address, because the script cannot tell a typo from an outage.
 
-`anchor-publish.sh` fetches, then refuses with `ALARM:` when something is wrong: the home is another database than the one published before; the commit it saw last time is no longer in the remote branch; a commit since then is a merge, touches any file but `anchors/<16 hex>.log`, deletes or renames a file, or does anything but add `<seq>:<hash>` lines at the end of one; or `audit verify`, checked against the published file, does not pass. If everything holds, it appends the newest line, commits only that file, and pushes without `--force`. A commit that could not be pushed stays in the clone, and the next run pushes it as long as the remote has not moved. If it has moved, the result is `ERROR:` and you must sort the clone out by hand. Two publishers running at once are not locked: the one that loses ends in `ERROR:` until its clone is reset to the remote. The clone must be able to commit, which needs a git identity (`user.name` and `user.email`), and its hooks and signing must work without you. If the policy `audit.anchor_path` is set and its folder is missing, for example a drive that is unplugged, `audit verify` answers `ok: false` and the script reports `ALARM:` like any failed verify.
+`anchor-publish.sh` fetches, then refuses with `ALARM:` when something is wrong: the home is another database than the one published before; the commit it saw last time is no longer in the remote branch; a commit since then is a merge, touches any file but `anchors/<16 hex>.log`, deletes or renames a file, or does anything but add `<seq>:<hash>` lines at the end of one; or `audit verify`, checked against the published file, does not pass. If everything holds, it appends the newest line, commits only that file, and pushes without `--force`. A commit that could not be pushed stays in the clone, and the next run pushes it as long as the remote has not moved. If it has moved, the result is `ERROR:` and you must sort the clone out by hand. Two publishers running at once are not locked: the push of the one that loses is rejected, and it reports `RETRY:`; its next runs end in `ERROR:` until its clone is reset to the remote. Do not put the anchor file of `audit.anchor_path` inside the clone of the anchors repository: the publisher would stop with `ERROR:` because the clone has uncommitted changes. The clone must be able to commit, which needs a git identity (`user.name` and `user.email`), and its hooks and signing must work without you. If the policy `audit.anchor_path` is set and its folder is missing, for example a drive that is unplugged, `audit verify` answers `ok: false` and the script reports `ALARM:` like any failed verify.
 
 The script remembers what it saw in `anchor-publish.state`, directly in the acrm home, with mode 0600. It holds the `db_id` and the last commit, and no secret. The state belongs to one repository. To move to another repository, remove `anchor-publish.state` first: the run says `ALARM:` until you do, because the script cannot tell another repository from a replaced history. The first run there starts without the two history checks. One database published to two repositories is not supported. A lost state file starts over without the two history checks: the check that the old commit is still there, and the check of the commits since. The database is still verified against the published file.
 
@@ -132,6 +132,10 @@ What it does not do:
 
 The log is written by triggers in the database, so a database whose triggers are not the ones acrm expects cannot be trusted to log. Before every write, `acrm` compares every trigger in the database with the triggers this version of acrm generates from the live tables. If one is missing, one has different text, or one is there that acrm did not make, the write is refused with `conflict` (`details.reason` is `trigger_mismatch`, and `details.problems` lists the first 20 differences). Nothing is added to the log for that refusal, so it has no `op`. Reads still work, so you can look at the data and run `acrm audit verify`. `acrm doctor` shows the check as `triggers` and lists the differences.
 
+Every write is refused while the triggers do not match, `update`, `backup` and `setup` included. Reads, `acrm doctor` and `acrm audit verify` still answer.
+
+While the triggers do not match, nothing at all is added to the log: not the trigger refusal, and not any other failure or refusal either (a bad argument, a permission refusal, an unknown agent name, a read that failed). Reads that answer are still in the read log. So the log of that time is not complete; `acrm doctor` is where the mismatch shows.
+
 It catches:
 
 - a trigger that was dropped;
@@ -141,7 +145,7 @@ It catches:
 - a program whose generated triggers differ from the ones in the database, which happens when a version of acrm changed its triggers without a migration;
 - a table that a tool added to the database, which acrm did not create.
 
-What to do: do not write. Restore a file from `~/.agent-crm/backups/` (see "Backup and restore") or upgrade acrm. The newest backup may have been made after the damage, so run `acrm doctor` against the restored copy before writing to it, and try an older backup if its `triggers` check also fails. Two version cases never reach this check: a database made by a newer acrm is refused earlier with `schema_changed`, and one made by an older acrm is migrated by the next command, which generates its triggers again (`doctor` says "not compared" for it).
+What to do: do not write. Restore a file from `~/.agent-crm/backups/` (see "Backup and restore") or upgrade acrm. `acrm update` is refused as well, so upgrade by hand with `git -C ~/.agent-crm/app pull --ff-only` (the refusal's hint and `acrm doctor` give the line for your install). `backup` will not copy the damaged database either: to keep it, stop the agents and rename the home directory, as the restore steps say (rename it, do not delete it). The newest backup may have been made after the damage, so run `acrm doctor` against the restored copy before writing to it, and try an older backup if its `triggers` check also fails. Two version cases never reach this check: a database made by a newer acrm is refused earlier with `schema_changed`, and one made by an older acrm is migrated by the next command, which generates its triggers again (`doctor` says "not compared" for it).
 
 What it does not catch, the same limit as under "The audit log": any connection can turn triggers off, or drop them and create them again around a write, and a program that runs as you can do that. The check runs before a write, not during it, so a program that drops a trigger after the check and restores it afterwards is not seen by it. The check makes a damaged or mismatched database stop writing. It does not stop a program that means to get around it.
 
@@ -197,6 +201,8 @@ The copy goes to `~/.agent-crm/backups/` unless you give `--out` with an absolut
 
 Before it answers, `backup` opens the copy and checks it: the schema version, the audit chain, the newest log entry and the number of rows in every table, each compared with the database as it was at the moment of the copy. If a check fails, the file is removed and the answer is an error. The answer holds the path, the size, `user_version`, `head` (the `seq` and `hash` of the newest log entry in the copy) and `counts`. A backup adds two entries to the log, one when it starts and one when it ends. The copy holds everything up to the moment of the copy, including what other commands wrote after the first entry, and never the second entry.
 
+A backup that was interrupted, because the machine lost power or the process was killed, can leave a file in `backups/` that is not a complete copy, and `acrm doctor` then shows it as the newest backup. Only the answer of `backup` proves that a copy is good. The `acrm doctor` and `audit verify` of the restore steps below catch a bad copy before you use it.
+
 What it copies is the database only. Sign-in tokens live in `~/.agent-crm/secrets/` and are not in it, so after a restore the email accounts need connecting again. The file holds every contact and email body, so it is mode 0600 like the database: keep it as carefully, and do not leave it on a disk or in a folder that others can read. `acrm doctor` shows the newest file in `backups/` and how old it is. The migration code also writes its own copies there before it changes the database layout.
 
 To restore:
@@ -207,15 +213,23 @@ To restore:
 4. Make sure the file is mode 0600 and the directory mode 0700.
 5. Make the agents use it. Either set `ACRM_HOME` to the new directory for every agent and every MCP server entry, or move the old `~/.agent-crm` aside (rename it, do not delete it yet) and move the new directory to `~/.agent-crm`.
 6. Run `acrm doctor`, then `acrm audit verify --as <name>`, with `ACRM_HOME` still pointing at the new directory (or after the move).
-7. Start a new anchor with `acrm audit head --as <name>`, and write it down as described in "The audit log".
+7. If the policy `audit.anchor_path` is set, set it to a new file, then run `acrm audit verify --as <name>` again to start that file. Keep the old file: it describes the old log.
+
+   ```
+   ~/.agent-crm/app/bin/acrm policy set audit.anchor_path <new-path> --as <name> --reason "<why>" --attest-human "<the person's words>"
+   ```
+
+   Until you do, and if the old file got a line after the backup was made, `acrm doctor` fails the `anchor` check with a line that says the log ends before that line's `seq` (or, once the restored log has grown past it, that the log has another hash at that `seq`), `audit verify` answers `ok: false`, and both anchor scripts print `ALARM:`. If you publish the anchor, publish to a new repository from now on. The restored database keeps its `db_id`, so the old repository's `anchors/<db_id>.log` describes the old log and alarms against this one, which is what it is for.
+8. Start a new anchor with `acrm audit head --as <name>`, and write it down as described in "The audit log".
 
 The new directory holds only `crm.db`. The rest of the old home is not in it:
 
 - `secrets/` holds the sign-in tokens. Connect the email accounts again, or, if you trust the old directory, copy `secrets/` over (mode 0700, files 0600).
 - `backups/` and `exports/` are your old files. Copy them across if you want to keep them there; `acrm doctor` shows the newest backup it finds.
 - `app/`, the acrm program itself, is there when you installed it inside the home. Clone it again into the new home, or keep it where it is and run it from there.
+- `anchor-publish.state`, what the publisher remembers about the anchors repository, is not there either. That fits the new repository of step 7: the first run there starts without the two history checks (see "Publishing the anchor").
 
-A restored file keeps its history. An anchor you took before the backup still matches. An anchor you took after the backup reports a log cut short (`anchor.ok` is `false`), which is the truth: the log lost what happened after the backup.
+A restored file keeps its history. An anchor you took before the backup still matches. An anchor you took after the backup reports a log cut short (`anchor.ok` is `false`) until the restored log grows past that `seq`, and another hash at that `seq` after that. Both are the truth: the log lost what happened after the backup.
 
 ## Where secrets live
 

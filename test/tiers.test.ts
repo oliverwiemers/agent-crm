@@ -1,6 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { mkdirSync, readdirSync, readFileSync } from 'node:fs';
+import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDb } from '../src/core/db.ts';
 import { triggerProblems } from '../src/core/triggers.ts';
@@ -35,6 +35,7 @@ test('migration 002: a database made by version 1 gains tiers and people.tier_id
   const backups = readdirSync(join(env.home, 'backups'));
   assert.equal(backups.length, 1);
   assert.match(backups[0]!, /^crm-v1-.*\.db$/);
+  assert.equal(statSync(join(env.home, 'backups', backups[0]!)).mode & 0o777, 0o600, 'the copy before the migration holds every contact: mode 0600');
   assert.equal(raw(env, 'SELECT COUNT(*) AS n FROM tiers')[0]!.n, 3, 'setup of the first agent on a migrated home seeds the tiers');
   const person = await env.ok('person get', { id: 'per_old' });
   assert.equal(person.tier, null);
@@ -130,6 +131,13 @@ test('person tier: set by name, cleared with null, unknown name is not_found, sh
   assert.equal((await fails(env, 'person update', { id: added.id, tier: 'ghost' })).code, 'not_found');
   assert.equal((await fails(env, 'person list', { tier: 'ghost' })).code, 'not_found');
   assert.equal((await fails(env, 'person upsert', { email: 'new@x.example', name: 'New', tier: 'ghost' })).code, 'not_found');
+  assert.equal(count(env, 'people'), peopleBefore);
+  // A name no tier could have is refused as malformed, by the rule tier add applies: 1 to 40 of a-z, 0-9 and -.
+  for (const bad of ['Weekly', 'weekly ', '', 'a'.repeat(41), 'week_ly']) {
+    assert.equal((await fails(env, 'person update', { id: added.id, tier: bad })).code, 'validation', JSON.stringify(bad));
+    assert.equal((await fails(env, 'person add', { name: 'Bad', tier: bad })).code, 'validation', JSON.stringify(bad));
+    assert.equal((await fails(env, 'person upsert', { email: 'bad@x.example', name: 'Bad', tier: bad })).code, 'validation', JSON.stringify(bad));
+  }
   assert.equal(count(env, 'people'), peopleBefore);
 
   const updated = await env.ok('person update', { id: added.id, tier: 'key' });
@@ -237,7 +245,9 @@ test('doctor: cadence is ok after a fresh setup and names the three tier add com
   assert.equal(ok.level, 'warn');
   assert.equal(ok.detail, '3 tiers (key every 3 days, weekly every 7 days, monthly every 30 days); 0 people on the cadence');
   await env.ok('person add', { name: 'Ada', tier: 'key' });
-  assert.match(String(check(JSON.parse((await env.cli(['doctor'])).stdout)).detail), /; 1 people on the cadence$/);
+  assert.match(String(check(JSON.parse((await env.cli(['doctor'])).stdout)).detail), /; 1 person on the cadence$/);
+  await env.ok('person add', { name: 'Ben', tier: 'key' });
+  assert.match(String(check(JSON.parse((await env.cli(['doctor'])).stdout)).detail), /; 2 people on the cadence$/);
 
   // a home with no tiers table, and one whose tiers table is empty
   const empty = tempRuntime();
@@ -257,6 +267,8 @@ test('doctor: cadence is ok after a fresh setup and names the three tier add com
   const v2 = openDb(empty.rt);
   try {
     assert.equal(cadenceCheck(empty.rt, v2.raw).ok, false, 'an empty tiers table is not ok either');
+    withOp(empty.rt, v2, () => { v2.raw.prepare('INSERT INTO tiers(id, name, cadence_days, created_at, updated_at) VALUES (?, ?, ?, ?, ?)').run('tier_one', 'key', 3, 't', 't'); });
+    assert.equal(cadenceCheck(empty.rt, v2.raw).detail, '1 tier (key every 3 days); 0 people on the cadence');
   } finally { v2.close(); }
 });
 

@@ -6,6 +6,7 @@ import { triggerProblems } from './triggers.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
 import { line, SETUP_LINE } from './hint.ts';
+import { newerHint } from './launcher.ts';
 import { getPolicy } from '../commands/policy.ts';
 import { DAY_MS } from './clock.ts';
 import { canonicalJson, sha256Hex } from './json.ts';
@@ -32,13 +33,19 @@ const REFUSAL_TEXT_CHARS = 200;
 const BUSY_AFTER_EFFECT_HINT = "the effect may already have happened; check the record's state with the matching get command before doing anything again";
 const cut = (text: string): string => cutText(text, MAX_NAME_CHARS);
 
-/** R11: no operation is appended while the database's triggers differ from the ones this version generates. */
-function refuseOnTriggerMismatch(raw: Db['raw']): void {
+/** What a write gets while the database's triggers differ from the ones this version generates; null when they match. */
+export function triggerMismatch(rt: Runtime, raw: Db['raw']): AcrmError | null {
   const problems = triggerProblems(raw);
-  if (problems.length === 0) return;
-  throw new AcrmError('conflict', 'the database triggers do not match this version of acrm',
-    'the database triggers do not match this version of acrm; do not write; restore from backup or upgrade (run `acrm doctor` for the list)',
+  if (problems.length === 0) return null;
+  return new AcrmError('conflict', 'the database triggers do not match this version of acrm',
+    `the database triggers do not match this version of acrm; do not write; restore from backup or upgrade (run \`acrm doctor\` for the list). \`${line('update')}\` is refused as well; to upgrade, ${newerHint(rt)}`,
     { reason: 'trigger_mismatch', problems: problems.slice(0, 20), count: problems.length });
+}
+
+/** R11: no operation is appended while the database's triggers differ from the ones this version generates. */
+function refuseOnTriggerMismatch(rt: Runtime, raw: Db['raw']): void {
+  const err = triggerMismatch(rt, raw);
+  if (err !== null) throw err;
 }
 
 /** Maps anything thrown (handlers, SQLite, openDb) onto an AcrmError. */
@@ -167,7 +174,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     conn.raw.exec('BEGIN IMMEDIATE');
     try {
       conn.beginOp(opId);
-      if (parentOp === null) refuseOnTriggerMismatch(conn.raw);
+      if (parentOp === null) refuseOnTriggerMismatch(rt, conn.raw);
       const result = fn();
       conn.raw.exec('COMMIT');
       return result;

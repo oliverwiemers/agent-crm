@@ -7,7 +7,7 @@ import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 
 const SEQUENCES = 60;
 const SEED = 42;
-// Measured at this seed, 60 sequences, with the batch action at weight 7: 55 successful batches, 38 of them with 2+ changes, 5 successful reverts of a batch.
+// Measured at this seed, 60 sequences, with the batch action at weight 7 (2026-12-11, with the tier actions): 59 successful batches, 46 of them with 2+ changes, 5 successful reverts of a batch.
 const BATCH_FLOOR = 35;
 const MULTI_BATCH_FLOOR = 20;
 const BATCH_REVERT_FLOOR = 4;
@@ -43,8 +43,8 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
       }
     } finally { db.close(); env.dispose(); }
   }
-  // Measured at this seed before the tier actions were added, with the forced-delete action at weight 3 (60 sequences; it is now 4, so the forced-delete floor still holds): 1581 calls, 879 ok (56%), 138 ops with 2+ change rows,
-  // 57 successful reverts, 7 of multi-row ops, 8 force deletes removing more than one row, and every mutating command succeeding at least 8 times.
+  // Measured at this seed (60 sequences, 2026-12-11, with the tier actions and the forced-delete action at weight 4): 1581 calls, 890 ok (56%), 139 ops with 2+ change rows,
+  // 57 successful reverts, 12 of multi-row ops, 6 force deletes removing more than one row, and every mutating command succeeding at least 4 times (agent update the fewest).
   const note = JSON.stringify({ stats, okBy });
   assert.ok(stats.ok / stats.calls > 0.5, `ok rate ${stats.ok}/${stats.calls}: ${note}`);
   assert.ok(stats.multiRowOps >= 40, `ops with 2+ change rows: ${note}`);

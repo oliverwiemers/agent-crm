@@ -31,7 +31,7 @@ To register, in a terminal (safe to repeat: it changes nothing if the name alrea
 ```
 1. From `cadence.items` in the brief (people whose relationship clock has run out, most overdue first) write the person one list: person, tier, days overdue, last activity, open tasks, and a next step you suggest. Contact nobody.
 2. When `cadence.truncated` is true, `cadence due --limit <n>` shows the rest. `activity list --limit <n>`, then `--before-id <the last id>`, reads what was said across everyone, to find people worth introducing.
-3. After the person has really talked to someone, log it: `activity add --kind call|email|meeting --person-id per_<id> --body "..."`. That restarts the person's clock. A private remark is `--kind note` and does not.
+3. After the person has really talked to someone, log it: `activity add --kind call --person-id per_<id> --body "..."` (or `--kind email`, `--kind meeting`). That restarts the person's clock. A private remark is `--kind note` and does not.
 4. `tier list` shows the tiers; `person update per_<id> --tier <name>` puts a person on one.
 
 The brief also lists overdue tasks, deals by stage and currency, stale deals, emails that need attention and what other agents did lately. A list with `truncated: true` has more than it shows (`total` says how many). To see the rest: for `search`, narrow the query; `brief` and `context` take no query, so run the matching `list` command with its filters instead, for example `task list --overdue` or `email list --person-id <id>`. To find a command or its arguments, never guess:
@@ -60,7 +60,7 @@ Long text (an email body, notes) goes in as JSON on stdin, which avoids shell qu
 {{ACRM_BIN}} email draft --json - --as {{AGENT_NAME}} < draft.json
 ```
 
-For an import of many rows use `batch`: JSON lines on stdin or from a file, one transaction, all or nothing. Add `--dry-run` first: it lists every bad entry by `index` (from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line.
+For an import of many rows use `batch`: JSON lines on stdin or from a file, one transaction, all or nothing. Add `--dry-run` first: it lists every bad entry by `index` (from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line. An error with `index: null` means the CRM refuses every write right now; read its hint.
 
 ```
 {{ACRM_BIN}} batch --file people.jsonl --reason "import from the spreadsheet" --as {{AGENT_NAME}}

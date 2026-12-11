@@ -2,9 +2,10 @@
 import { readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { anchorPathProblem, checkAnchorFile } from '../core/anchor-file.ts';
+import { checkAnchorFile, checkAnchorPath } from '../core/anchor-file.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
-import { launcherPath } from '../core/launcher.ts';
+import { line } from '../core/hint.ts';
+import { launcherPath, newerHint } from '../core/launcher.ts';
 import { triggerProblems } from '../core/triggers.ts';
 import { shellWord } from '../core/shell.ts';
 import type { Runtime } from '../core/types.ts';
@@ -29,7 +30,7 @@ export function cadenceCheck(rt: Runtime, raw: DatabaseSync): Check {
     return fail('cadence', 'warn', 'no cadence tiers, so no one is ever due for a touch', fix);
   }
   const people = (raw.prepare('SELECT COUNT(*) AS n FROM people WHERE tier_id IS NOT NULL').get() as { n: number }).n;
-  return pass('cadence', 'warn', `${tiers.length} tiers (${tiers.map((t) => `${t.name} every ${t.cadence_days} days`).join(', ')}); ${people} people on the cadence`);
+  return pass('cadence', 'warn', `${tiers.length} ${tiers.length === 1 ? 'tier' : 'tiers'} (${tiers.map((t) => `${t.name} every ${t.cadence_days} ${t.cadence_days === 1 ? 'day' : 'days'}`).join(', ')}); ${people} ${people === 1 ? 'person' : 'people'} on the cadence`);
 }
 
 /** The newest `*.db` file in backups/ (whatever wrote it, `backup` or a migration) and its age; a warning level that is never a failure. */
@@ -57,7 +58,8 @@ export function triggersCheck(rt: Runtime, raw: DatabaseSync, version: number): 
   const problems = triggerProblems(raw);
   if (problems.length === 0) return pass('triggers', 'error', `${(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'").get() as { n: number }).n} triggers match this version`);
   return fail('triggers', 'error', `${problems.length} trigger problem(s), the first: ${problems.slice(0, 5).join('; ')}`,
-    `the database triggers do not match this version of acrm; do not write; restore from backup or upgrade. Backups are in ${rt.paths.backupsDir}. Run ${cmd(rt, 'doctor')} on a restored copy before writing to it, and try an older backup if its triggers check also fails`);
+    `the database triggers do not match this version of acrm; do not write; restore from backup or upgrade. Backups are in ${rt.paths.backupsDir}. Run ${cmd(rt, 'doctor')} on a restored copy before writing to it, and try an older backup if its triggers check also fails. `
+    + `\`${line('update')}\` is refused as well; to upgrade, ${newerHint(rt)}`);
 }
 
 /** The anchor file is a copy of the log's checkpoints kept outside the agents' reach. Unset is only a warning; set, a missing, wrong or stale file is an error. */
@@ -66,8 +68,13 @@ export function anchorCheck(rt: Runtime, raw: DatabaseSync): Check {
   if (path === null) return pass('anchor', 'warn', 'no anchor file is set (policy audit.anchor_path)');
   const confirm = cmd(rt, 'audit verify --as <your-name>');
   const another = `set another path with ${cmd(rt, 'policy set audit.anchor_path <path> --as <your-name> --reason "<why>" --attest-human "<the person\'s words>"')}`;
-  const problem = anchorPathProblem(rt, path);
-  if (problem !== null) return fail('anchor', 'error', `${path}: ${problem}`, another);
+  const problem = checkAnchorPath(rt, path);
+  if (problem !== null) {
+    const fix = problem.kind === 'unreadable' && problem.folder !== undefined
+      ? `give your account access to that folder with chmod u+rx ${shellWord(problem.folder)}, then run ${confirm}; or ${another}`
+      : another;
+    return fail('anchor', 'error', `${path}: ${problem.detail}`, fix);
+  }
   let ageMs: number | null = null;
   try { const st = statSync(path); if (st.isFile()) ageMs = Math.max(0, Date.parse(rt.deps.clock.now()) - st.mtimeMs); } catch { /* no age without a file */ }
   const hours = ageMs === null ? null : Math.floor(ageMs / 3_600_000);
@@ -78,11 +85,12 @@ export function anchorCheck(rt: Runtime, raw: DatabaseSync): Check {
     const detail = `${checked.detail} (${state})`;
     const dir = dirname(path);
     const fixes: Record<string, string> = {
-      missing: (() => { try { if (statSync(dir).isDirectory()) return `run ${confirm} to start the file`; } catch { /* no directory */ } return `create the directory ${dir}, then run ${confirm}`; })(),
+      missing: (() => { try { if (statSync(dir).isDirectory()) return `run ${confirm} to start the file`; } catch { /* no directory */ } return `plug in the drive or mount the folder that holds ${dir}, or create the directory, then run ${confirm}`; })(),
       unreadable: `make the file readable and writable by your account with chmod 600 ${shellWord(path)}, then run ${confirm}`,
       not_a_file: another,
       too_large: `keep the old file, and ${another}`,
-      bad_line: 'compare the file with a backup of it; do not delete the anchor file, because a deleted file hides what was wrong with it',
+      bad_line: 'compare the file with a backup of it; do not delete the anchor file, because a deleted file hides what was wrong with it. '
+        + `Or, after a restore from a backup, this file describes the old log: keep it, set audit.anchor_path to a new file with ${cmd(rt, 'policy set audit.anchor_path <new-path> --as <your-name> --reason "<why>" --attest-human "<the person\'s words>"')}, then run ${confirm}`,
     };
     return fail('anchor', 'error', detail, fixes[checked.problem] ?? another);
   }
