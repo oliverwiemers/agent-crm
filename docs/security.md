@@ -108,6 +108,31 @@ It refuses to undo:
 
 Deleting a record removes it from the tables but keeps its before image in the log, so a delete can be undone.
 
+## Backup and restore
+
+`acrm backup` makes a copy of the database in one step, even while other commands write. Run it as an admin:
+
+```
+~/.agent-crm/app/bin/acrm backup --as <name>
+```
+
+The copy goes to `~/.agent-crm/backups/` unless you give `--out` with an absolute path. `--out` must be in a directory that exists, must not be inside the acrm program directory or directly in `~/.agent-crm`, and must name a file that does not exist yet. `export --out` follows the same rule. A directory that is a symlink is judged by where it leads. A refused path creates nothing.
+
+Before it answers, `backup` opens the copy and checks it: the schema version, the audit chain, the newest log entry and the number of rows in every table. If a check fails, the file is removed and the answer is an error. The answer holds the path, the size, `user_version`, `head` (the `seq` and `hash` of the newest log entry in the copy) and `counts`. A backup adds two entries to the log, one when it starts and one when it ends; the copy ends at the first.
+
+What it copies is the database only. Sign-in tokens live in `~/.agent-crm/secrets/` and are not in it, so after a restore the email accounts need connecting again. The file holds every contact and email body, so it is mode 0600 like the database: keep it as carefully, and do not leave it on a disk or in a folder that others can read. `acrm doctor` shows the newest file in `backups/` and how old it is. The migration code also writes its own copies there before it changes the database layout.
+
+To restore:
+
+1. Stop every agent that uses the CRM.
+2. Make a new directory, for example `~/.agent-crm-restored`, with mode 0700.
+3. Copy the backup file into it with the name `crm.db`.
+4. Point `ACRM_HOME` at that directory.
+5. Run `acrm doctor`, then `acrm audit verify --as <name>`.
+6. Start a new anchor with `acrm audit head --as <name>`, and write it down as described in "The audit log".
+
+A restored file keeps its history. An anchor you took before the backup still matches. An anchor you took after the backup reports a log cut short (`anchor.ok` is `false`), which is the truth: the log lost what happened after the backup.
+
 ## Where secrets live
 
 Your Gmail or Outlook sign-in tokens are kept in `~/.agent-crm/secrets/`. The folder is readable only by your user (mode 0700) and each file is mode 0600. They are never written to the database, the log, `export`, or any command's output. A few things are not secret and are stored in the database: the address, the provider and the client id.

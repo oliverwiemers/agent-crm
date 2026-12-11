@@ -8,13 +8,15 @@ import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL } from 'node:url';
 import { verifyChain } from '../core/audit.ts';
 import { AcrmError } from '../core/errors.ts';
+import { launcherPath } from '../core/launcher.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
+import { fileStamp, newFileTarget } from '../core/outpath.ts';
 import { shellWord } from '../core/shell.ts';
 import type { CommandDef } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
 import { cutText } from '../core/validate.ts';
 import type { AccountRow, Runtime } from '../core/types.ts';
-import { cadenceCheck, cmd, fail, pass, reason } from './doctor-checks.ts';
+import { backupsCheck, cadenceCheck, cmd, fail, pass, reason } from './doctor-checks.ts';
 import type { Check } from './doctor-checks.ts';
 import { accessToken, accountSecretName, endpoints } from '../email/oauth.ts';
 
@@ -128,7 +130,6 @@ export function renderSkill(template: string, vars: SkillVars): string {
   return chosen.replaceAll('{{AGENT_NAME}}', () => vars.agentName).replaceAll('{{ACRM_BIN}}', () => vars.acrmBin).replaceAll('{{HARNESS}}', () => vars.harness ?? '<your-harness-name>');
 }
 
-export const launcherPath = (rt: Runtime): string => join(rt.paths.appDir, 'bin', 'acrm');
 const templatePath = (rt: Runtime): string => join(rt.paths.appDir, 'skill', 'SKILL.md');
 /** What to do when the database is newer than the code: the manual update, since `acrm update` cannot start on such a database. */
 export const newerHint = (rt: Runtime): string => `update the code by hand with: git -C ${shellWord(rt.paths.appDir)} pull --ff-only, then run the command that failed again`;
@@ -482,6 +483,7 @@ const doctor: CommandDef = {
       } else checks.push(fail('accounts', 'warn', 'not checked: the database check failed', opened.check.fix ?? ''));
       checks.push(guarded('secrets', 'warn', () => secretsCheck(rt, opened.ok ? opened.raw : null)), guarded('dev_endpoints', 'warn', () => devEndpointsCheck(rt)), guarded('mcp', 'warn', () => mcpCheck(rt)));
       checks.push(opened.ok ? guarded('cadence', 'warn', () => cadenceCheck(rt, opened.raw)) : fail('cadence', 'warn', 'not checked: the database check failed', opened.check.fix ?? ''));
+      checks.push(guarded('backups', 'warn', () => backupsCheck(rt)));
     } finally {
       if (opened.ok) opened.raw.close();
     }
@@ -559,8 +561,6 @@ const update: CommandDef = {
 
 // ---- export ----
 
-const stamp = (iso: string): string => iso.replace(/[:.]/g, '-');
-
 /** Integers outside the safe range become strings; blobs become base64; everything else is as stored. */
 function jsonValue(_key: string, value: unknown): unknown {
   if (typeof value === 'bigint') return value >= BigInt(Number.MIN_SAFE_INTEGER) && value <= BigInt(Number.MAX_SAFE_INTEGER) ? Number(value) : value.toString();
@@ -573,16 +573,11 @@ const exportCommand: CommandDef = {
   summary: 'Write every CRM table and the audit log to a JSONL file, one {table, row} line per row (file mode 0600). Never includes sign-in secrets or idempotency keys. Returns the path and the row count per table',
   args: {
     type: 'object', additionalProperties: false,
-    properties: { out: { type: 'string', minLength: 1, maxLength: 4096, description: 'an absolute path for the new file; default <home>/exports/export-<time>.jsonl. An existing file is never overwritten' } },
+    properties: { out: { type: 'string', minLength: 1, maxLength: 4096, description: 'an absolute path for the new file, in a directory that exists, outside the acrm program directory and not directly in the home directory; default <home>/exports/export-<time>.jsonl. An existing file is never overwritten' } },
   },
   examples: ['acrm export --as me', 'acrm export --out /home/me/crm-backup.jsonl --as me'],
   handler(ctx, args: { out?: string }) {
-    if (args.out !== undefined && !isAbsolute(args.out)) throw new AcrmError('validation', 'out must be an absolute path', `for example --out ${join(ctx.rt.paths.exportsDir, 'my-export.jsonl')}, or leave it out to use the default`);
-    const path = args.out ?? join(ctx.rt.paths.exportsDir, `export-${stamp(ctx.now)}.jsonl`);
-    if (args.out === undefined) {
-      mkdirSync(ctx.rt.paths.exportsDir, { recursive: true, mode: 0o700 });
-      chmodSync(ctx.rt.paths.exportsDir, 0o700);
-    }
+    const path = newFileTarget(ctx.rt, args.out, { dir: ctx.rt.paths.exportsDir, name: `export-${fileStamp(ctx.now)}.jsonl` });
     let fd: number;
     try {
       fd = openSync(path, 'wx', 0o600);

@@ -1,9 +1,11 @@
 // The checks `doctor` runs that need the database, and the helpers every check uses.
+import { readdirSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { launcherPath } from '../core/launcher.ts';
 import { shellWord } from '../core/shell.ts';
 import type { Runtime } from '../core/types.ts';
 import { cutText } from '../core/validate.ts';
-import { launcherPath } from './install.ts';
 import { SEED_TIERS } from './tiers.ts';
 
 export interface Check { name: string; ok: boolean; level: 'error' | 'warn'; detail: string; fix: string | null }
@@ -24,4 +26,20 @@ export function cadenceCheck(rt: Runtime, raw: DatabaseSync): Check {
   }
   const people = (raw.prepare('SELECT COUNT(*) AS n FROM people WHERE tier_id IS NOT NULL').get() as { n: number }).n;
   return pass('cadence', 'warn', `${tiers.length} tiers (${tiers.map((t) => `${t.name} every ${t.cadence_days} days`).join(', ')}); ${people} people on the cadence`);
+}
+
+/** The newest `*.db` file in backups/ (whatever wrote it, `backup` or a migration) and its age; a warning level that is never a failure. */
+export function backupsCheck(rt: Runtime): Check {
+  let newest: { name: string; at: number } | null = null;
+  try {
+    for (const e of readdirSync(rt.paths.backupsDir, { withFileTypes: true })) {
+      if (!e.isFile() || !e.name.endsWith('.db')) continue;
+      const at = statSync(join(rt.paths.backupsDir, e.name)).mtimeMs;
+      if (newest === null || at > newest.at) newest = { name: e.name, at };
+    }
+  } catch { /* no backups directory yet */ }
+  if (newest === null) return pass('backups', 'warn', `no backup yet; make one with ${cmd(rt, 'backup --as <your-name>')}`);
+  const hours = Math.max(0, Math.floor((Date.parse(rt.deps.clock.now()) - newest.at) / 3_600_000));
+  const age = hours < 48 ? `${hours} ${hours === 1 ? 'hour' : 'hours'}` : `${Math.floor(hours / 24)} days`;
+  return pass('backups', 'warn', `newest backup: ${newest.name}, ${age} old`);
 }

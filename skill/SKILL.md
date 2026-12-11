@@ -115,4 +115,4 @@ Lifting a block takes the person's words and nothing else does it (no other comm
 
 ## Health and tools
 
-`{{ACRM_BIN}} doctor` checks the install and says how to fix each problem. If the CRM was registered as an MCP server (the launcher's `mcp` argument), the same commands (all but `setup`) are the tools `acrm_help`, `acrm_run`, `acrm_run_sensitive` (commands that need the person's attestation) and `acrm_send_email`; the server already knows your name.
+`{{ACRM_BIN}} doctor` checks the install and says how to fix each problem; `{{ACRM_BIN}} backup --as {{AGENT_NAME}}` copies the database (admin only; the file holds every contact and email body). If the CRM was registered as an MCP server (the launcher's `mcp` argument), the same commands (all but `setup`) are the tools `acrm_help`, `acrm_run`, `acrm_run_sensitive` (commands that need the person's attestation) and `acrm_send_email`; the server already knows your name.

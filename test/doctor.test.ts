@@ -10,7 +10,7 @@ import { addAccount, fakeFetch, fakeMail, makeEnv, rawConnection, withOp } from 
 import type { FetchReply, TestEnv } from './helpers.ts';
 
 interface Check { name: string; ok: boolean; level: string; detail: string; fix: string | null }
-const NAMES = ['node', 'sqlite', 'home', 'database', 'chain', 'launcher', 'path', 'skill', 'accounts', 'secrets', 'dev_endpoints', 'mcp', 'cadence'];
+const NAMES = ['node', 'sqlite', 'home', 'database', 'chain', 'launcher', 'path', 'skill', 'accounts', 'secrets', 'dev_endpoints', 'mcp', 'cadence', 'backups'];
 
 async function doctor(env: TestEnv, args: string[] = []): Promise<{ ok: boolean; checks: Check[]; by: Record<string, Check> }> {
   const res = await env.cli(['doctor', ...args]);
