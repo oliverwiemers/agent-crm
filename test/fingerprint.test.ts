@@ -79,6 +79,9 @@ test('one changed byte in a trigger: doctor fails and a write is refused', async
   assert.equal(d.by.triggers!.level, 'error');
   assert.ok(d.by.triggers!.fix!.includes(MISMATCH), d.by.triggers!.fix!);
   assert.match(d.by.triggers!.detail, /rewritten: acrm_audit_people_ins/);
+  assert.ok(d.by.triggers!.fix!.includes('pull --ff-only'), d.by.triggers!.fix!);
+  assert.ok(!d.by.triggers!.fix!.includes('the command that failed'), d.by.triggers!.fix!);
+  assert.ok(d.by.triggers!.fix!.endsWith('then run `' + `${env.rt.paths.appDir}/bin/acrm doctor` + '` again'), d.by.triggers!.fix!);
 
   const refused = await env.run('person add', { name: 'Grace' });
   const err = failure(refused);

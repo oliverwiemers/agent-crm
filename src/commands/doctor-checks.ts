@@ -5,7 +5,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { checkAnchorFile, checkAnchorPath } from '../core/anchor-file.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
 import { line } from '../core/hint.ts';
-import { launcherPath, newerHint } from '../core/launcher.ts';
+import { launcherPath, pullCommand } from '../core/launcher.ts';
 import { triggerProblems } from '../core/triggers.ts';
 import { shellWord } from '../core/shell.ts';
 import type { Runtime } from '../core/types.ts';
@@ -59,10 +59,10 @@ export function triggersCheck(rt: Runtime, raw: DatabaseSync, version: number): 
   if (problems.length === 0) return pass('triggers', 'error', `${(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'").get() as { n: number }).n} triggers match this version`);
   return fail('triggers', 'error', `${problems.length} trigger problem(s), the first: ${problems.slice(0, 5).join('; ')}`,
     `the database triggers do not match this version of acrm; do not write; restore from backup or upgrade. Backups are in ${rt.paths.backupsDir}. Run ${cmd(rt, 'doctor')} on a restored copy before writing to it, and try an older backup if its triggers check also fails. `
-    + `\`${line('update')}\` is refused as well; to upgrade, ${newerHint(rt)}`);
+    + `\`${line('update')}\` is refused as well; to upgrade, ${pullCommand(rt)}, then run \`${cmd(rt, 'doctor')}\` again`);
 }
 
-/** The anchor file is a copy of the log's checkpoints kept outside the agents' reach. Unset is only a warning; set, a missing, wrong or stale file is an error. */
+/** The anchor file is a copy of the log's checkpoints kept outside the agents' reach. Unset, the check passes and says that no anchor file is set; set, a missing, wrong or stale file is an error. */
 export function anchorCheck(rt: Runtime, raw: DatabaseSync): Check {
   const path = getPolicy<string | null>(raw, 'audit.anchor_path');
   if (path === null) return pass('anchor', 'warn', 'no anchor file is set (policy audit.anchor_path)');

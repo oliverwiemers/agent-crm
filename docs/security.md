@@ -64,9 +64,9 @@ To check against an anchor later, give both values to `audit verify`:
 ~/.agent-crm/app/bin/acrm audit verify --anchor-seq <seq> --anchor-hash <hash> --as <name>
 ```
 
-Read `data.anchor.ok` in the answer; when `anchor.ok` is `false`, `data.ok` is `false` too. `audit verify` recomputes every fingerprint from the stored entries, so it does not trust the fingerprints written in the log: `anchor.ok` is `true` only when the entry at that position still exists and its recomputed fingerprint equals the one you wrote down. A log that was cut short before that position, or rewritten from an earlier entry on, fails the check. Looking at a stored hash by eye is not a check, because someone who edits earlier entries can leave the stored text unchanged; only the recomputation catches it. The check proves nothing about entries after your anchor, so keep anchoring.
+Read `data.anchor.ok` in the answer; when `anchor.ok` is `false`, `data.ok` is `false` too. `audit verify` recomputes every fingerprint from the stored entries, so it does not trust the fingerprints written in the log: `anchor.ok` is `true` only when the chain is good, the entry at that position still exists, and its recomputed fingerprint equals the one you wrote down. It is `false` when the log was cut short before that position, or when the entry at that position was rewritten. A rewrite of an earlier entry also makes it `false`, through the chain, and `chain_ok` and `problems` then say where. Read `data.ok` first: it is the answer. Looking at a stored hash by eye is not a check, because someone who edits earlier entries can leave the stored text unchanged; only the recomputation catches it. The check proves nothing about entries after your anchor, so keep anchoring.
 
-Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both. One refusal is not in the log: an operation refused because the database was busy before it started (`conflict` with `details.busy`) changed nothing and left no entry; run it again.
+Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both. One of two refusals is not in the log for this reason: an operation refused because the database was busy before it started (`conflict` with `details.busy`) changed nothing and left no entry; run it again. The other is the trigger refusal, described under "The trigger check".
 
 ## The anchor file
 
@@ -134,7 +134,7 @@ The log is written by triggers in the database, so a database whose triggers are
 
 Every write is refused while the triggers do not match, `update`, `backup` and `setup` included. Reads, `acrm doctor` and `acrm audit verify` still answer.
 
-While the triggers do not match, nothing at all is added to the log: not the trigger refusal, and not any other failure or refusal either (a bad argument, a permission refusal, an unknown agent name, a read that failed). Reads that answer are still in the read log. So the log of that time is not complete; `acrm doctor` is where the mismatch shows.
+While the triggers do not match, nothing at all is added to the log: not the trigger refusal, and not any other failure or refusal either (a bad argument, a permission refusal, an unknown agent name, a read that failed). Reads that answer are still in the read log. There is one exception: a staged command whose first stage ran before the triggers stopped matching (`backup`, `update` and `email send` are staged) still gets its closing entry, its result or its failure. So the log of that time is not complete; `acrm doctor` is where the mismatch shows.
 
 It catches:
 
@@ -212,7 +212,7 @@ To restore:
 3. Copy the backup file into it with the name `crm.db`.
 4. Make sure the file is mode 0600 and the directory mode 0700.
 5. Make the agents use it. Either set `ACRM_HOME` to the new directory for every agent and every MCP server entry, or move the old `~/.agent-crm` aside (rename it, do not delete it yet) and move the new directory to `~/.agent-crm`.
-6. Run `acrm doctor`, then `acrm audit verify --as <name>`, with `ACRM_HOME` still pointing at the new directory (or after the move).
+6. Run `acrm doctor`, then `acrm audit verify --as <name>`, with `ACRM_HOME` still pointing at the new directory (or after the move). Every `doctor` check other than `anchor` must pass, and in the answer of `audit verify` the chain must be good (`chain_ok` is `true` and `problems` is empty). If the policy `audit.anchor_path` is set, the `anchor` check and the `anchor_file` part of the answer can fail here, even on a good copy. Step 7 deals with that.
 7. If the policy `audit.anchor_path` is set, set it to a new file, then run `acrm audit verify --as <name>` again to start that file. Keep the old file: it describes the old log.
 
    ```
