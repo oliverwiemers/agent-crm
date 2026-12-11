@@ -92,6 +92,42 @@ The file is plain text. Each line is `<seq>:<hash>`, the `seq` and `hash` that `
 
 What the anchor file does not stop: a program that runs as you can rewrite the database and this file together, so that they agree. The file only helps against a log that was changed while the file was out of the program's reach. That is why a copy kept somewhere else matters: check it with `--check-file`.
 
+## Publishing the anchor
+
+The anchor file above lives on your machine. Two scripts copy its lines to a git repository, so that a copy exists that the database and its agents cannot reach with a simple file write. They use only `git`, `acrm` and POSIX tools. acrm does not run them, `acrm update` does not call them, and no scheduler is installed.
+
+You create the repository yourself, on a host you trust, and clone it. Nothing in the app creates the remote repository. An empty repository is fine for the first run. The repository gets one file per database, `anchors/<db_id>.log`, named by the `db_id` that `audit head` prints, so several databases can share one repository.
+
+```
+ACRM_AGENT=<name> sh ~/.agent-crm/app/scripts/anchor-publish.sh ~/anchors-clone
+ACRM_AGENT=<name> sh ~/.agent-crm/app/scripts/anchor-verify.sh <url or folder of the repository>
+```
+
+`ACRM_AGENT` is the agent name passed to acrm as `--as`. `ACRM_BIN` names the launcher (the default is `bin/acrm` of this program) and `ACRM_HOME` is passed on to acrm. Each script prints one line and exits 0 (`OK:`), 1 (`ALARM:`), 2 (`ERROR:`, a usage or setup problem) or 3 (`RETRY:`, the network failed). A failure to fetch, push or clone is `RETRY:`, never an alarm; for `anchor-verify.sh` that includes a mistyped address, because the script cannot tell a typo from an outage.
+
+`anchor-publish.sh` fetches, then refuses with `ALARM:` when something is wrong: the home is another database than the one published before; the commit it saw last time is no longer in the remote branch; a commit since then is a merge, touches any file but `anchors/<16 hex>.log`, deletes or renames a file, or does anything but add `<seq>:<hash>` lines at the end of one; or `audit verify`, checked against the published file, does not pass. If everything holds, it appends the newest line, commits only that file, and pushes without `--force`. A commit that could not be pushed stays in the clone, and the next run pushes it. The clone must have a git identity (`user.name` and `user.email`). If the policy `audit.anchor_path` is set and its folder is missing, for example a drive that is unplugged, `audit verify` answers `ok: false` and the script reports `ALARM:` like any failed verify.
+
+The script remembers what it saw in `anchor-publish.state`, directly in the acrm home, with mode 0600. It holds the `db_id` and the last commit, and no secret. A lost state file starts over without the two history checks: the check that the old commit is still there, and the check of the commits since. The database is still verified against the published file.
+
+`anchor-verify.sh` clones the repository into a temporary folder, takes `anchors/<db_id>.log`, runs `audit verify --check-file` on it, and removes the folder. It writes nothing to the acrm home and pushes nothing. It prints `ALARM:` when the repository has no file for this database.
+
+To run the first one by hand every night, you can put a line like this in your own crontab (or a launchd job). acrm installs none:
+
+```
+17 3 * * * ACRM_AGENT=<name> sh ~/.agent-crm/app/scripts/anchor-publish.sh ~/anchors-clone
+```
+
+Cron mails a line only when it prints something, and this prints one every run. Send it to a file or to your own alerting, and look at the lines that start with `ALARM:`.
+
+What this catches: a bad local rewrite of the database, a restored old backup, and a slipped hand edit, as long as the published copy was out of reach when it happened. The database then no longer matches a line that is already in the repository.
+
+What it does not do:
+
+- It does not stop someone who can push to that repository. That includes you, and any agent that can use your git credentials. Such a person can rewrite the published file, or rewrite it together with the database. The scripts only notice a rewrite when the next run sees that the history changed.
+- It does not see writes that happened after the last successful publish. Between two runs, the database can change and nothing says so.
+- Commit times are the publisher's clock. They show when your machine said it published, and nothing more.
+- A lost state file starts over without the two history checks, as described above.
+
 ## The trigger check
 
 The log is written by triggers in the database, so a database whose triggers are not the ones acrm expects cannot be trusted to log. Before every write, `acrm` compares every trigger in the database with the triggers this version of acrm generates from the live tables. If one is missing, one has different text, or one is there that acrm did not make, the write is refused with `conflict` (`details.reason` is `trigger_mismatch`, and `details.problems` lists the first 20 differences). Nothing is added to the log for that refusal, so it has no `op`. Reads still work, so you can look at the data and run `acrm audit verify`. `acrm doctor` shows the check as `triggers` and lists the differences.

@@ -172,7 +172,7 @@ test('relative links in the docs point at files that exist', () => {
 
 test('every file path named in a document exists', () => {
   for (const path of DOCS) {
-    for (const m of read(path).matchAll(/`((?:docs\/|skill\/|bin\/|src\/|test\/|assets\/|\.github\/)[\w./-]+|[A-Z]+\.md|package-lock\.json)`/g)) {
+    for (const m of read(path).matchAll(/`((?:docs\/|skill\/|bin\/|scripts\/|src\/|test\/|assets\/|\.github\/)[\w./-]+|[A-Z]+\.md|package-lock\.json)`/g)) {
       assert.ok(existsSync(join(ROOT, m[1]!)), `${path} names ${m[1]}, which does not exist`);
     }
   }
