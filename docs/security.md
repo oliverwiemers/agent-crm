@@ -68,6 +68,22 @@ Read `data.anchor.ok` in the answer; when `anchor.ok` is `false`, `data.ok` is `
 
 Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both. One refusal is not in the log: an operation refused because the database was busy before it started (`conflict` with `details.busy`) changed nothing and left no entry; run it again.
 
+## The trigger check
+
+The log is written by triggers in the database, so a database whose triggers are not the ones acrm expects cannot be trusted to log. Before every write, `acrm` compares every trigger in the database with the triggers this version of acrm generates from the live tables. If one is missing, one has different text, or one is there that acrm did not make, the write is refused with `conflict` (`details.reason` is `trigger_mismatch`, and `details.problems` lists the first 20 differences). Nothing is added to the log for that refusal, so it has no `op`. Reads still work, so you can look at the data and run `acrm audit verify`. `acrm doctor` shows the check as `triggers` and lists the differences.
+
+It catches:
+
+- a trigger that was dropped;
+- a trigger that was rewritten, even by one character;
+- a trigger that a tool added (any trigger acrm did not generate counts);
+- a manual repair that went wrong;
+- a database and a program of different versions, for example a backup restored under a newer or older acrm.
+
+What to do: do not write. Restore the newest file in `~/.agent-crm/backups/` (see "Backup and restore"), or upgrade acrm to the version that made the database. A database that is only older than the program is not compared, because the next command migrates it and generates its triggers again.
+
+What it does not catch, the same limit as under "The audit log": any connection can turn triggers off, or drop them and create them again around a write, and a program that runs as you can do that. The check runs before a write, not during it, so a program that drops a trigger after the check and restores it afterwards is not seen by it. The check makes a damaged or mismatched database stop writing. It does not stop a program that means to get around it.
+
 ## Email
 
 Sending is one command, `acrm email send <id>`, and one MCP tool, `acrm_send_email`. Nothing else can send: not `batch`, not the general `acrm_run` tool, not `--json`, and a flag in front of the command is refused. That single spelling is what lets your agent's permission prompt guard it.

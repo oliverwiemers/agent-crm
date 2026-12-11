@@ -16,7 +16,7 @@ import type { CommandDef } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
 import { cutText } from '../core/validate.ts';
 import type { AccountRow, Runtime } from '../core/types.ts';
-import { backupsCheck, cadenceCheck, cmd, fail, pass, reason } from './doctor-checks.ts';
+import { backupsCheck, cadenceCheck, cmd, fail, pass, reason, triggersCheck } from './doctor-checks.ts';
 import type { Check } from './doctor-checks.ts';
 import { accessToken, accountSecretName, endpoints } from '../email/oauth.ts';
 
@@ -472,10 +472,10 @@ const doctor: CommandDef = {
     const opened = openReadOnly(rt);
     try {
       if (opened.ok) {
-        checks.push(databaseCheck(opened), guarded('chain', 'error', () => chainCheck(rt, opened.raw)));
+        checks.push(databaseCheck(opened), guarded('chain', 'error', () => chainCheck(rt, opened.raw)), guarded('triggers', 'error', () => triggersCheck(rt, opened.raw, opened.version)));
       } else {
         const why = 'not checked: the database check failed';
-        checks.push(opened.check, fail('chain', 'error', why, opened.check.fix ?? ''));
+        checks.push(opened.check, fail('chain', 'error', why, opened.check.fix ?? ''), fail('triggers', 'error', why, opened.check.fix ?? ''));
       }
       checks.push(guarded('launcher', 'error', () => launcherCheck(rt)), guarded('path', 'warn', () => pathCheck(rt)), guarded('skill', 'warn', () => skillCheck(rt)));
       if (opened.ok) {

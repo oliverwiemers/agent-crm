@@ -5,7 +5,7 @@ import fc from 'fast-check';
 import { verifyChain } from '../../src/core/audit.ts';
 import { canonicalJson } from '../../src/core/json.ts';
 import { diffAudited, replayInto } from '../../src/core/replay.ts';
-import { auditedTables } from '../../src/core/triggers.ts';
+import { auditedTables, triggerProblems } from '../../src/core/triggers.ts';
 import type { Envelope } from '../../src/core/types.ts';
 import { makeEnv } from '../helpers.ts';
 import type { TestEnv } from '../helpers.ts';
@@ -45,6 +45,11 @@ function assertFaithful(db: DatabaseSync, label = ''): void {
     replayInto(db, target);
     assert.deepEqual(diffAudited(db, target), [], `${label}replay differences`);
   } finally { target.close(); }
+}
+
+/** Random command sequences never change a trigger: the database still holds exactly the triggers this version generates. */
+function assertTriggers(db: DatabaseSync): void {
+  assert.deepEqual(triggerProblems(db), [], 'trigger problems');
 }
 
 async function assertVerifyCommand(env: TestEnv): Promise<void> {
@@ -91,6 +96,7 @@ test('I1: every audit_change belongs to an existing op, and change_count matches
       // Exactly one change row per row change, each continuing from the one before it: a duplicated, missing or misordered change breaks the chain of images.
       assertRowHistories(db);
       assert.equal(verifyChain(db).ok, true);
+      assertTriggers(db);
       await assertVerifyCommand(env);
     });
   }), params);
@@ -105,6 +111,7 @@ test('I2: replaying the log reproduces every audited table exactly', async () =>
         replayInto(db, target);
         assert.deepEqual(diffAudited(db, target), []);
       } finally { target.close(); }
+      assertTriggers(db);
       await assertVerifyCommand(env);
     });
   }), params);
@@ -117,6 +124,7 @@ test('I3: the chain verifies after any sequence', async () => {
       const envelopes = calls.map((c) => c.envelope);
       const report = verifyChain(db);
       assert.deepEqual(report.problems, []);
+      assertTriggers(db);
       assert.equal(report.ops, (db.prepare('SELECT count(*) AS n FROM audit_op').get() as { n: number }).n);
       // every write call, refusals and failures included, returns an op id and has a row in audit_op; ids are distinct, except that
       // a repeated idempotency key answers with the stored envelope of the first call

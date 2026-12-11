@@ -2,7 +2,9 @@
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { MIGRATIONS } from '../core/migrations.ts';
 import { launcherPath } from '../core/launcher.ts';
+import { triggerProblems } from '../core/triggers.ts';
 import { shellWord } from '../core/shell.ts';
 import type { Runtime } from '../core/types.ts';
 import { cutText } from '../core/validate.ts';
@@ -44,4 +46,14 @@ export function backupsCheck(rt: Runtime): Check {
   const hours = Math.max(0, Math.floor((Date.parse(rt.deps.clock.now()) - newest.at) / 3_600_000));
   const age = hours < 48 ? `${hours} ${hours === 1 ? 'hour' : 'hours'}` : `${Math.floor(hours / 24)} days`;
   return pass('backups', 'warn', `newest backup: ${newest.name}, ${age} old`);
+}
+
+/** The triggers are what write the audit log; any difference from what this version generates means writes are refused. */
+export function triggersCheck(rt: Runtime, raw: DatabaseSync, version: number): Check {
+  const newest = Math.max(...MIGRATIONS.map((m) => m.version));
+  if (version < newest) return pass('triggers', 'error', 'not compared: the next command migrates the database and regenerates the triggers');
+  const problems = triggerProblems(raw);
+  if (problems.length === 0) return pass('triggers', 'error', `${(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'").get() as { n: number }).n} triggers match this version`);
+  return fail('triggers', 'error', `${problems.length} trigger problem(s), the first: ${problems.slice(0, 5).join('; ')}`,
+    `the database triggers do not match this version of acrm; do not write; restore from backup or upgrade. Backups are in ${rt.paths.backupsDir}; the newest one is the first to try`);
 }

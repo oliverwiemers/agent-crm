@@ -2,6 +2,7 @@ import { appendOp } from './audit.ts';
 import type { OpInput } from './audit.ts';
 import { openDb } from './db.ts';
 import type { Db } from './db.ts';
+import { triggerProblems } from './triggers.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
 import { line, SETUP_LINE } from './hint.ts';
@@ -30,6 +31,15 @@ const MAX_IDEMPOTENCY_KEY_CHARS = 200;
 const REFUSAL_TEXT_CHARS = 200;
 const BUSY_AFTER_EFFECT_HINT = "the effect may already have happened; check the record's state with the matching get command before doing anything again";
 const cut = (text: string): string => cutText(text, MAX_NAME_CHARS);
+
+/** R11: no operation is appended while the database's triggers differ from the ones this version generates. */
+function refuseOnTriggerMismatch(raw: Db['raw']): void {
+  const problems = triggerProblems(raw);
+  if (problems.length === 0) return;
+  throw new AcrmError('conflict', 'the database triggers do not match this version of acrm',
+    'the database triggers do not match this version of acrm; do not write; restore from backup or upgrade (run `acrm doctor` for the list)',
+    { reason: 'trigger_mismatch', problems: problems.slice(0, 20), count: problems.length });
+}
 
 /** Maps anything thrown (handlers, SQLite, openDb) onto an AcrmError. */
 export function toAcrmError(rt: Runtime, e: unknown): AcrmError {
@@ -157,6 +167,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     conn.raw.exec('BEGIN IMMEDIATE');
     try {
       conn.beginOp(opId);
+      if (parentOp === null) refuseOnTriggerMismatch(conn.raw);
       const result = fn();
       conn.raw.exec('COMMIT');
       return result;
