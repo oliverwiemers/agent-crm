@@ -1,6 +1,6 @@
 // The checks `doctor` runs that need the database, and the helpers every check uses.
 import { readdirSync, statSync } from 'node:fs';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { anchorPathProblem, checkAnchorFile } from '../core/anchor-file.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
@@ -64,20 +64,30 @@ export function triggersCheck(rt: Runtime, raw: DatabaseSync, version: number): 
 export function anchorCheck(rt: Runtime, raw: DatabaseSync): Check {
   const path = getPolicy<string | null>(raw, 'audit.anchor_path');
   if (path === null) return pass('anchor', 'warn', 'no anchor file is set (policy audit.anchor_path)');
-  const problem = anchorPathProblem(rt, path);
-  if (problem !== null) return fail('anchor', 'error', `${path}: ${problem}`, 'set the policy audit.anchor_path to a path outside the acrm home and the program directory, or to null');
-  const maxHours = getPolicy<number>(raw, 'audit.anchor_max_age_hours');
   const confirm = cmd(rt, 'audit verify --as <your-name>');
-  let hours: number | null = null;
-  try { hours = Math.max(0, Math.floor((Date.parse(rt.deps.clock.now()) - statSync(path).mtimeMs) / 3_600_000)); } catch { /* the file is missing or unreadable */ }
-  const checked = checkAnchorFile(raw, path);
+  const another = `set another path with ${cmd(rt, 'policy set audit.anchor_path <path> --as <your-name> --reason "<why>" --attest-human "<the person\'s words>"')}`;
+  const problem = anchorPathProblem(rt, path);
+  if (problem !== null) return fail('anchor', 'error', `${path}: ${problem}`, another);
+  let ageMs: number | null = null;
+  try { const st = statSync(path); if (st.isFile()) ageMs = Math.max(0, Date.parse(rt.deps.clock.now()) - st.mtimeMs); } catch { /* no age without a file */ }
+  const hours = ageMs === null ? null : Math.floor(ageMs / 3_600_000);
   const age = hours === null ? 'never confirmed' : `last confirmed ${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
-  const state = `${age}; ${checked.checkpoints} ${checked.checkpoints === 1 ? 'checkpoint' : 'checkpoints'}`;
+  const checked = checkAnchorFile(raw, path);
   if (!checked.ok) {
-    const missing = hours === null && /does not exist/.test(checked.detail);
-    return fail('anchor', 'error', `${checked.detail} (${state})`,
-      missing ? `run ${confirm} to start the file` : 'compare the file with a backup of it; do not delete the anchor file, because a deleted file hides what was wrong with it');
+    const state = `${age}; ${checked.checkpoints} ${checked.checkpoints === 1 ? 'checkpoint' : 'checkpoints'}`;
+    const detail = `${checked.detail} (${state})`;
+    const dir = dirname(path);
+    const fixes: Record<string, string> = {
+      missing: (() => { try { if (statSync(dir).isDirectory()) return `run ${confirm} to start the file`; } catch { /* no directory */ } return `create the directory ${dir}, then run ${confirm}`; })(),
+      unreadable: `make the file readable and writable by your account with chmod 600 ${shellWord(path)}, then run ${confirm}`,
+      not_a_file: another,
+      too_large: `keep the old file, and ${another}`,
+      bad_line: 'compare the file with a backup of it; do not delete the anchor file, because a deleted file hides what was wrong with it',
+    };
+    return fail('anchor', 'error', detail, fixes[checked.problem] ?? another);
   }
-  if (hours !== null && hours > maxHours) return fail('anchor', 'error', `${path}: ${checked.detail} (${state}); the limit is ${maxHours} hours`, `run ${confirm}`);
-  return pass('anchor', 'error', `${path}: ${checked.detail} (${state})`);
+  const maxHours = getPolicy<number>(raw, 'audit.anchor_max_age_hours');
+  const detail = `${path}: ${checked.detail}; ${age}`;
+  if (ageMs !== null && ageMs > maxHours * 3_600_000) return fail('anchor', 'error', `${detail}; the limit is ${maxHours} ${maxHours === 1 ? 'hour' : 'hours'}`, `run ${confirm}`);
+  return pass('anchor', 'error', detail);
 }

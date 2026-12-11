@@ -73,12 +73,12 @@ Reads are logged separately. A successful read (a `get`, `list`, `search`, `brie
 An anchor kept by hand (see "The audit log") works, but people forget it. The policy `audit.anchor_path` names a file where `audit verify` keeps the anchors for you. Set it once, with the owner's words:
 
 ```
-~/.agent-crm/app/bin/acrm policy set audit.anchor_path /Volumes/usb/acrm-anchor.txt --as <name> --reason "<why>" --attest-human "<the person's words>"
+~/.agent-crm/app/bin/acrm policy set audit.anchor_path ~/Sync/acrm-anchor.txt --as <name> --reason "<why>" --attest-human "<the person's words>"
 ```
 
-The path must be absolute, and outside `~/.agent-crm` and the acrm program directory. A symlink is judged by where it leads. `policy set audit.anchor_path null` turns the file off. The rule is checked again at every `audit verify` and `doctor`, so a path that stops fitting is reported and nothing is written to it.
+The path must be absolute, and outside `~/.agent-crm` and the acrm program directory. `policy set audit.anchor_path null` turns the file off. The rule is checked again at every `audit verify` and `doctor`, so a path that stops fitting is reported and nothing is written to it.
 
-The file must live where the agents are not expected to write: a drive you unplug, a folder owned by another account, a place that is backed up on its own. acrm cannot enforce that. If an agent can write to the file, the file protects nothing.
+acrm runs as you and appends to the file, so the folder must be one your account can write to. Pick a place the agents have no reason to write to and that gets copied somewhere else on its own schedule: a folder that a backup or a sync service picks up, or a drive. While that place is missing, for example a drive that is unplugged, `audit verify` answers `ok: false` and `doctor` fails until it is back; no checkpoint is lost. A path that is a symbolic link is judged by where it leads, and a link that leads nowhere is refused. acrm cannot enforce where the file lives. Any program that runs as you, an agent included, can change this file. What it cannot change is a copy that is out of its reach, and `--check-file` compares such a copy with the log.
 
 The file is plain text. Each line is `<seq>:<hash>`, the `seq` and `hash` that `audit head` prints at the time, with a newline at the end. The `seq` is a number without leading zeros, and the `hash` is 64 lower-case hex characters. The file is good when it is empty or when every line has that form, the last line ends with a newline, `seq` never goes down from one line to the next, and every line matches the log: the operation at that `seq` still exists and its recomputed fingerprint equals the line. A file larger than 16 MiB is not read.
 

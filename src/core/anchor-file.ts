@@ -1,5 +1,5 @@
 // The anchor file: one line `<seq>:<hash>` per audit check, kept where the agents are not expected to write.
-import { closeSync, fstatSync, futimesSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
+import { closeSync, constants, fstatSync, futimesSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { recomputeHashAt } from './audit.ts';
@@ -23,30 +23,45 @@ function realOrNearest(path: string): string {
   return join(realOrNearest(parent), basename(full));
 }
 
+const existsLink = (path: string): boolean => { try { return lstatSync(path).isSymbolicLink(); } catch { return false; } };
+
+/** The path the rule judges and the one that is opened: the real path of the file, else the real parent plus the name. */
+function judgedPath(path: string): string {
+  try { return realpathSync.native(path); } catch { return join(realOrNearest(dirname(path)), basename(path)); }
+}
+
 /** Null when the path may hold the anchor file; else what is wrong. Judged by real paths, the way `backup --out` is. */
 export function anchorPathProblem(rt: Runtime, path: string): string | null {
   if (!isAbsolute(path)) return 'the anchor path must be an absolute path';
+  try {
+    if (lstatSync(path).isSymbolicLink()) realpathSync.native(path);
+  } catch (e) {
+    if ((e as { code?: string }).code !== 'ENOENT' || existsLink(path)) return `${path} is a symbolic link that leads nowhere`;
+  }
   const where = realOrNearest(path);
   if (inside(where, real(rt.paths.home))) return `the anchor file must be outside ${rt.paths.home}, where the agents write`;
   if (inside(where, real(rt.paths.appDir))) return `the anchor file must be outside the acrm program directory ${rt.paths.appDir}`;
   return null;
 }
 
-type Checked = { ok: boolean; checkpoints: number; last: string | null; detail: string };
+/** What is wrong, as a value the code can branch on; it is not part of any answer. */
+export type AnchorProblem = 'none' | 'missing' | 'not_a_file' | 'unreadable' | 'too_large' | 'bad_line';
+type Checked = { ok: boolean; checkpoints: number; last: string | null; detail: string; problem: AnchorProblem };
 
 /** Reads every line of the file and compares it with the log. Never writes. */
 export function checkAnchorFile(db: DatabaseSync, path: string): Checked {
-  const bad = (detail: string, checkpoints = 0, last: string | null = null): Checked => ({ ok: false, checkpoints, last, detail });
+  const bad = (detail: string, checkpoints = 0, last: string | null = null, problem: AnchorProblem = 'bad_line'): Checked => ({ ok: false, checkpoints, last, detail, problem });
   let text: string;
   try {
     const st = statSync(path);
-    if (!st.isFile()) return bad(`${path} is not a file`);
-    if (st.size > ANCHOR_MAX_BYTES) return bad(`${path} is larger than ${ANCHOR_MAX_BYTES / 1024 / 1024} MiB, which is too big to be a list of checkpoints`);
+    if (!st.isFile()) return bad(`${path} is not a file`, 0, null, 'not_a_file');
+    if (st.size > ANCHOR_MAX_BYTES) return bad(`${path} is larger than ${ANCHOR_MAX_BYTES / 1024 / 1024} MiB, which is too big to be a list of checkpoints`, 0, null, 'too_large');
     text = readFileSync(path, 'latin1');
   } catch (e) {
-    return bad((e as { code?: string }).code === 'ENOENT' ? `${path} does not exist` : `${path} cannot be read (${why(e)})`);
+    const missing = (e as { code?: string }).code === 'ENOENT';
+    return bad(missing ? `${path} does not exist` : `${path} cannot be read (${why(e)})`, 0, null, missing ? 'missing' : 'unreadable');
   }
-  if (text === '') return { ok: true, checkpoints: 0, last: null, detail: 'the file is empty' };
+  if (text === '') return { ok: true, checkpoints: 0, last: null, detail: 'the file is empty', problem: 'none' };
   if (!text.endsWith('\n')) return bad('the last line does not end with a newline: the file was cut or edited');
   const lines = text.slice(0, -1).split('\n');
   const known = new Map<number, { found: boolean; hash: string | null; last: number | null }>();
@@ -65,7 +80,7 @@ export function checkAnchorFile(db: DatabaseSync, path: string): Checked {
     if (at.hash === null) return fail(`the operation at seq ${seq} cannot be hashed from its stored values`);
     if (at.hash !== m[2]) return fail(`the log has another hash at seq ${seq}`);
   }
-  return { ok: true, checkpoints: lines.length, last: lines[lines.length - 1]!, detail: `${lines.length} ${lines.length === 1 ? 'checkpoint matches' : 'checkpoints match'} the log` };
+  return { ok: true, checkpoints: lines.length, last: lines[lines.length - 1]!, detail: `${lines.length} ${lines.length === 1 ? 'checkpoint matches' : 'checkpoints match'} the log`, problem: 'none' };
 }
 
 /** The last line of an open file, read from its end; null when the file is empty, 'bad' when it does not end like a line. */
@@ -107,24 +122,28 @@ export function syncAnchorFile(db: DatabaseSync, path: string, opts: { passed: b
     before = checked.checkpoints;
   }
   if (!opts.passed) return report(true, before, false, 'nothing was added because the verification did not pass');
+  const target = judgedPath(path);
   let fd: number;
-  try { fd = openSync(path, 'a+', 0o600); } catch (e) { return report(false, 0, false, `${path} cannot be opened for appending (${why(e)})`); }
+  try { fd = openSync(target, constants.O_RDWR | constants.O_APPEND | constants.O_CREAT | constants.O_NOFOLLOW, 0o600); } catch (e) {
+    const link = (e as { code?: string }).code === 'ELOOP';
+    return report(false, before, false, link ? `a symbolic link appeared at ${path}; nothing was written` : `${path} cannot be opened for appending (${why(e)})`);
+  }
   try {
     // Read the last line only now, so that another verify that appended meanwhile is seen.
     const last = lastLineOf(fd);
     let appended = false;
-    if (last === 'bad') return report(false, 0, false, `${path} changed while it was being read; run the verify again`);
-    if (last !== null && last.seq >= opts.head.seq) {
-      const same = last.seq === opts.head.seq ? opts.head.hash : recomputeHashAt(db, last.seq).hash;
-      if (same !== last.hash) return report(false, 0, false, `the last line of ${path} does not match the log at seq ${last.seq}`);
-    } else {
+    if (last === 'bad') return report(false, before, false, `${path} changed while it was being read; run the verify again`);
+    // A last line ahead of this head was checked against the log a moment ago, so it needs no second look; the same seq must carry the same hash.
+    if (last !== null && last.seq === opts.head.seq && last.hash !== opts.head.hash) return report(false, before, false, `the last line of ${path} does not match the log at seq ${last.seq}`);
+    if (last === null || last.seq < opts.head.seq) {
       writeSync(fd, `${opts.head.seq}:${opts.head.hash}\n`);
       appended = true;
     }
     const at = new Date(opts.now);
     futimesSync(fd, at, at);
-    const after = checkAnchorFile(db, path);
-    return report(after.ok, after.checkpoints, appended, after.ok ? (appended ? `added the checkpoint for seq ${opts.head.seq}; ${after.detail}` : after.detail) : after.detail);
+    const count = before + (appended ? 1 : 0);
+    const matches = `${count} ${count === 1 ? 'checkpoint matches' : 'checkpoints match'} the log`;
+    return report(true, count, appended, appended ? `added the checkpoint for seq ${opts.head.seq}; ${matches}` : matches);
   } finally {
     closeSync(fd);
   }

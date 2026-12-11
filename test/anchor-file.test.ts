@@ -3,8 +3,9 @@ import assert from 'node:assert/strict';
 import fc from 'fast-check';
 import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
+import { lstatSync } from 'node:fs';
 import { join } from 'node:path';
-import { checkAnchorFile } from '../src/core/anchor-file.ts';
+import { checkAnchorFile, syncAnchorFile } from '../src/core/anchor-file.ts';
 import { makeEnv, rawConnection } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
 import { RUNS } from './property/arbitraries.ts';
@@ -276,7 +277,7 @@ test('doctor: no policy is ok; a missing file, an unreadable file, a bad line an
   const fresh = await anchorCheckOf(env);
   assert.equal(fresh.check.ok, true, fresh.check.detail);
   assert.equal(fresh.check.level, 'error');
-  assert.match(fresh.check.detail, /last confirmed 0 hours ago; 1 checkpoint/);
+  assert.match(fresh.check.detail, /1 checkpoint matches the log; last confirmed 0 hours ago/);
 
   env.clock.advance(5 * 3_600_000);
   utimesSync(file, new Date(env.clock.now()), new Date(env.clock.now()));
@@ -285,7 +286,7 @@ test('doctor: no policy is ok; a missing file, an unreadable file, a bad line an
   await env.ok('policy set', { key: 'audit.anchor_max_age_hours', value: 1 }, GATE);
   const stale = await anchorCheckOf(env);
   assert.equal(stale.check.ok, false);
-  assert.match(stale.check.detail, /last confirmed 3 hours ago; 1 checkpoint/);
+  assert.match(stale.check.detail, /1 checkpoint matches the log; last confirmed 3 hours ago; the limit is 1 hour/);
   assert.match(stale.check.fix!, /audit verify --as <your-name>/);
   await env.ok('audit verify');
   assert.equal((await anchorCheckOf(env)).check.ok, true);
@@ -340,4 +341,135 @@ test('property: with the policy set, every line passes the check, one line per d
       assert.equal(lines(file).length, heads.size);
     } finally { env.dispose(); rmSync(dir, { recursive: true, force: true }); }
   }), { numRuns: RUNS });
+});
+
+// ---- fix round 1 ----
+
+test('a link that leads nowhere is refused by policy set when it points into the home', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = outside(t);
+  symlinkSync(join(env.home, 'planted.txt'), join(dir, 'dangling.txt'));
+  assert.equal(code(await setFile(env, join(dir, 'dangling.txt'))), 'validation');
+  symlinkSync(join(dir, 'loop-b'), join(dir, 'loop-a'));
+  symlinkSync(join(dir, 'loop-a'), join(dir, 'loop-b'));
+  assert.equal(code(await setFile(env, join(dir, 'loop-a'))), 'validation');
+  assert.equal(existsSync(join(env.home, 'planted.txt')), false);
+});
+
+test('a link made after the policy was set writes nothing at its target, and doctor reports it', async (t) => {
+  const { env, dir, file } = await anchored(t);
+  symlinkSync(join(env.home, 'planted.txt'), file);
+  const v = await env.ok('audit verify');
+  assert.equal(v.ok, false);
+  assert.equal(v.anchor_file.ok, false);
+  assert.equal(v.anchor_file.appended, false);
+  assert.equal(existsSync(join(env.home, 'planted.txt')), false);
+  assert.equal(lstatSync(file).isSymbolicLink(), true);
+  assert.equal((await anchorCheckOf(env)).check.ok, false);
+  assert.ok(dir);
+});
+
+test('a link to an existing file outside the home still works: one line lands in the target', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = outside(t);
+  writeFileSync(join(dir, 'real.txt'), '', { mode: 0o600 });
+  symlinkSync(join(dir, 'real.txt'), join(dir, 'link.txt'));
+  await env.ok('policy set', { key: 'audit.anchor_path', value: join(dir, 'link.txt') }, GATE);
+  const v = await env.ok('audit verify');
+  assert.equal(v.anchor_file.appended, true);
+  assert.equal(lines(join(dir, 'real.txt')).length, 1);
+});
+
+test('doctor: the limit is exact; a file 1 h 30 min old fails a 1 hour limit and one exactly 1 hour old passes', async (t) => {
+  const { env, file } = await anchored(t);
+  await env.ok('audit verify');
+  await env.ok('policy set', { key: 'audit.anchor_max_age_hours', value: 1 }, GATE);
+  const stamp = statSync(file).mtimeMs;
+  env.clock.set(new Date(stamp + 3_600_000).toISOString());
+  assert.equal((await anchorCheckOf(env)).check.ok, true);
+  env.clock.set(new Date(stamp + 5_400_000).toISOString());
+  const late = await anchorCheckOf(env);
+  assert.equal(late.check.ok, false);
+  assert.match(late.check.detail, /last confirmed 1 hour ago/);
+});
+
+test('doctor: each kind of problem names its own next command', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = outside(t);
+  const setRaw = (value: string): void => {
+    const raw = rawConnection(env.rt);
+    try {
+      for (const { name } of raw.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND tbl_name = 'policy'").all() as { name: string }[]) raw.exec(`DROP TRIGGER "${name}"`);
+      raw.prepare('INSERT OR REPLACE INTO policy(id, value, created_at, updated_at) VALUES (?, ?, ?, ?)').run('audit.anchor_path', JSON.stringify(value), 'x', 'x');
+    } finally { raw.close(); }
+  };
+  // the directory is missing
+  setRaw(join(dir, 'gone', 'a.txt'));
+  let c = (await anchorCheckOf(env)).check;
+  assert.match(c.fix!, new RegExp(`create the directory ${join(dir, 'gone')}.*audit verify --as <your-name>`));
+  assert.doesNotMatch(c.detail, /last confirmed/);
+  // the file is missing
+  setRaw(join(dir, 'a.txt'));
+  c = (await anchorCheckOf(env)).check;
+  assert.match(c.fix!, /^.*audit verify --as <your-name> to start the file/);
+  // a directory
+  mkdirSync(join(dir, 'isdir'));
+  setRaw(join(dir, 'isdir'));
+  c = (await anchorCheckOf(env)).check;
+  assert.match(c.fix!, /policy set audit\.anchor_path <path> --as <your-name> --reason "<why>" --attest-human/);
+  assert.doesNotMatch(c.detail, /last confirmed/);
+  // too large
+  writeFileSync(join(dir, 'big.txt'), Buffer.alloc(16 * 1024 * 1024 + 1, 'a'));
+  setRaw(join(dir, 'big.txt'));
+  c = (await anchorCheckOf(env)).check;
+  assert.match(c.fix!, /keep the old file.*policy set audit\.anchor_path <path>/);
+  // the path rule
+  setRaw(join(env.home, 'x.txt'));
+  c = (await anchorCheckOf(env)).check;
+  assert.match(c.fix!, /policy set audit\.anchor_path <path> --as <your-name> --reason/);
+  // a bad line
+  writeFileSync(join(dir, 'bad.txt'), 'nonsense\n');
+  setRaw(join(dir, 'bad.txt'));
+  c = (await anchorCheckOf(env)).check;
+  assert.match(c.fix!, /compare the file with a backup.*do not delete/);
+  // unreadable
+  if (process.getuid?.() !== 0) {
+    chmodSync(join(dir, 'bad.txt'), 0o000);
+    c = (await anchorCheckOf(env)).check;
+    assert.match(c.fix!, /chmod 600 .*bad\.txt.*audit verify --as <your-name>/);
+    chmodSync(join(dir, 'bad.txt'), 0o600);
+  }
+});
+
+test('doctor: the count and the age are each stated once when the file is good', async (t) => {
+  const { env } = await anchored(t);
+  await env.ok('audit verify');
+  const c = (await anchorCheckOf(env)).check;
+  assert.equal(c.detail.match(/checkpoint/g)!.length, 1, c.detail);
+  assert.match(c.detail, /1 checkpoint matches the log; last confirmed 0 hours ago/);
+});
+
+test('syncAnchorFile: a last line ahead of this head is ok and adds nothing; the head seq with another hash is not ok', async (t) => {
+  const { env, file } = await anchored(t);
+  await env.ok('audit verify');
+  const old = await env.ok('audit head');
+  await env.ok('company add', { name: 'Later' });
+  await env.ok('audit verify');
+  const bytes = readFileSync(file);
+  const raw = rawConnection(env.rt);
+  try {
+    const ahead = syncAnchorFile(raw, file, { passed: true, head: { seq: old.seq, hash: old.hash }, now: env.clock.now() });
+    assert.equal(ahead.ok, true, ahead.detail);
+    assert.equal(ahead.appended, false);
+    assert.equal(ahead.checkpoints, 2);
+    assert.deepEqual(readFileSync(file), bytes);
+    const head = await env.ok('audit head');
+    const other = syncAnchorFile(raw, file, { passed: true, head: { seq: head.seq, hash: 'f'.repeat(64) }, now: env.clock.now() });
+    assert.equal(other.ok, false);
+    assert.equal(other.appended, false);
+    assert.deepEqual(readFileSync(file), bytes);
+  } finally { raw.close(); }
 });
