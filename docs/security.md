@@ -68,6 +68,30 @@ Read `data.anchor.ok` in the answer; when `anchor.ok` is `false`, `data.ok` is `
 
 Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both. One refusal is not in the log: an operation refused because the database was busy before it started (`conflict` with `details.busy`) changed nothing and left no entry; run it again.
 
+## The anchor file
+
+An anchor kept by hand (see "The audit log") works, but people forget it. The policy `audit.anchor_path` names a file where `audit verify` keeps the anchors for you. Set it once, with the owner's words:
+
+```
+~/.agent-crm/app/bin/acrm policy set audit.anchor_path /Volumes/usb/acrm-anchor.txt --as <name> --reason "<why>" --attest-human "<the person's words>"
+```
+
+The path must be absolute, and outside `~/.agent-crm` and the acrm program directory. A symlink is judged by where it leads. `policy set audit.anchor_path null` turns the file off. The rule is checked again at every `audit verify` and `doctor`, so a path that stops fitting is reported and nothing is written to it.
+
+The file must live where the agents are not expected to write: a drive you unplug, a folder owned by another account, a place that is backed up on its own. acrm cannot enforce that. If an agent can write to the file, the file protects nothing.
+
+The file is plain text. Each line is `<seq>:<hash>`, the `seq` and `hash` that `audit head` prints at the time, with a newline at the end. The `seq` is a number without leading zeros, and the `hash` is 64 lower-case hex characters. The file is good when it is empty or when every line has that form, the last line ends with a newline, `seq` never goes down from one line to the next, and every line matches the log: the operation at that `seq` still exists and its recomputed fingerprint equals the line. A file larger than 16 MiB is not read.
+
+`audit verify` appends one line when everything passed, every line already in the file was good, and the newest operation is newer than the last line. It adds nothing when the newest operation is already there. It creates the file with mode 0600 when the directory exists, and never makes a directory. A failing verify, or a file with a bad line, leaves the file as it was. The answer gains `anchor_file` (`ok`, `checkpoints`, `appended`, `detail`), and `data.ok` is `false` when it is not ok.
+
+`audit verify --check-file <path>` takes a copy of the file from somewhere else, reads it, and compares every line with the log. It never creates, appends to or touches that file. The answer gains `check_file`. Use it with a copy from the drive or the other account: that is the check that an agent could not have changed.
+
+`acrm doctor` shows the check `anchor`. With no policy set it only warns. With one set, it fails when the file is missing, cannot be read, has a bad line, or was last confirmed more than `audit.anchor_max_age_hours` ago (168 by default). Its detail always says how old the file is and how many checkpoints it holds. "Last confirmed" is the file's modification time, which `audit verify` sets when it passes. Anyone can set that time with one command, so the age catches forgetting and not an attacker. If `doctor` reports a bad line, compare the file with a backup of it. Do not delete it: a deleted file hides what was wrong.
+
+`audit head` also prints `db_id`, the first 16 characters of the hash of the first log entry. It names the database and never changes, so you can see that a copy of the anchor file belongs to this database.
+
+What the anchor file does not stop: a program that runs as you can rewrite the database and this file together, so that they agree. The file only helps against a log that was changed while the file was out of the program's reach. That is why a copy kept somewhere else matters: check it with `--check-file`.
+
 ## The trigger check
 
 The log is written by triggers in the database, so a database whose triggers are not the ones acrm expects cannot be trusted to log. Before every write, `acrm` compares every trigger in the database with the triggers this version of acrm generates from the live tables. If one is missing, one has different text, or one is there that acrm did not make, the write is refused with `conflict` (`details.reason` is `trigger_mismatch`, and `details.problems` lists the first 20 differences). Nothing is added to the log for that refusal, so it has no `op`. Reads still work, so you can look at the data and run `acrm audit verify`. `acrm doctor` shows the check as `triggers` and lists the differences.

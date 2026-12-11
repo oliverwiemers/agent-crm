@@ -16,7 +16,7 @@ import type { CommandDef } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
 import { cutText } from '../core/validate.ts';
 import type { AccountRow, Runtime } from '../core/types.ts';
-import { backupsCheck, cadenceCheck, cmd, fail, pass, reason, triggersCheck } from './doctor-checks.ts';
+import { anchorCheck, backupsCheck, cadenceCheck, cmd, fail, pass, reason, triggersCheck } from './doctor-checks.ts';
 import type { Check } from './doctor-checks.ts';
 import { accessToken, accountSecretName, endpoints } from '../email/oauth.ts';
 
@@ -484,6 +484,7 @@ const doctor: CommandDef = {
       checks.push(guarded('secrets', 'warn', () => secretsCheck(rt, opened.ok ? opened.raw : null)), guarded('dev_endpoints', 'warn', () => devEndpointsCheck(rt)), guarded('mcp', 'warn', () => mcpCheck(rt)));
       checks.push(opened.ok ? guarded('cadence', 'warn', () => cadenceCheck(rt, opened.raw)) : fail('cadence', 'warn', 'not checked: the database check failed', opened.check.fix ?? ''));
       checks.push(guarded('backups', 'warn', () => backupsCheck(rt)));
+      checks.push(opened.ok ? guarded('anchor', 'error', () => anchorCheck(rt, opened.raw)) : fail('anchor', 'warn', 'not checked: the database check failed', opened.check.fix ?? ''));
     } finally {
       if (opened.ok) opened.raw.close();
     }

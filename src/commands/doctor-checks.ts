@@ -2,12 +2,14 @@
 import { readdirSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
+import { anchorPathProblem, checkAnchorFile } from '../core/anchor-file.ts';
 import { MIGRATIONS } from '../core/migrations.ts';
 import { launcherPath } from '../core/launcher.ts';
 import { triggerProblems } from '../core/triggers.ts';
 import { shellWord } from '../core/shell.ts';
 import type { Runtime } from '../core/types.ts';
 import { cutText } from '../core/validate.ts';
+import { getPolicy } from './policy.ts';
 import { SEED_TIERS } from './tiers.ts';
 
 export interface Check { name: string; ok: boolean; level: 'error' | 'warn'; detail: string; fix: string | null }
@@ -56,4 +58,26 @@ export function triggersCheck(rt: Runtime, raw: DatabaseSync, version: number): 
   if (problems.length === 0) return pass('triggers', 'error', `${(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'").get() as { n: number }).n} triggers match this version`);
   return fail('triggers', 'error', `${problems.length} trigger problem(s), the first: ${problems.slice(0, 5).join('; ')}`,
     `the database triggers do not match this version of acrm; do not write; restore from backup or upgrade. Backups are in ${rt.paths.backupsDir}. Run ${cmd(rt, 'doctor')} on a restored copy before writing to it, and try an older backup if its triggers check also fails`);
+}
+
+/** The anchor file is a copy of the log's checkpoints kept outside the agents' reach. Unset is only a warning; set, a missing, wrong or stale file is an error. */
+export function anchorCheck(rt: Runtime, raw: DatabaseSync): Check {
+  const path = getPolicy<string | null>(raw, 'audit.anchor_path');
+  if (path === null) return pass('anchor', 'warn', 'no anchor file is set (policy audit.anchor_path)');
+  const problem = anchorPathProblem(rt, path);
+  if (problem !== null) return fail('anchor', 'error', `${path}: ${problem}`, 'set the policy audit.anchor_path to a path outside the acrm home and the program directory, or to null');
+  const maxHours = getPolicy<number>(raw, 'audit.anchor_max_age_hours');
+  const confirm = cmd(rt, 'audit verify --as <your-name>');
+  let hours: number | null = null;
+  try { hours = Math.max(0, Math.floor((Date.parse(rt.deps.clock.now()) - statSync(path).mtimeMs) / 3_600_000)); } catch { /* the file is missing or unreadable */ }
+  const checked = checkAnchorFile(raw, path);
+  const age = hours === null ? 'never confirmed' : `last confirmed ${hours} ${hours === 1 ? 'hour' : 'hours'} ago`;
+  const state = `${age}; ${checked.checkpoints} ${checked.checkpoints === 1 ? 'checkpoint' : 'checkpoints'}`;
+  if (!checked.ok) {
+    const missing = hours === null && /does not exist/.test(checked.detail);
+    return fail('anchor', 'error', `${checked.detail} (${state})`,
+      missing ? `run ${confirm} to start the file` : 'compare the file with a backup of it; do not delete the anchor file, because a deleted file hides what was wrong with it');
+  }
+  if (hours !== null && hours > maxHours) return fail('anchor', 'error', `${path}: ${checked.detail} (${state}); the limit is ${maxHours} hours`, `run ${confirm}`);
+  return pass('anchor', 'error', `${path}: ${checked.detail} (${state})`);
 }

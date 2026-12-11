@@ -344,6 +344,7 @@ test('the documents do not promise more undo, or a weaker anchor check, than the
   const security = read('docs/security.md');
   for (const needle of ['policy set', 'agent update', 'agent registration', 'never-email list', 'later operation', 'older database layout']) assert.ok(security.includes(needle), `security.md does not list the undo exception ${needle}`);
   assert.match(security, /audit verify --anchor-seq <seq> --anchor-hash <hash>/);
+  for (const needle of ['## The anchor file', 'audit.anchor_path', 'audit.anchor_max_age_hours', '--check-file', 'db_id', 'modification time', 'cannot enforce']) assert.ok(security.includes(needle), `security.md does not mention ${needle}`);
   assert.match(security, /anchor\.ok/);
   assert.doesNotMatch(security, /audit show <op>[^.]*(must be|equal|same)/i, 'security.md still compares a stored hash by eye');
   for (const path of ['README.md', 'INSTALL.md']) assert.match(read(path), /most changes|docs\/security\.md/, `${path} points to the undo exceptions`);

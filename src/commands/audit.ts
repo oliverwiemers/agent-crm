@@ -1,5 +1,7 @@
 import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
+import { anchorPathProblem, checkAnchorFile, syncAnchorFile } from '../core/anchor-file.ts';
+import type { AnchorFileReport } from '../core/anchor-file.ts';
 import { recomputeHashAt, verifyChain } from '../core/audit.ts';
 import { AcrmError } from '../core/errors.ts';
 import { canonicalJson } from '../core/json.ts';
@@ -9,6 +11,8 @@ import { revertOp } from '../core/revert.ts';
 import type { Schema } from '../core/validate.ts';
 import { cutText, validate } from '../core/validate.ts';
 import { commandLine } from '../core/hint.ts';
+import { isAbsolute } from 'node:path';
+import { getPolicy } from './policy.ts';
 import { DAY_MS } from '../core/clock.ts';
 
 type Row = Record<string, any>;
@@ -185,18 +189,23 @@ const history: CommandDef = {
 const verify: CommandDef = {
   name: 'audit verify', kind: 'read', role: 'reader',
   summary: 'Check the log has not been tampered with: recompute the hash chain, then rebuild the data from the log alone in a scratch database and compare it with the live data. ok is true only if both pass. '
-    + 'With anchor_seq and anchor_hash (the seq and hash that `audit head` gave earlier, kept somewhere the agents cannot write) it also checks that operation is still there with the same recomputed hash, which catches a log cut short at the end or rewritten whole',
+    + 'With anchor_seq and anchor_hash (the seq and hash that `audit head` gave earlier, kept somewhere the agents cannot write) it also checks that operation is still there with the same recomputed hash, which catches a log cut short at the end or rewritten whole. '
+    + 'When the policy audit.anchor_path is set, a passing verify also adds a line to that anchor file (anchor_file). With check_file, a copy of an anchor file kept elsewhere is read and compared with the log (check_file); it is never written',
   args: {
     type: 'object', additionalProperties: false,
     properties: {
       anchor_seq: { type: 'integer', minimum: 1, description: 'the seq from an earlier `audit head`; give it with anchor_hash' },
       anchor_hash: { type: 'string', minLength: 1, maxLength: 200, description: 'the hash from the same `audit head`; give it with anchor_seq' },
+      check_file: { type: 'string', minLength: 1, maxLength: 4096, description: 'an absolute path to a copy of an anchor file; it is only read, never written' },
     },
   },
-  examples: ['acrm audit verify --as me', 'acrm audit verify --anchor-seq 120 --anchor-hash <hash> --as me'],
+  examples: ['acrm audit verify --as me', 'acrm audit verify --anchor-seq 120 --anchor-hash <hash> --as me', 'acrm audit verify --check-file /Volumes/usb/anchor.txt --as me'],
   handler(ctx, args) {
     if ((args.anchor_seq === undefined) !== (args.anchor_hash === undefined)) {
       throw new AcrmError('validation', 'anchor_seq and anchor_hash go together', 'give both anchor_seq and anchor_hash, the seq and the hash that `acrm audit head` printed, or neither');
+    }
+    if (args.check_file !== undefined && !isAbsolute(args.check_file)) {
+      throw new AcrmError('validation', 'check_file must be an absolute path', 'give the full path of the copy, such as /Volumes/usb/anchor.txt');
     }
     const report = verifyChain(ctx.db);
     const target = new DatabaseSync(':memory:');
@@ -226,19 +235,36 @@ const verify: CommandDef = {
                 : `the operation at seq ${args.anchor_seq} is there and its recomputed hash equals the anchor, and the chain verifies`,
       };
     }
-    return { ok: chainOk && replay.ok && (anchor?.ok ?? true), chain_ok: chainOk, ...rest, replay, ...(anchor ? { anchor } : {}) };
+    const checkFile = args.check_file === undefined ? undefined : { path: args.check_file as string, ...checkAnchorFile(ctx.db, args.check_file) };
+    const passed = chainOk && replay.ok && (anchor?.ok ?? true) && (checkFile?.ok ?? true);
+    let anchorFile: AnchorFileReport | undefined;
+    const anchorPath = getPolicy<string | null>(ctx.db, 'audit.anchor_path');
+    if (anchorPath !== null) {
+      const problem = anchorPathProblem(ctx.rt, anchorPath);
+      const top = ctx.db.prepare('SELECT max(seq) AS seq FROM audit_op').get() as { seq: number | null };
+      const hash = top.seq === null ? null : recomputeHashAt(ctx.db, top.seq).hash;
+      anchorFile = problem !== null
+        ? { path: anchorPath, ok: false, checkpoints: 0, appended: false, detail: `${problem}; set the policy audit.anchor_path to another path, and nothing was written` }
+        : syncAnchorFile(ctx.db, anchorPath, { passed: passed && hash !== null, head: { seq: top.seq ?? 0, hash: hash ?? '' }, now: ctx.now });
+    }
+    return {
+      ok: passed && (anchorFile?.ok ?? true), chain_ok: chainOk, ...rest, replay, ...(anchor ? { anchor } : {}),
+      ...(anchorFile ? { anchor_file: anchorFile } : {}),
+      ...(checkFile ? { check_file: { path: checkFile.path, ok: checkFile.ok, checkpoints: checkFile.checkpoints, detail: checkFile.detail } } : {}),
+    };
   },
 };
 
 const head: CommandDef = {
   name: 'audit head', kind: 'read', role: 'reader',
-  summary: 'Show the newest operation in the chain (seq, hash, ts). Keep seq and hash somewhere the agents cannot write (an anchor): later `acrm audit verify --anchor-seq <seq> --anchor-hash <hash>` recomputes the chain and proves nothing up to that operation was cut off or rewritten',
+  summary: 'Show the newest operation in the chain (seq, hash, ts) and db_id, the first 16 characters of the hash of operation 1, which names this database and never changes. Keep seq and hash somewhere the agents cannot write (an anchor): later `acrm audit verify --anchor-seq <seq> --anchor-hash <hash>` recomputes the chain and proves nothing up to that operation was cut off or rewritten',
   args: { type: 'object', additionalProperties: false },
   examples: ['acrm audit head --as me', 'acrm audit verify --anchor-seq <seq> --anchor-hash <hash> --as me'],
   handler(ctx) {
     const r = ctx.db.prepare('SELECT seq, hash, ts FROM audit_op ORDER BY seq DESC LIMIT 1').get() as Row | undefined;
     if (!r) throw new AcrmError('internal', 'the audit log is empty', 'the database is damaged; run `acrm doctor`');
-    return { seq: r.seq, hash: r.hash, ts: r.ts };
+    const first = ctx.db.prepare('SELECT hash FROM audit_op WHERE seq = 1').get() as { hash: string } | undefined;
+    return { seq: r.seq, hash: r.hash, ts: r.ts, db_id: first === undefined ? null : first.hash.slice(0, 16) };
   },
 };
 

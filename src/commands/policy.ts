@@ -1,4 +1,5 @@
 import type { DatabaseSync } from 'node:sqlite';
+import { anchorPathProblem } from '../core/anchor-file.ts';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
 import { cutText, validate } from '../core/validate.ts';
@@ -17,6 +18,11 @@ export const POLICY_KEYS: Record<string, { schema: Schema; default: unknown }> =
   },
   'deals.default_currency': { schema: { type: 'string', pattern: '^[A-Z]{3}$', description: 'a three-letter upper-case currency code such as USD' }, default: 'USD' },
   'audit.read_retention_days': { schema: { type: 'integer', minimum: 0, maximum: 36500, description: 'an integer number of days from 0 to 36500' }, default: 90 },
+  'audit.anchor_path': {
+    schema: { type: ['string', 'null'], maxLength: 4096, description: 'an absolute path to a file outside ~/.agent-crm and the acrm program directory, or null for no anchor file' },
+    default: null,
+  },
+  'audit.anchor_max_age_hours': { schema: { type: 'integer', minimum: 1, maximum: 87600, description: 'an integer number of hours from 1 to 87600' }, default: 168 },
 };
 
 const listKeysHint = 'run `acrm policy get` to list the keys';
@@ -80,6 +86,10 @@ const setPolicyCommand: CommandDef = {
       const stages = checked.value as string[];
       if (!stages.includes('won') || !stages.includes('lost')) throw new AcrmError('validation', 'deals.stages must include "won" and "lost"', 'add "won" and "lost" to the list');
       if (new Set(stages).size !== stages.length) throw new AcrmError('validation', 'deals.stages has a duplicate stage', 'list each stage once');
+    }
+    if (key === 'audit.anchor_path' && checked.value !== null) {
+      const problem = anchorPathProblem(ctx.rt, checked.value as string);
+      if (problem !== null) throw new AcrmError('validation', `audit.anchor_path: ${problem}`, 'give an absolute path in a directory the agents do not write to, such as one on another account or a mounted drive; null turns the anchor file off');
     }
     const text = JSON.stringify(checked.value);
     const row = ctx.db.prepare('SELECT value FROM policy WHERE id = ?').get(key) as { value: string } | undefined;

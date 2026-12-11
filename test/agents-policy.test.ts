@@ -196,6 +196,19 @@ test('policy set validates the value and requires a reason and attestation', asy
   assert.equal(failure(await env.run('policy set', { key: 'email.send_mode', value: 'off' }, { ...g, as: 'wendy' })).code, 'unknown_agent');
 });
 
+test('policy set: the anchor keys have their bounds and defaults', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const g = { reason: 'because', attestHuman: 'the person said so' };
+  assert.deepEqual(await env.ok('policy get', { key: 'audit.anchor_path' }), { key: 'audit.anchor_path', value: null });
+  assert.deepEqual(await env.ok('policy get', { key: 'audit.anchor_max_age_hours' }), { key: 'audit.anchor_max_age_hours', value: 168 });
+  for (const value of [0, 87601, 1.5, '24', null]) assert.equal(failure(await env.run('policy set', { key: 'audit.anchor_max_age_hours', value }, g)).code, 'validation', String(value));
+  assert.equal(failure(await env.run('policy set', { key: 'audit.anchor_path', value: 5 }, g)).code, 'validation');
+  assert.equal(failure(await env.run('policy set', { key: 'audit.anchor_path', value: '/' + 'a'.repeat(4096) }, g)).code, 'validation');
+  await env.ok('policy set', { key: 'audit.anchor_max_age_hours', value: 87600 }, g);
+  assert.equal((await env.ok('policy get', { key: 'audit.anchor_max_age_hours' })).value, 87600);
+});
+
 test('policy set: setting the same value again changes no row', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);

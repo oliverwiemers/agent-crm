@@ -8,8 +8,8 @@ import type { Runtime } from './types.ts';
 export const fileStamp = (iso: string): string => iso.replace(/[:.]/g, '-');
 
 // `native` returns the case the disk stores, so a changed-case name cannot slip past the comparisons below on a case-insensitive filesystem.
-const real = (path: string): string => { try { return realpathSync.native(path); } catch { return resolve(path); } };
-const inside = (path: string, dir: string): boolean => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
+export const real = (path: string): string => { try { return realpathSync.native(path); } catch { return resolve(path); } };
+export const inside = (path: string, dir: string): boolean => path === dir || path.startsWith(dir.endsWith(sep) ? dir : dir + sep);
 
 /**
  * The path of a new file. Without `out` it is `fallback.dir/fallback.name`, and the directory is made (mode 0700) when it is missing.
