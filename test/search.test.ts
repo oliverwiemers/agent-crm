@@ -351,3 +351,17 @@ test('brief at each cap + 1: overdue, due today and stale deals carry total and 
   assert.deepEqual(shape(b.tasks.due_today), [50, 51, true]);
   assert.deepEqual(shape(b.deals.stale), [50, 51, true]);
 });
+
+test('a hit in a long activity body returns type, id and a snippet that contains the matched word', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Ada' });
+  const body = `${'filler words go here '.repeat(240)}the zanzibar contract was signed ${'and more filler '.repeat(10)}`;
+  assert.ok(body.length > 5000 - 200 && body.length < 6000);
+  const a = await env.ok('activity add', { body, person_id: p.id });
+  const hit = (await env.ok('search', { query: 'zanzibar' })).items[0];
+  assert.equal(hit.type, 'activity');
+  assert.equal(hit.id, a.id);
+  assert.match(hit.snippet, /zanzibar/);
+  assert.ok(hit.snippet.length < 200);
+});

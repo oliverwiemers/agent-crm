@@ -101,20 +101,21 @@ test/               unit, property, end-to-end
 
 ## 6. Data
 
-IDs are a type prefix plus 12 Crockford base32 characters of randomness: `per_`, `com_`, `deal_`, `act_`, `tsk_`, `eml_`, `acct_`, `agt_`, `op_`. Timestamps are ISO-8601 UTC with milliseconds. The clock and the ID source are injectable for tests.
+IDs are a type prefix plus 12 Crockford base32 characters of randomness: `per_`, `com_`, `deal_`, `act_`, `tsk_`, `eml_`, `acct_`, `agt_`, `op_`, `tier_`. Timestamps are ISO-8601 UTC with milliseconds. The clock and the ID source are injectable for tests.
 
 | Table | Holds |
 |---|---|
-| `people` | name, email (unique, case-insensitive, nullable), phone, title, company, tags (JSON array), custom (JSON object), do_not_email |
+| `people` | name, email (unique, case-insensitive, nullable), phone, title, company, tags (JSON array), custom (JSON object), do_not_email, tier (nullable link to `tiers`; null means not on the cadence) |
 | `companies` | name, domain (unique, case-insensitive, nullable), tags, custom |
 | `deals` | title, company, person, stage, amount, currency, expected_close, closed_at, tags, custom |
 | `activities` | kind (note, call, meeting, email, other), body, occurred_at, links to person, company, deal (at least one), optional link to an email |
 | `tasks` | title, body, due_at, status (open, done, cancelled), links, assigned agent, completed_at |
 | `emails` | the outbox: account, to, cc, bcc, subject, body_text, body_html, status, links, provider ids, our Message-ID, error, attempt_count, sent_at, sent_via, created_by_agent |
 | `email_accounts` | provider (gmail, outlook), address, client_id, tenant, is_default, status (connected, needs_reauth). Tokens are never in the database |
+| `tiers` | name (unique; 1 to 40 characters of `a-z`, `0-9`, `-`), cadence_days (integer, 1 to 366). How often a person on the tier should hear from us. There is no rename and no delete command; undo is `audit revert`. `setup` on a new home adds `key` (3 days), `weekly` (7) and `monthly` (30) as ordinary logged writes; on an existing home it adds none |
 | `suppressions` | addresses that must never be emailed, with a reason |
 | `agents` | name (unique), kind, role (admin, writer, reader), email_send override, disabled. A seeded `system` agent runs setup and migrations |
-| `policy` | key and JSON value: `email.send_mode`, `email.daily_cap`, `email.max_recipients`, `deals.stages`, `deals.default_currency` |
+| `policy` | key and JSON value: `email.send_mode`, `email.daily_cap`, `email.max_recipients`, `deals.stages`, `deals.default_currency`, `audit.read_retention_days`, `audit.anchor_path` (the anchor file, section 7; null is off), `audit.anchor_max_age_hours` (how old the anchor file may be before `doctor` fails it; 168) |
 | `idempotency` | key, agent, command, args hash, stored result |
 | `audit_op`, `audit_change` | the chained log (section 7) |
 | `access_log` | successful reads, unchained and pruned (section 7) |
@@ -130,7 +131,7 @@ Rules that keep the log complete:
 - Migrations are forward-only, keyed on `PRAGMA user_version`. Before migrating an existing database, a consistent copy goes to `backups/`.
 - A migration is an ordered list of steps of two kinds. A `schema` step is DDL only and must not change what any row contains. A `data` step is ordinary INSERT, UPDATE, and DELETE statements run with the audit triggers active, so its row changes are captured like any other. Dropping or rebuilding a table means emptying it in a `data` step first. After each `schema` step, all generated audit and search triggers are dropped and regenerated from the live schema, so they cannot drift from the columns.
 - Each migration is logged as a `system` operation (`system.migrate`, with the from and to versions), and every operation records the schema version it ran under. Replay re-runs a migration's `schema` steps when it reaches that operation and takes row changes from the log. `audit revert` refuses an operation made under an older schema version.
-- v1 ships one migration. The tests carry a synthetic second one (an added column and a table rebuild) to prove the invariants hold across a schema change.
+- Two migrations ship: 001 (the first schema) and 002 (`tiers` and `people.tier_id`, no rows inserted). The tests carry a further synthetic one (an added column and a table rebuild) to prove the invariants hold across a schema change.
 
 ## 7. The audit log
 
@@ -150,6 +151,7 @@ How it works:
 - `help`, `version`, and `doctor` are the only unlogged commands, because they must work with no database.
 - **Claimed and observed identity.** The agent states who it is (`--as` or `ACRM_AGENT`; unknown names are refused). The op also records what was observed: pid, parent process, cwd, hostname, harness hints from the environment, the MCP client's name and version, the acrm version.
 - **Why.** `--reason` is optional on most commands and required on email sends, reverts, and policy changes.
+- **Trigger check.** Before every write the pipeline compares each trigger in the database with the triggers this version generates from the live tables. A missing trigger, a changed one, an extra one or a table acrm did not create refuses the write with `conflict` (`details.reason` is `trigger_mismatch`) and appends nothing, so that refusal has no `op`. Reads still answer. The one exception is the closing operation of a staged command whose effect already ran (I21). `doctor` shows it as the check `triggers`.
 - **Secrets.** Args marked `secret` in the registry are stored as `[redacted]`.
 
 Reading the log, all as JSON. `audit log --format text` adds a one-line-per-operation rendering inside the JSON (`data.text`) that an agent can show a person as is:
@@ -158,7 +160,8 @@ Reading the log, all as JSON. `audit log --format text` adds a one-line-per-oper
 - `audit show <op>` with the row diffs
 - `audit history <entity id>`: every change to one record, who and why
 - `audit verify`: recomputes the chain, checks `seq` has no gaps, checks every change belongs to an op
-- `audit head`: the latest hash, which a person can store elsewhere as an anchor
+- `audit head`: the latest `seq` and hash, which a person can store elsewhere as an anchor, and `db_id` (the first 16 characters of the hash of operation 1), which names the database
+- **The anchor file.** The policy `audit.anchor_path` (an absolute path outside the home and the program folder) names a plain-text file of `<seq>:<hash>` lines. A passing `audit verify` appends the newest line; a failing one, or a file with a bad line, leaves it as it was. `audit verify` fails when a line no longer equals the recomputed hash at its `seq`. `audit verify --check-file <path>` reads a copy kept elsewhere and compares it with the log, and never writes to it. `doctor` fails a missing, wrong or stale file (the check `anchor`). Two scripts, `scripts/anchor-publish.sh` and `scripts/anchor-verify.sh`, publish the newest line to a git repository and check the database against it; the owner runs them, acrm does not. `docs/security.md` states what none of this stops.
 - `audit revert <op>`: applies the inverse changes in reverse order, only if every touched row still equals the op's after image; otherwise it refuses and changes nothing. A revert is a new op and never rewrites history. Ops with outside effects (email sends) cannot be reverted.
 
 ## 8. Email
@@ -203,7 +206,7 @@ Every agent on the machine runs as the user. A hostile process with file access 
 What the design does give:
 
 - Mistakes and well-meaning but wrong agents are caught: nothing changes without a log entry, sends need approval by default, limits cap the damage, everything in the CRM is revertible.
-- Partial tampering is detected by `audit verify`. A full rewrite is detected by comparing `audit head` with an anchor stored elsewhere.
+- Partial tampering is detected by `audit verify`. A full rewrite is detected by comparing `audit head` with an anchor stored elsewhere (the anchor file and the publishing scripts keep one for the person).
 - The real human gate is the agent harness's own permission prompt on `acrm email send` (or the `acrm_send_email` MCP tool). The install guide tells agents not to allowlist it. For that gate to hold against ordinary use, a send has exactly one spelling: the group and verb are always the first two words after `acrm`, global flags are rejected before them, `--json` carries args only and never the command, and neither `batch` nor `acrm_run` will send. Over MCP the same holds for the sensitive commands: they run only through `acrm_run_sensitive`, so a harness that can gate only by tool name can ask the person for sends and for sensitive commands and allow the rest. The skill tells agents to pass identity as `--as` after the verb and not as an environment prefix, so the command always starts with `acrm email send`. `docs/security.md` gives the exact rule to configure per harness, checked against that harness's documentation, and says what it does not stop (an agent deliberately wrapping the command in another shell).
 - Sensitive commands need `--attest-human "<the person's words>"`, recorded verbatim: sends in `ask` mode, `policy set`, role or send-mode changes on agents, connecting or disconnecting an email account, `email resolve`, `suppression remove`, `update`.
 
@@ -234,6 +237,9 @@ Each is a named property test. Random command sequences are generated with fast-
 | I17 | A send cannot be reached by any spelling other than `acrm email send ...` and the `acrm_send_email` tool: not through `batch`, `acrm_run`, `--json`, or flags placed before the verb. A sensitive command is likewise reachable over MCP only through `acrm_run_sensitive`, and `acrm_run` refuses it, so a harness can require approval per tool. Admin is granted only by `agent update` and by being the first agent `setup` registers; no other command grants a role. The person's attestation reaches only the handler of a sensitive command or a send; every other handler runs without it. `setup` runs only in a terminal: no MCP tool runs it. |
 | I18 | I1, I2, and I3 still hold across a schema migration that adds a column and rebuilds a table |
 | I19 | A suppression is removed only by `suppression remove` with an attestation |
+| I20 | `cadence due` at a given `as_of` depends only on people, tiers and the activities at or before `as_of`; a note never moves a clock |
+| I21 | No operation is appended while the database's triggers differ from the ones this version generates, except the result of a staged command whose effect already ran |
+| I22 | Every line of the anchor file equals the recomputed hash at its `seq`, and `audit verify` never appends to the file after a failed check |
 
 ## 11. Agent interface
 
@@ -243,14 +249,19 @@ Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":fals
 
 **Commands.**
 
-- System: `setup`, `doctor`, `help`, `version`, `update`, `export` (JSONL of everything except secrets), `batch` (JSONL of commands on stdin, one transaction, all or nothing), `brief`, `context <id>`, `search <query>`
+- System: `setup`, `doctor`, `help`, `version`, `update`, `export` (JSONL of everything except secrets), `backup` (a checked copy of the database, admin only, to `backups/` unless `--out` is given; `export --out` and `backup --out` follow one path rule), `batch` (JSONL of commands on stdin, one transaction, all or nothing; `--dry-run` checks every entry, lists every error and changes nothing), `brief`, `context <id>`, `search <query>`
 - `agent register|list|show|update|whoami`
+- `tier list|add|set`: the cadence tiers. A person's tier is set with `person add|update|upsert --tier <name>` (`--tier null` clears it) and listed with `person list --tier`
+- `cadence due [--as-of] [--tier] [--limit]`: the people whose clock has run out at that time, most overdue first. The clock is the newest call, email or meeting at or before `as_of` (the person's creation time when there is none); a note never moves it
+- `person duplicates`: a read-only report of people who share a normalised name and of people with no company whose email domain is a company's domain. It merges and links nothing
 - `person`, `company`, `deal`, `activity`, `task`: `add|get|list|update|delete`, generated from one field spec per entity. Plus `person upsert` (by email), `company upsert` (by domain), `deal move`, `task done`
 - `email ...` as in section 8
 - `policy get|set`
 - `audit ...` as in section 7
 
-`brief` is the call an agent makes at the start of a session: tasks overdue and due today, deals by stage and currency with totals (amounts in different currencies are never added together), deals with no activity in 14 days, emails that are draft, failed, or unknown, and what other agents did in the last 24 hours.
+`brief` is the call an agent makes at the start of a session: the people whose relationship clock has run out (`cadence`, at most 20, most overdue first, as `{items, total, truncated}`), tasks overdue and due today, deals by stage and currency with totals (amounts in different currencies are never added together), deals with no activity in 14 days, emails that are draft, failed, or unknown, and what other agents did in the last 24 hours.
+
+`activity list` takes `--since` and `--before-id`, and each item names its person (`person_name`).
 
 `context <id>` returns one record with everything linked to it: related records, recent activities and emails, open tasks.
 
@@ -279,7 +290,7 @@ The MCP snippet `setup` prints starts the Node.js that ran setup by its full pat
 6. Ask the person whether they want Gmail or Outlook connected now, and follow the matching guide.
 7. Tell the person what was installed, that sending asks for approval by default, and how to ask "what did the agents do?".
 
-`doctor` returns `{ok, checks:[{name, ok, detail, fix}]}`: Node version, SQLite features, home permissions, schema version, chain verification, whether `acrm` is on PATH, email account status (no network unless `--online`).
+`doctor` returns `{ok, checks:[{name, ok, detail, fix}]}`: Node version, SQLite features, home permissions, schema version, chain verification, whether `acrm` is on PATH, email account status (no network unless `--online`), and four more: `cadence` (warns when there are no tiers and prints the three `tier add` commands), `backups` (the newest file in `backups/` and its age; never a failure), `triggers` (the trigger check of section 7) and `anchor` (warns when no anchor file is set; fails a missing, wrong or stale one).
 
 `README.md` is for people: what it is, the sentence to paste to an agent, what it does, the trust model in plain words. Also `LICENSE` (MIT), `SECURITY.md`, a short `CONTRIBUTING.md`, and a GitHub Actions workflow running the tests on Node 22, 24, and 26 on Linux and macOS.
 

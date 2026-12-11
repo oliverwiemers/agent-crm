@@ -267,7 +267,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       throw new AcrmError('usage', `"${inv.command}" does not take --idempotency-key`, 'its answer (for example a sign-in) cannot be replayed: leave out --idempotency-key and run the command again for a fresh answer');
     }
     const conn = db;
-    const key = def.kind === 'write' || def.kind === 'staged' ? globals.idempotencyKey : undefined;
+    const asRead = def.kind === 'read' || def.readOnlyWhen?.(args) === true;
+    const key = !asRead && (def.kind === 'write' || def.kind === 'staged') ? globals.idempotencyKey : undefined;
     const argsHash = sha256Hex(canonicalJson(hashedArgs(args)));
 
     /**
@@ -308,7 +309,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       }
     };
 
-    if (def.kind === 'read') {
+    if (asRead) {
       const data = runRead(def, args);
       logRead(data);
       return finish({ ok: true, data }, globals.fields);

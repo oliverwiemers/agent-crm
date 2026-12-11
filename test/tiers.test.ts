@@ -299,3 +299,15 @@ test('export includes the tiers table', async (t) => {
   const lines = readFileSync(result.path, 'utf8').trim().split('\n').map((l) => JSON.parse(l) as { table: string; row: Row });
   assert.deepEqual(lines.filter((l) => l.table === 'tiers').map((l) => l.row.name).sort(), ['key', 'monthly', 'weekly']);
 });
+
+test('a person\'s tier is cleared on the command line with --tier null', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const p = await env.ok('person add', { name: 'Ada', tier: 'key' });
+  assert.equal(p.tier, 'key');
+  const r = await env.cli(['person', 'update', p.id, '--tier', 'null', '--as', 'tester']);
+  const body = JSON.parse(r.stdout);
+  assert.equal(body.ok, true, r.stdout);
+  assert.equal(body.data.tier, null);
+  assert.equal((await env.ok('person get', { id: p.id })).tier, null);
+});

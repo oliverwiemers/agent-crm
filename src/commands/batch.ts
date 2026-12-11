@@ -30,7 +30,7 @@ function notBatchable(def: CommandDef): AcrmError {
 
 const batch: CommandDef = {
   name: 'batch', kind: 'write', role: 'writer', batchable: false,
-  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself`,
+  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. With --dry-run it checks every entry, lists every error and changes nothing. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself`,
   args: {
     type: 'object', additionalProperties: false, required: ['commands'],
     properties: {
@@ -44,10 +44,13 @@ const batch: CommandDef = {
           },
         },
       },
+      dry_run: { type: 'boolean', description: 'check every entry and report every error, change nothing and run no entry; needs the same role as a real batch' },
       file: { type: 'string', maxLength: 4096, description: 'command line only: a file of JSON lines, one {"command","args"} object per line (the same lines can be piped on stdin)' },
     },
   },
+  readOnlyWhen: (args) => args.dry_run === true,
   examples: [
+    'acrm batch --file people.jsonl --dry-run --as me',
     'acrm batch --file people.jsonl --reason "import from the spreadsheet" --as me',
     `echo '{"command":"person upsert","args":{"email":"ada@example.com","name":"Ada"}}' | acrm batch --as me`,
     `echo '{"commands":[{"command":"person add","args":{"name":"Ada"}}]}' | acrm batch --json - --as me`,
@@ -66,6 +69,20 @@ const batch: CommandDef = {
   handler(ctx, args) {
     if (args.file !== undefined) throw new AcrmError('usage', '"file" is read by the command line only', 'put the entries in "commands", or run `acrm batch --file <path>` from the command line');
     const entries = args.commands as Entry[];
+
+    if (args.dry_run === true) {
+      const errors: { index: number; code: string; message: string; hint: string; details?: unknown }[] = [];
+      entries.forEach((entry, index) => {
+        try { checkEntry(ctx.registry, ctx.actor.role, ctx.globals.reason, entry); } catch (e) {
+          if (!(e instanceof AcrmError)) throw e;
+          errors.push({ index, code: e.code, message: e.message, hint: e.hint, ...(e.details === undefined ? {} : { details: e.details }) });
+        }
+      });
+      return {
+        dry_run: true, ok: errors.length === 0, entries: entries.length, errors,
+        note: 'only the arguments were checked and no entry ran; a conflict with an existing record shows in the real run, which writes nothing when it fails',
+      };
+    }
 
     // Every entry is checked before any handler runs, so a refused batch has done no work.
     const plan = entries.map((entry, index): { def: CommandDef; args: unknown } => {

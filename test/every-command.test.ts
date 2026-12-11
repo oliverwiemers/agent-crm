@@ -55,6 +55,7 @@ const TABLE: Table = {
   context: (f) => ({ args: { id: f.person } }),
   brief: () => ({ args: {} }),
   'cadence due': () => ({ args: {} }),
+  'person duplicates': () => ({ args: {} }),
   'audit log': () => ({ args: {} }),
   'audit show': (f) => ({ args: { op: f.revertible } }),
   'audit history': (f) => ({ args: { id: f.company } }),

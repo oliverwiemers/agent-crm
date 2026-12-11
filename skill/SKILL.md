@@ -44,7 +44,7 @@ The brief also lists overdue tasks, deals by stage and currency, stale deals, em
 
 ## Writing records
 
-Prefer `upsert` over `add`: it matches people by email and companies by domain, so nothing is duplicated. Say why with `--reason` on writes.
+Prefer `upsert` over `add`: it matches people by email and companies by domain, so nothing is duplicated. Say why with `--reason` on writes. `person duplicates` lists people who may be one person (same name, or an email at a company's domain with no company link); it only reports.
 
 ```
 {{ACRM_BIN}} person upsert --name "Ada Lovelace" --email ada@example.com --reason "met at the conference" --as {{AGENT_NAME}}
@@ -60,7 +60,7 @@ Long text (an email body, notes) goes in as JSON on stdin, which avoids shell qu
 {{ACRM_BIN}} email draft --json - --as {{AGENT_NAME}} < draft.json
 ```
 
-For an import of many rows use `batch`: JSON lines on stdin or from a file, one transaction, all or nothing.
+For an import of many rows use `batch`: JSON lines on stdin or from a file, one transaction, all or nothing. Add `--dry-run` first: it lists every bad line and changes nothing.
 
 ```
 {{ACRM_BIN}} batch --file people.jsonl --reason "import from the spreadsheet" --as {{AGENT_NAME}}

@@ -14,7 +14,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path: string): string => readFileSync(join(ROOT, path), 'utf8');
 const registry: Registry = buildRegistry();
 
-const DOCS = ['README.md', 'INSTALL.md', 'SECURITY.md', 'CONTRIBUTING.md', 'docs/email-gmail.md', 'docs/email-outlook.md', 'docs/security.md'];
+const DOCS = ['README.md', 'INSTALL.md', 'SECURITY.md', 'CONTRIBUTING.md', 'docs/email-gmail.md', 'docs/email-outlook.md', 'docs/security.md', 'docs/first-live-send.md'];
 /** Documents that tell a reader to run commands. The skill is checked too: its placeholders are filled in first. */
 const COMMAND_DOCS = [...DOCS, 'skill/SKILL.md'];
 
@@ -186,6 +186,14 @@ test('README is under 120 lines, keeps the icon line and contains the install se
   assert.ok(text.includes('INSTALL.md'));
   assert.doesNotMatch(text, /https?:\/\/github\.com\//, 'the repository has no public URL yet');
   assert.match(text, /not yet been (confirmed|tested|verified)[^.]*(live|real)/i, 'the live-service limitation must be stated');
+});
+
+test('the first-live-send checklist says the tests use fake providers and that no real send has been made', () => {
+  const text = read('docs/first-live-send.md');
+  assert.match(text, /fake Gmail and Outlook providers/);
+  assert.match(text, /have not sent a real message/);
+  assert.match(text, /Nothing on this page has been ticked/);
+  for (const word of ['approval_required', 'doctor --online', 'email resolve', 'Sent', 'Allow public client flows', 'Testing', 'Gmail API']) assert.ok(text.includes(word), `the checklist never mentions ${word}`);
 });
 
 test('LICENSE is MIT', () => {

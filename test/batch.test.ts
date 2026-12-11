@@ -6,7 +6,7 @@ import { join } from 'node:path';
 import { buildRegistry } from '../src/commands/index.ts';
 import { Registry, isBatchable } from '../src/core/registry.ts';
 import type { Envelope } from '../src/core/types.ts';
-import { addAccount, makeEnv } from './helpers.ts';
+import { addAccount, makeEnv, mcpSession } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
 
 const failure = (e: Envelope) => {
@@ -401,4 +401,120 @@ test('batch --file checks the size before reading it', async (t) => {
   assert.match(JSON.parse(r.stdout).error.message, /too large/);
   const dirAsFile = await env.cli(['batch', '--file', dir, '--as', 'tester']);
   assert.equal(JSON.parse(dirAsFile.stdout).error.code, 'usage');
+});
+
+const FIVE = (): unknown[] => [
+  person('A', 'a@x.example'),
+  { command: 'person addd', args: { name: 'B' } },
+  person('C', 'c@x.example'),
+  person('D', 'd@x.example'),
+  { command: 'person update', args: { id: 'per_x', nonsense: true } },
+];
+const tally = (env: TestEnv) => ({ ops: count(env, 'audit_op'), people: count(env, 'people'), keys: count(env, 'idempotency'), reads: count(env, 'access_log') });
+const dry = (env: TestEnv, commands: unknown[], globals = {}): Promise<Envelope> => env.run('batch', { commands, dry_run: true }, globals);
+
+test('a dry run reports every bad entry and writes nothing', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const before = tally(env);
+  const e = await dry(env, FIVE(), { idempotencyKey: 'k-dry' });
+  assert.ok(e.ok, JSON.stringify(e));
+  assert.equal('op' in e, false);
+  const data = e.data as any;
+  assert.equal(data.dry_run, true);
+  assert.equal(data.ok, false);
+  assert.equal(data.entries, 5);
+  assert.deepEqual(data.errors.map((x: any) => [x.index, x.code]), [[1, 'usage'], [4, 'validation']]);
+  assert.match(data.errors[0].hint, /person add/);
+  assert.ok(data.errors[1].hint.length > 0);
+  assert.match(data.note, /arguments/);
+  assert.match(data.note, /real run/);
+  assert.deepEqual(tally(env), { ...before, reads: before.reads + 1 });
+});
+
+test('a dry run of a good batch says ok and still writes nothing', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('person add', { name: 'Taken', email: 'taken@x.example' });
+  const before = tally(env);
+  // the second entry would conflict with an existing record in a real run; a dry run checks arguments only
+  const e = await dry(env, [person('A', 'a@x.example'), person('Dup', 'taken@x.example')]);
+  assert.ok(e.ok, JSON.stringify(e));
+  const data = e.data as any;
+  assert.deepEqual({ dry_run: data.dry_run, ok: data.ok, entries: data.entries, errors: data.errors }, { dry_run: true, ok: true, entries: 2, errors: [] });
+  assert.deepEqual(tally(env), { ...before, reads: before.reads + 1 });
+  const real = failure(await batch(env, [person('A', 'a@x.example'), person('Dup', 'taken@x.example')]));
+  assert.equal(real.code, 'conflict');
+  assert.equal(count(env, 'people'), 1);
+});
+
+test('the same input as a real batch fails as a whole at the first bad entry', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const e = failure(await batch(env, FIVE()));
+  assert.equal((e.details as any).index, 1);
+  assert.equal(count(env, 'people'), 0);
+});
+
+test('a dry run refuses a send, a sensitive command and a nested batch entry the same way a real batch does', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const entries = [{ command: 'email send', args: { id: 'eml_1' } }, { command: 'policy set', args: { key: 'x', value: 1 } }, { command: 'batch', args: { commands: [person('A')] } }, { command: 'person list', args: {} }];
+  const answer = await dry(env, entries);
+  assert.ok(answer.ok, JSON.stringify(answer));
+  const data = answer.data as any;
+  assert.deepEqual(data.errors.map((x: any) => [x.index, x.code]), [[0, 'usage'], [1, 'usage'], [2, 'usage'], [3, 'usage']]);
+  for (const [i, entry] of entries.entries()) {
+    const real = failure(await batch(env, [entry]));
+    assert.equal(real.code, data.errors[i].code);
+    assert.equal(real.message, data.errors[i].message);
+    assert.equal(real.hint, data.errors[i].hint);
+  }
+});
+
+test('a dry run over MCP gives the same answer as the CLI', async (t) => {
+  const env = makeEnv({ env: { ACRM_AGENT: 'tester' } });
+  t.after(env.dispose);
+  const mcp = mcpSession(env);
+  t.after(() => mcp.end());
+  await env.ok('agent whoami');
+  const viaCli = JSON.parse((await env.cli(['batch', '--json', JSON.stringify({ commands: FIVE(), dry_run: true }), '--as', 'tester'])).stdout);
+  const reply = await mcp.request('tools/call', { name: 'acrm_run', arguments: { command: 'batch', args: { commands: FIVE(), dry_run: true } } });
+  const viaMcp = JSON.parse(reply.result.content[0].text);
+  assert.equal(viaMcp.ok, true, JSON.stringify(viaMcp));
+  assert.deepEqual(viaMcp.data, viaCli.data);
+  assert.equal(viaMcp.data.errors.length, 2);
+  assert.equal(count(env, 'people'), 0);
+});
+
+test('the dry-run flag works on the command line with entries on stdin', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const lines = FIVE().map((x) => JSON.stringify(x)).join('\n');
+  const r = await env.cli(['batch', '--dry-run', '--as', 'tester'], lines);
+  const body = JSON.parse(r.stdout);
+  assert.equal(body.ok, true);
+  assert.equal(body.data.dry_run, true);
+  assert.equal(body.data.errors.length, 2);
+  assert.equal(count(env, 'people'), 0);
+});
+
+test('a reader cannot dry-run (the role check is the batch\'s own)', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent register', { name: 'rita', kind: 'x', role: 'reader' });
+  assert.equal(failure(await env.run('batch', { commands: [person('A')], dry_run: true }, { as: 'rita' })).code, 'permission_denied');
+});
+
+test('a dry run still answers while the database triggers do not match, and a real batch is refused', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('agent whoami');
+  const db = env.openRaw();
+  db.raw.exec('DROP TRIGGER acrm_audit_people_del');
+  db.close();
+  const e = await dry(env, [person('A')]);
+  assert.ok(e.ok, JSON.stringify(e));
+  assert.equal((e.data as any).ok, true);
+  assert.equal((failure(await batch(env, [person('A')])).details as any).reason, 'trigger_mismatch');
 });
