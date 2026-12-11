@@ -43,7 +43,7 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
       }
     } finally { db.close(); env.dispose(); }
   }
-  // Measured at this seed with the forced-delete action at weight 3 (60 sequences): 1581 calls, 879 ok (56%), 138 ops with 2+ change rows,
+  // Measured at this seed before the tier actions were added, with the forced-delete action at weight 3 (60 sequences; it is now 4, so the forced-delete floor still holds): 1581 calls, 879 ok (56%), 138 ops with 2+ change rows,
   // 57 successful reverts, 7 of multi-row ops, 8 force deletes removing more than one row, and every mutating command succeeding at least 8 times.
   const note = JSON.stringify({ stats, okBy });
   assert.ok(stats.ok / stats.calls > 0.5, `ok rate ${stats.ok}/${stats.calls}: ${note}`);

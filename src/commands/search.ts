@@ -4,6 +4,7 @@ import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { effectiveStatus } from '../email/status.ts';
 import { dealSpec } from './deals.ts';
 import { getPolicy } from './policy.ts';
+import { presentPerson } from './people.ts';
 import { ensureLowerFunction, present, requireRow, tableForId } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
 import { cutText } from '../core/validate.ts';
@@ -105,7 +106,9 @@ function cappedRows(ctx: HandlerCtx, from: string, order: string, cap: number, .
   return capped(rowsOf(ctx, `SELECT * FROM ${from} ORDER BY ${order} LIMIT ?`, ...params, cap), total);
 }
 const mapItems = (list: Capped, f: (r: Row) => Row): Capped => ({ ...list, items: list.items.map(f) });
-const linked = (ctx: HandlerCtx, table: string, id: unknown): Row | null => (typeof id === 'string' ? present(requireRow(ctx.db, table, id)) : null);
+/** A row as an agent sees it: a person has `tier`, not `tier_id`. */
+const shownRow = (ctx: HandlerCtx, table: string, row: Row): Row => (table === 'people' ? presentPerson(ctx.db, present(row)) : present(row));
+const linked = (ctx: HandlerCtx, table: string, id: unknown): Row | null => (typeof id === 'string' ? shownRow(ctx, table, requireRow(ctx.db, table, id)) : null);
 
 const contextCommand: CommandDef = {
   name: 'context', kind: 'read', role: 'reader', positional: ['id'],
@@ -136,8 +139,8 @@ const contextCommand: CommandDef = {
     for (const e of emails.items) delete e.body_html;
     const tasks = byLink ? cappedRows(ctx, `tasks WHERE ${column} = ? AND status = 'open'`, 'due_at IS NULL, due_at, created_at, id', MAX_LISTED, id) : none;
     return {
-      record: present(record), company,
-      people: mapItems(people, present), deals: mapItems(deals, present),
+      record: shownRow(ctx, table, record), company,
+      people: mapItems(people, (r) => shownRow(ctx, 'people', r)), deals: mapItems(deals, present),
       activities: mapItems(activities, present), emails: mapItems(emails, present), tasks: mapItems(tasks, present),
     };
   },

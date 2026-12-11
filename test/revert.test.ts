@@ -123,7 +123,7 @@ test('schema_changed when the op ran under another schema version', () => {
   const s = setup();
   try {
     const opId = addCompany(s, 'com_1');
-    assert.throws(() => revert(s.rt, s.db, opId, { schemaVersion: 2, revertible: () => true }),
+    assert.throws(() => revert(s.rt, s.db, opId, { schemaVersion: s.db.schemaVersion() + 1, revertible: () => true }),
       (e: unknown) => e instanceof AcrmError && e.code === 'schema_changed');
     assert.ok(s.db.raw.prepare("SELECT 1 FROM companies WHERE id = 'com_1'").get());
   } finally { s.done(); }

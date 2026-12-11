@@ -14,6 +14,8 @@ import type { CommandDef } from '../core/registry.ts';
 import { auditedTables } from '../core/triggers.ts';
 import { cutText } from '../core/validate.ts';
 import type { AccountRow, Runtime } from '../core/types.ts';
+import { cadenceCheck, cmd, fail, pass, reason } from './doctor-checks.ts';
+import type { Check } from './doctor-checks.ts';
 import { accessToken, accountSecretName, endpoints } from '../email/oauth.ts';
 
 type Env = Record<string, string | undefined>;
@@ -234,14 +236,6 @@ export function installSkill(rt: Runtime, harnessName: string, agentName: string
 }
 
 // ---- doctor ----
-
-interface Check { name: string; ok: boolean; level: 'error' | 'warn'; detail: string; fix: string | null }
-
-const pass = (name: string, level: Check['level'], detail: string): Check => ({ name, ok: true, level, detail, fix: null });
-const fail = (name: string, level: Check['level'], detail: string, fix: string): Check => ({ name, ok: false, level, detail, fix });
-/** A command line for a doctor fix: the absolute launcher, shell-quoted, so nothing depends on PATH. */
-const cmd = (rt: Runtime, rest: string): string => `${shellWord(launcherPath(rt))} ${rest}`;
-const reason = (e: unknown): string => cutText(e instanceof Error ? e.message : String(e), 200);
 
 const MIN_NODE = [22, 18];
 const newestSchema = (): number => Math.max(...MIGRATIONS.map((m) => m.version));
@@ -487,6 +481,7 @@ const doctor: CommandDef = {
         try { checks.push(await accountsCheck(rt, opened.raw, args.online === true)); } catch (e) { checks.push(fail('accounts', 'warn', `the check itself failed: ${reason(e)}`, `run ${cmd(rt, 'account list --as <your-name>')}`)); }
       } else checks.push(fail('accounts', 'warn', 'not checked: the database check failed', opened.check.fix ?? ''));
       checks.push(guarded('secrets', 'warn', () => secretsCheck(rt, opened.ok ? opened.raw : null)), guarded('dev_endpoints', 'warn', () => devEndpointsCheck(rt)), guarded('mcp', 'warn', () => mcpCheck(rt)));
+      checks.push(opened.ok ? guarded('cadence', 'warn', () => cadenceCheck(rt, opened.raw)) : fail('cadence', 'warn', 'not checked: the database check failed', opened.check.fix ?? ''));
     } finally {
       if (opened.ok) opened.raw.close();
     }

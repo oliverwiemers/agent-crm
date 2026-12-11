@@ -44,10 +44,10 @@ test('busy timeout defaults to 5000', () => {
   try { assert.equal((s.db.raw.prepare('PRAGMA busy_timeout').get() as { timeout: number }).timeout, 5000); } finally { s.done(); }
 });
 
-test('fresh database is at schema version 1 with the seeded system agent and six policy rows', () => {
+test('fresh database is at the newest schema version with the seeded system agent and six policy rows', () => {
   const s = setup();
   try {
-    assert.equal(s.db.schemaVersion(), 1);
+    assert.equal(s.db.schemaVersion(), 2);
     const agent = s.db.raw.prepare('SELECT id, name, kind, role FROM agents').all().map((r) => ({ ...r }));
     assert.deepEqual(agent, [{ id: 'agt_system', name: 'system', kind: 'system', role: 'admin' }]);
     const policy = Object.fromEntries((s.db.raw.prepare('SELECT id, value FROM policy').all() as { id: string; value: string }[]).map((r) => [r.id, JSON.parse(r.value)]));
@@ -58,7 +58,7 @@ test('fresh database is at schema version 1 with the seeded system agent and six
     });
     // each migration step is one chained system.migrate op, and the seed rows are captured as changes
     const ops = s.db.raw.prepare('SELECT command, agent_id, interface, change_count, args FROM audit_op ORDER BY seq').all() as { command: string; agent_id: string; interface: string; change_count: number; args: string }[];
-    assert.deepEqual(ops.map((o) => [o.command, o.agent_id, o.interface, o.change_count]), [['system.migrate', 'agt_system', 'system', 0], ['system.migrate', 'agt_system', 'system', 7]]);
+    assert.deepEqual(ops.map((o) => [o.command, o.agent_id, o.interface, o.change_count]), [['system.migrate', 'agt_system', 'system', 0], ['system.migrate', 'agt_system', 'system', 7], ['system.migrate', 'agt_system', 'system', 0]]);
     assert.deepEqual(JSON.parse(ops[1]!.args), { kind: 'data', name: 'initial', step: 1, version: 1 });
   } finally { s.done(); }
 });
@@ -67,7 +67,7 @@ test('every audited table has insert, update and delete triggers covering all it
   const s = setup();
   try {
     const tables = auditedTables(s.db.raw);
-    assert.deepEqual(tables, ['activities', 'agents', 'companies', 'deals', 'email_accounts', 'emails', 'people', 'policy', 'suppressions', 'tasks']);
+    assert.deepEqual(tables, ['activities', 'agents', 'companies', 'deals', 'email_accounts', 'emails', 'people', 'policy', 'suppressions', 'tasks', 'tiers']);
     for (const table of tables) {
       const columns = (s.db.raw.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((c) => c.name);
       for (const suffix of ['ins', 'upd', 'del']) {
@@ -92,6 +92,10 @@ test('I5: a raw second connection cannot write', () => {
   const other = rawConnection(s.rt);
   try {
     assert.throws(() => other.exec('DELETE FROM people'), /no such function/);
+    // the tiers table and the tier column of a person are written only inside an operation too
+    for (const sql of ["INSERT INTO tiers(id,name,cadence_days,created_at,updated_at) VALUES('tier_x','x',1,'t','t')", "UPDATE tiers SET cadence_days = 2", 'DELETE FROM tiers', "UPDATE people SET tier_id = 'tier_x'", 'UPDATE people SET tier_id = NULL']) {
+      assert.throws(() => other.exec(sql), /no such function/, sql);
+    }
   } finally { other.close(); s.done(); }
 });
 
@@ -201,18 +205,18 @@ test('migrating an existing database writes a backup copy first', () => {
   openDb(t.rt, { create: true }).close();
   assert.equal(existsSync(t.rt.paths.backupsDir), false, 'a fresh database needs no backup');
   try {
-    const v2: Migration = {
-      version: 2, name: 'add_note',
+    const v3: Migration = {
+      version: 3, name: 'add_note',
       steps: [
         { kind: 'schema', sql: 'ALTER TABLE companies ADD COLUMN note TEXT' },
         { kind: 'data', run: (db, now) => { db.prepare("UPDATE agents SET updated_at = ? WHERE id = 'agt_system'").run(now); } },
       ],
     };
-    const db = openDb(t.rt, { migrations: [...MIGRATIONS, v2] });
-    assert.equal(db.schemaVersion(), 2);
+    const db = openDb(t.rt, { migrations: [...MIGRATIONS, v3] });
+    assert.equal(db.schemaVersion(), 3);
     const backups = readdirSync(t.rt.paths.backupsDir);
     assert.equal(backups.length, 1);
-    assert.match(backups[0]!, /^crm-v1-.*\.db$/);
+    assert.match(backups[0]!, /^crm-v2-.*\.db$/);
     assert.equal(statSync(t.rt.paths.backupsDir).mode & 0o777, 0o700);
     // generated triggers picked up the new column
     const trig = db.raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'acrm_audit_companies_ins'").get() as { sql: string };
@@ -226,12 +230,12 @@ test('a failed migration rolls back completely and leaves the version unchanged'
   try {
     openDb(t.rt, { create: true }).close();
     const bad: Migration = {
-      version: 2, name: 'bad',
+      version: 3, name: 'bad',
       steps: [{ kind: 'schema', sql: 'CREATE TABLE extra (id TEXT PRIMARY KEY)' }, { kind: 'data', run: () => { throw new Error('boom'); } }],
     };
     assert.throws(() => openDb(t.rt, { migrations: [...MIGRATIONS, bad] }), /boom/);
     const db = openDb(t.rt);
-    assert.equal(db.schemaVersion(), 1);
+    assert.equal(db.schemaVersion(), 2);
     assert.equal(db.raw.prepare("SELECT 1 FROM sqlite_master WHERE name = 'extra'").get(), undefined);
     db.close();
   } finally { t.dispose(); }
@@ -266,16 +270,16 @@ test('a schema step can drop a column of an audited table after a data step clea
   const t = tempRuntime();
   try {
     openDb(t.rt, { create: true }).close();
-    const v2: Migration = { version: 2, name: 'add_note', steps: [{ kind: 'schema', sql: 'ALTER TABLE companies ADD COLUMN note TEXT' }] };
-    const v3: Migration = {
-      version: 3, name: 'drop_note',
+    const v3: Migration = { version: 3, name: 'add_note', steps: [{ kind: 'schema', sql: 'ALTER TABLE companies ADD COLUMN note TEXT' }] };
+    const v4: Migration = {
+      version: 4, name: 'drop_note',
       steps: [
         { kind: 'data', run: (db) => { db.exec('UPDATE companies SET note = NULL'); } },
         { kind: 'schema', sql: 'ALTER TABLE companies DROP COLUMN note' },
       ],
     };
-    const db = openDb(t.rt, { migrations: [...MIGRATIONS, v2, v3] });
-    assert.equal(db.schemaVersion(), 3);
+    const db = openDb(t.rt, { migrations: [...MIGRATIONS, v3, v4] });
+    assert.equal(db.schemaVersion(), 4);
     const trig = db.raw.prepare("SELECT sql FROM sqlite_master WHERE name = 'acrm_audit_companies_upd'").get() as { sql: string };
     assert.ok(!trig.sql.includes("'note'"));
     assert.equal(db.raw.prepare("SELECT 1 FROM sqlite_master WHERE name = 'acrm_audit_op_upd'").get() !== undefined, true, 'append-only guards are back');
@@ -299,13 +303,13 @@ test('a schema step containing a row-changing statement is rejected and the data
     openDb(t.rt, { create: true }).close();
     for (const sql of ["ALTER TABLE companies ADD COLUMN note TEXT; UPDATE companies SET name = 'x'", "-- c\n  delete from companies", 'REPLACE INTO policy(id,value,created_at,updated_at) VALUES(1,2,3,4)']) {
       t.clock.advance(1000); // each attempt writes its own backup file
-      const bad: Migration = { version: 2, name: 'bad', steps: [{ kind: 'schema', sql }] };
+      const bad: Migration = { version: 3, name: 'bad', steps: [{ kind: 'schema', sql }] };
       assert.throws(() => openDb(t.rt, { migrations: [...MIGRATIONS, bad] }), (e: unknown) => e instanceof AcrmError && e.code === 'internal' && /data step/.test(e.hint));
     }
     const db = openDb(t.rt);
-    assert.equal(db.schemaVersion(), 1);
+    assert.equal(db.schemaVersion(), 2);
     assert.equal((db.raw.prepare("SELECT count(*) AS n FROM pragma_table_info('companies') WHERE name = 'note'").get() as { n: number }).n, 0);
-    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM audit_op').get() as { n: number }).n, 2);
+    assert.equal((db.raw.prepare('SELECT count(*) AS n FROM audit_op').get() as { n: number }).n, 3);
     db.close();
   } finally { t.dispose(); }
 });
