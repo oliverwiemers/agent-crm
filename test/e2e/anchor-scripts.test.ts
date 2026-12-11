@@ -234,6 +234,8 @@ const TAMPER: [string, (fx: Fx, other: string, id: string, lines: string[]) => v
   ['adds another file', (fx, o) => commitIn(fx, o, { 'notes.txt': 'hello\n' })],
   ['adds a file under anchors with another name', (fx, o) => commitIn(fx, o, { 'anchors/readme.log': `${GOOD_LINE}\n` })],
   ['adds a file under a sub-folder of anchors', (fx, o) => commitIn(fx, o, { 'anchors/x/0123456789abcdef.log': `${GOOD_LINE}\n` })],
+  ['adds a file whose name ends in a space', (fx, o, id, l) => commitIn(fx, o, { [`anchors/${id}.log `]: `${GOOD_LINE}\n` })],
+  ['adds a file in a folder whose name starts with a space', (fx, o, id) => commitIn(fx, o, { [` anchors/${id}.log`]: `${GOOD_LINE}\n` })],
   ['adds a file of another database with a bad line', (fx, o) => commitIn(fx, o, { 'anchors/0123456789abcdef.log': 'nonsense\n' })],
 ];
 
@@ -313,6 +315,8 @@ test('a database that no longer matches the published file is an alarm', (t) => 
   const v = verifyRemote(fx);
   assert.equal(v.code, 1, v.out);
   assert.match(v.out, /^ALARM: /);
+  // The line names the command that reproduces the check, with the paths quoted and the clone left as a placeholder.
+  assert.ok(v.out.includes(`"${LAUNCHER}" audit verify --check-file "<clone>/anchors/${head(fx).db_id}.log" --as ${AGENT}`), v.out);
 });
 
 test('another database is an alarm', (t) => {
@@ -371,6 +375,64 @@ test('a push that fails is RETRY, the commit stays, and the next run pushes it',
   assert.equal(remoteCount(fx), 2);
 });
 
+test('a state from another repository is an alarm that names the state file, and removing it starts again', (t) => {
+  const fx = makeFixture(t);
+  assert.equal(publish(fx).code, 0);
+  const remote2 = join(fx.root, 'second remote.git');
+  const clone2 = join(fx.root, 'second clone');
+  git(fx, fx.root, ['init', '--bare', '-q', '-b', 'main', remote2]);
+  git(fx, fx.root, ['clone', '-q', remote2, clone2]);
+  git(fx, clone2, ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+  addPerson(fx, 'Ann');
+  const r = runScript(fx, PUBLISH, [clone2]);
+  assert.equal(r.code, 1, r.out);
+  assert.match(r.out, /^ALARM: .*anchor-publish\.state/);
+  assert.equal(git(fx, fx.root, ['--git-dir', remote2, 'rev-list', '--all', '--count']), '0');
+  rmSync(statePath(fx));
+  const h = head(fx);
+  assert.deepEqual(runScript(fx, PUBLISH, [clone2]), { code: 0, out: `OK: published seq ${h.seq}` });
+});
+
+test('an anchors path that is a file in the clone is ERROR with one line', (t) => {
+  const fx = makeFixture(t);
+  commitIn(fx, otherClone(fx), { anchors: 'not a folder\n' });
+  const r = publish(fx);
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /^ERROR: /);
+  assert.equal(remoteCount(fx), 1);
+});
+
+test('a command that fails where the script did not expect it still ends in one ERROR line, never exit 1', (t) => {
+  const fx = makeFixture(t);
+  mkdirSync(join(fx.clone, 'anchors'), { mode: 0o500 }); // the new file cannot be made there
+  const r = publish(fx);
+  assert.equal(r.code, 2, r.out);
+  assert.match(r.out, /^ERROR: /);
+  assert.equal(remoteTip(fx), '');
+});
+
+test('a directory argument that starts with a dash is a directory, not an option', (t) => {
+  const fx = makeFixture(t);
+  git(fx, fx.root, ['clone', '-q', '--', fx.remote, '-clone']);
+  git(fx, join(fx.root, '-clone'), ['symbolic-ref', 'HEAD', 'refs/heads/main']);
+  const h = head(fx);
+  assert.deepEqual(runScript(fx, PUBLISH, ['-clone']), { code: 0, out: `OK: published seq ${h.seq}` });
+});
+
+test('a first publish whose push fails against an empty remote is pushed by the next run', (t) => {
+  const fx = makeFixture(t);
+  const hook = join(fx.remote, 'hooks', 'pre-receive');
+  writeFileSync(hook, '#!/bin/sh\nexit 1\n', { mode: 0o755 });
+  const p = publish(fx);
+  assert.equal(p.code, 3, p.out);
+  assert.equal(remoteTip(fx), '');
+  rmSync(hook);
+  const h = head(fx);
+  assert.deepEqual(publish(fx), { code: 0, out: 'OK: nothing new' });
+  assert.equal(remoteFile(fx, h.db_id), `${h.seq}:${h.hash}`);
+  assert.equal(remoteCount(fx), 1);
+});
+
 test('a lost state file: the next run says OK and writes it again', (t) => {
   const fx = makeFixture(t);
   assert.equal(publish(fx).code, 0);
@@ -411,6 +473,8 @@ test('usage and setup problems are ERROR, exit 2', (t) => {
   expectError(publish(fx, { env: { ACRM_AGENT: undefined } }));
   expectError(runScript(fx, VERIFY, [fx.remote], { env: { ACRM_AGENT: undefined } }));
   expectError(publish(fx, { env: { ACRM_AGENT: 'nobody' } }));
+  expectError(publish(fx, { env: { ACRM_AGENT: 'a\nb' } }));
+  expectError(runScript(fx, VERIFY, [fx.remote], { env: { ACRM_AGENT: 'a b' } }));
   expectError(publish(fx, { env: { ACRM_BIN: join(fx.root, 'no launcher') } }));
   expectError(runScript(fx, VERIFY, [fx.remote], { env: { ACRM_BIN: join(fx.root, 'no launcher') } }));
   // A wrong agent name is not tampering.

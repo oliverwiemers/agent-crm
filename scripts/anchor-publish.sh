@@ -10,16 +10,26 @@
 # It only ever talks to origin, with fetch and a push that never forces.
 set -eu
 
-say() { printf '%s\n' "$1"; }
+# The preamble below (output helpers, exit trap, ACRM_* handling) is the same in
+# anchor-verify.sh on purpose: each script must run on its own.
+printed=''
+say() { printed=1; printf '%s\n' "$1"; }
 alarm() { say "ALARM: $1"; exit 1; }
 fail() { say "ERROR: $1"; exit 2; }
 retry() { say "RETRY: $1"; exit 3; }
 
 scratch=''
 statetmp=''
+code=''
 cleanup() {
+  # Every run prints exactly one line. A command that failed where we did not expect it ends here.
+  if [ -z "$printed" ]; then
+    printf '%s\n' 'ERROR: the script stopped before it finished'
+    code=2
+  fi
   if [ -n "$statetmp" ]; then rm -f "$statetmp"; fi
   if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+  if [ -n "$code" ]; then exit "$code"; fi
 }
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
@@ -31,6 +41,9 @@ export GIT_TERMINAL_PROMPT
 dir=$1
 [ -n "${ACRM_AGENT:-}" ] || fail 'set ACRM_AGENT to the agent name that acrm should run as'
 agent=$ACRM_AGENT
+case "$agent" in
+  *[!A-Za-z0-9._-]*) fail 'ACRM_AGENT may hold only letters, digits, dots, underscores and dashes' ;;
+esac
 
 if [ -n "${ACRM_BIN:-}" ]; then
   acrm=$ACRM_BIN
@@ -51,7 +64,7 @@ fi
 state=$home/anchor-publish.state
 
 [ -d "$dir" ] || fail 'the argument is not a directory'
-cd "$dir" || fail 'cannot enter the directory'
+cd -- "$dir" || fail 'cannot enter the directory'
 top=$(git rev-parse --show-toplevel 2>/dev/null) || fail 'the directory is not a git checkout'
 here=$(pwd -P)
 [ "$top" = "$here" ] || fail 'the directory is not the top of a git checkout'
@@ -106,7 +119,13 @@ scan() {
   tab=$(printf '\t')
   while IFS= read -r commit; do
     git diff-tree -r --raw --no-renames --no-abbrev --no-commit-id --root "$commit" >"$scratch/changes" 2>/dev/null || { bad='a commit could not be read'; return 0; }
-    while IFS=" $tab" read -r mode_old mode_new sha_old sha_new status path; do
+    while IFS= read -r change; do
+      # Split at the tab by hand: `read` would trim spaces at either end of the path, and git does not quote spaces.
+      meta=${change%%"$tab"*}
+      path=${change#*"$tab"}
+      IFS=' ' read -r mode_old mode_new sha_old sha_new status <<EOF
+$meta
+EOF
       if ! printf '%s\n' "$path" | grep -Eq '^anchors/[0-9a-f]{16}\.log$'; then bad='a commit touches a file that is not an anchors file'; return 0; fi
       mode_old=${mode_old#:}
       if [ "$mode_new" != 100644 ]; then bad='a commit makes an anchors file something other than a plain file'; return 0; fi
@@ -123,6 +142,7 @@ scan() {
       esac
       git cat-file blob "$sha_new" >"$scratch/new" 2>/dev/null || { bad='a file could not be read'; return 0; }
       if [ "$n_old" -gt 0 ]; then
+        # head -c is not POSIX but macOS, GNU and busybox have it; Apple's cmp -n misreads files of different length.
         head -c "$n_old" "$scratch/new" >"$scratch/prefix" 2>/dev/null || { bad='a file could not be read'; return 0; }
         cmp -s "$scratch/old" "$scratch/prefix" || { bad='a commit changes a line that was already there'; return 0; }
       fi
@@ -138,6 +158,7 @@ scan() {
 
 if [ -n "$state_id" ]; then
   [ "$state_id" = "$db_id" ] || alarm 'this home is another database than the one published before'
+  git cat-file -e "$state_tip^{commit}" >/dev/null 2>&1 || alarm "the last published commit is not in this clone: either the history was replaced, or this is another repository; for another repository remove anchor-publish.state in the acrm home and run again"
   [ -n "$remote_tip" ] || alarm "origin/$branch is gone or empty, but commits were published before"
   git merge-base --is-ancestor "$state_tip" "$remote_tip" >/dev/null 2>&1 || alarm "the commit seen last time is no longer in origin/$branch (history was rewritten)"
   scan "$state_tip..$remote_tip"
@@ -162,15 +183,19 @@ elif [ -z "$remote_tip" ] && [ -n "$local_tip" ]; then
   git push -q origin "HEAD:refs/heads/$branch" >/dev/null 2>&1 || retry 'could not push the commits waiting in the clone; run again later'
 fi
 
+if [ -e anchors ] || [ -L anchors ]; then
+  [ -d anchors ] && [ ! -L anchors ] || fail 'anchors in the clone is not a folder; this is not an anchors repository'
+fi
+
 # 5. Verify the database, and the published file when there is one.
 vfile=$here/$file
 if [ -e "$vfile" ] || [ -L "$vfile" ]; then
   [ -f "$vfile" ] && [ ! -L "$vfile" ] || alarm 'the anchors file for this database is not a plain file'
   verify_out=$("$acrm" audit verify --check-file "$vfile" --as "$agent" 2>/dev/null || true)
-  rerun="$acrm audit verify --check-file $vfile --as $agent"
+  rerun="\"$acrm\" audit verify --check-file \"$vfile\" --as $agent"
 else
   verify_out=$("$acrm" audit verify --as "$agent" 2>/dev/null || true)
-  rerun="$acrm audit verify --as $agent"
+  rerun="\"$acrm\" audit verify --as $agent"
 fi
 case "$verify_out" in
   '{"ok":true,"data":{"ok":true,'*) ;;
@@ -187,7 +212,7 @@ write_state() {
 }
 
 # A state that is missing while the remote already holds this database's file also counts as started again.
-if [ -z "$state_id" ] && [ -z "$restarted" ] && [ -f "$file" ]; then
+if [ -z "$state_id" ] && [ -z "$restarted" ] && [ -n "$remote_tip" ] && git cat-file -e "$remote_tip:$file" >/dev/null 2>&1; then
   restarted=' (the state file was lost and is started again)'
 fi
 
@@ -203,8 +228,8 @@ fi
 
 # 7. Append, commit only that file, push.
 if [ -f "$file" ]; then existed=1; else existed=''; fi
-mkdir -p anchors
-printf '%s:%s\n' "$seq" "$hash" >>"$file"
+mkdir -p anchors 2>/dev/null || fail 'cannot make the anchors folder in the clone'
+{ printf '%s:%s\n' "$seq" "$hash" >>"$file"; } 2>/dev/null || fail 'cannot write the anchors file in the clone'
 undo() {
   if [ -n "$existed" ]; then
     git checkout -q HEAD -- "$file" >/dev/null 2>&1 || true
@@ -216,7 +241,7 @@ undo() {
 }
 if ! git add -- "$file" >/dev/null 2>&1 || ! git commit -q -m "anchor $db_id seq $seq" -- "$file" >/dev/null 2>&1; then
   undo
-  fail 'git could not commit: set the git identity in that clone (git config user.name and user.email there)'
+  fail 'git could not commit in that clone; check its identity (user.name, user.email), its hooks and its signing'
 fi
 git push -q origin "HEAD:refs/heads/$branch" >/dev/null 2>&1 || retry 'the line is committed in the clone but could not be pushed; run again later'
 

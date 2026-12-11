@@ -10,14 +10,24 @@
 # RETRY whatever the cause: the script cannot tell a typo from an outage.
 set -eu
 
-say() { printf '%s\n' "$1"; }
+# The preamble below (output helpers, exit trap, ACRM_* handling) is the same in
+# anchor-publish.sh on purpose: each script must run on its own.
+printed=''
+say() { printed=1; printf '%s\n' "$1"; }
 alarm() { say "ALARM: $1"; exit 1; }
 fail() { say "ERROR: $1"; exit 2; }
 retry() { say "RETRY: $1"; exit 3; }
 
 scratch=''
+code=''
 cleanup() {
+  # Every run prints exactly one line. A command that failed where we did not expect it ends here.
+  if [ -z "$printed" ]; then
+    printf '%s\n' 'ERROR: the script stopped before it finished'
+    code=2
+  fi
   if [ -n "$scratch" ]; then rm -rf "$scratch"; fi
+  if [ -n "$code" ]; then exit "$code"; fi
 }
 trap cleanup EXIT
 trap 'exit 2' HUP INT TERM
@@ -29,6 +39,9 @@ export GIT_TERMINAL_PROMPT
 source=$1
 [ -n "${ACRM_AGENT:-}" ] || fail 'set ACRM_AGENT to the agent name that acrm should run as'
 agent=$ACRM_AGENT
+case "$agent" in
+  *[!A-Za-z0-9._-]*) fail 'ACRM_AGENT may hold only letters, digits, dots, underscores and dashes' ;;
+esac
 
 if [ -n "${ACRM_BIN:-}" ]; then
   acrm=$ACRM_BIN
@@ -55,8 +68,8 @@ if [ -L "$file" ]; then alarm 'the anchors file for this database is a link, not
 verify_out=$("$acrm" audit verify --check-file "$file" --as "$agent" 2>/dev/null || true)
 case "$verify_out" in
   '{"ok":true,"data":{"ok":true,'*) ;;
-  '{"ok":true,"data":{"ok":false,'*) alarm "audit verify did not pass; run $acrm audit verify --as $agent for the details, and compare with a fresh clone's anchors/$db_id.log" ;;
-  *) fail "audit verify gave no usable answer; run $acrm audit verify --as $agent to see why" ;;
+  '{"ok":true,"data":{"ok":false,'*) alarm "audit verify did not pass; to see why, clone the repository and run \"$acrm\" audit verify --check-file \"<clone>/anchors/$db_id.log\" --as $agent" ;;
+  *) fail "audit verify gave no usable answer; run \"$acrm\" audit verify --as $agent to see why" ;;
 esac
 
 count=$(sed -n '$=' "$file")
