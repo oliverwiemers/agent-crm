@@ -212,7 +212,7 @@ To restore:
 3. Copy the backup file into it with the name `crm.db`.
 4. Make sure the file is mode 0600 and the directory mode 0700.
 5. Make the agents use it. Either set `ACRM_HOME` to the new directory for every agent and every MCP server entry, or move the old `~/.agent-crm` aside (rename it, do not delete it yet) and move the new directory to `~/.agent-crm`.
-6. Run `acrm doctor`, then `acrm audit verify --as <name>`, with `ACRM_HOME` still pointing at the new directory (or after the move). Every `doctor` check other than `anchor` must pass, and in the answer of `audit verify` the chain must be good (`chain_ok` is `true` and `problems` is empty). If the policy `audit.anchor_path` is set, the `anchor` check and the `anchor_file` part of the answer can fail here, even on a good copy. Step 7 deals with that.
+6. Run `acrm doctor`, then `acrm audit verify --as <name>`, with `ACRM_HOME` still pointing at the new directory (or after the move). Every `doctor` check other than `anchor` must pass, and in the answer of `audit verify` the chain and the replay must be good (`chain_ok` is `true`, `problems` is empty and `replay.ok` is `true`). If the policy `audit.anchor_path` is set, the `anchor` check and the `anchor_file` part of the answer can fail here, even on a good copy. Step 7 deals with that.
 7. If the policy `audit.anchor_path` is set, set it to a new file, then run `acrm audit verify --as <name>` again to start that file. Keep the old file: it describes the old log.
 
    ```
