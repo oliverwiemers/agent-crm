@@ -37,7 +37,9 @@ export function backupsCheck(rt: Runtime): Check {
       const at = statSync(join(rt.paths.backupsDir, e.name)).mtimeMs;
       if (newest === null || at > newest.at) newest = { name: e.name, at };
     }
-  } catch { /* no backups directory yet */ }
+  } catch (e) {
+    if ((e as { code?: string }).code !== 'ENOENT') return fail('backups', 'warn', `the backups directory ${rt.paths.backupsDir} could not be read (${reason(e)})`, `chmod 700 ${shellWord(rt.paths.backupsDir)}`);
+  }
   if (newest === null) return pass('backups', 'warn', `no backup yet; make one with ${cmd(rt, 'backup --as <your-name>')}`);
   const hours = Math.max(0, Math.floor((Date.parse(rt.deps.clock.now()) - newest.at) / 3_600_000));
   const age = hours < 48 ? `${hours} ${hours === 1 ? 'hour' : 'hours'}` : `${Math.floor(hours / 24)} days`;

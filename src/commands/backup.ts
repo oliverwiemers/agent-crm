@@ -1,5 +1,5 @@
 // `backup`: a consistent copy of the database, made with SQLite's own backup API and read back before it is called good.
-import { closeSync, openSync, rmSync, statSync } from 'node:fs';
+import { closeSync, existsSync, openSync, rmSync, statSync } from 'node:fs';
 import { dirname } from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { backup, DatabaseSync } from 'node:sqlite';
@@ -16,6 +16,7 @@ interface Facts { user_version: number; head: Head | null; counts: Record<string
 type BackupEffect = { kind: 'done'; bytes: number; facts: Facts } | { kind: 'failed'; message: string };
 
 const codeOf = (e: unknown): string => (e as { code?: string }).code ?? (e instanceof Error ? cutText(e.message, 200) : String(e));
+const SIBLINGS = ['-journal', '-wal', '-shm'] as const;
 const sameHead = (a: Head | null, b: Head | null): boolean => a?.seq === b?.seq && a?.hash === b?.hash;
 
 function factsOf(db: DatabaseSync): Facts {
@@ -32,16 +33,27 @@ function factsOf(db: DatabaseSync): Facts {
  * Never throws: a failure removes the partial file and comes back as a value for `end`.
  */
 async function copyDatabase(rt: Runtime, path: string): Promise<BackupEffect> {
-  let created = false;
+  const made: string[] = [];
   let source: DatabaseSync | null = null;
   try {
-    closeSync(openSync(path, 'wx', 0o600));
-    created = true;
+    try {
+      closeSync(openSync(path, 'wx', 0o600));
+    } catch (e) {
+      if (codeOf(e) === 'EEXIST') return { kind: 'failed', message: `a file appeared at ${path} after the check; it was left as it is` };
+      throw e;
+    }
+    made.push(path);
+    // `begin` found no -journal, -wal or -shm next to the target; whatever exists now beyond these was made by this call or by someone else since.
+    const before = SIBLINGS.filter((x) => existsSync(path + x));
     source = new DatabaseSync(rt.paths.dbPath, { readOnly: true });
     source.exec('PRAGMA busy_timeout = 5000');
     source.exec('BEGIN');
-    const before = factsOf(source);
-    await backup(source, path);
+    const pinned = factsOf(source);
+    try {
+      await backup(source, path);
+    } finally {
+      for (const x of SIBLINGS) if (!before.includes(x)) made.push(path + x);
+    }
     source.exec('COMMIT');
     source.close();
     source = null;
@@ -49,8 +61,10 @@ async function copyDatabase(rt: Runtime, path: string): Promise<BackupEffect> {
     const copy = new DatabaseSync(`${pathToFileURL(path).href}?immutable=1`, { readOnly: true });
     try {
       const facts = factsOf(copy);
-      if (facts.user_version !== before.user_version) throw new Error(`the copy is at schema version ${facts.user_version}, the database at ${before.user_version}`);
-      if (!sameHead(facts.head, before.head)) throw new Error('the copy ends at a different audit entry than the database did when the copy began');
+      if (facts.user_version !== pinned.user_version) throw new Error(`the copy is at schema version ${facts.user_version}, the database at ${pinned.user_version}`);
+      if (!sameHead(facts.head, pinned.head)) throw new Error('the copy ends at a different audit entry than the database did when the copy began');
+      const different = Object.keys(pinned.counts).filter((t) => facts.counts[t] !== pinned.counts[t]);
+      if (different.length > 0) throw new Error(`the copy has a different number of rows in ${different.join(', ')}`);
       const chain = verifyChain(copy);
       if (!chain.ok) throw new Error(`the copy fails the audit check: ${chain.problems[0]?.detail ?? 'unknown problem'}`);
       return { kind: 'done', bytes: statSync(path).size, facts };
@@ -59,8 +73,11 @@ async function copyDatabase(rt: Runtime, path: string): Promise<BackupEffect> {
     }
   } catch (e) {
     try { source?.close(); } catch { /* already closed */ }
-    if (created) for (const suffix of ['', '-journal', '-wal', '-shm']) rmSync(path + suffix, { force: true });
-    return { kind: 'failed', message: codeOf(e) };
+    // Only what this call made is removed. A removal that fails is named, so the person can do it.
+    const stuck: string[] = [];
+    for (const file of made) { try { rmSync(file, { force: true }); } catch { stuck.push(file); } }
+    const left = stuck.length > 0 ? `; it could not be removed, delete ${stuck.join(' and ')} yourself` : '';
+    return { kind: 'failed', message: `${codeOf(e)}${left}` };
   }
 }
 
@@ -74,7 +91,12 @@ const backupCommand: CommandDef = {
   },
   examples: ['acrm backup --as me', 'acrm backup --out /Volumes/disk/crm.db --as me'],
   stages: {
-    begin: (ctx, args: { out?: string }) => ({ path: newFileTarget(ctx.rt, args.out, { dir: ctx.rt.paths.backupsDir, name: `backup-${fileStamp(ctx.now)}.db` }) }),
+    begin(ctx, args: { out?: string }) {
+      const path = newFileTarget(ctx.rt, args.out, { dir: ctx.rt.paths.backupsDir, name: `backup-${fileStamp(ctx.now)}.db` });
+      const other = SIBLINGS.map((x) => path + x).find((p) => existsSync(p));
+      if (other !== undefined) throw new AcrmError('conflict', `${other} already exists next to the target`, 'choose another file name for --out, or leave out --out');
+      return { path };
+    },
     effect: (rt, begun: { path: string }) => copyDatabase(rt, begun.path),
     end(_ctx, begun: { path: string }, effect: BackupEffect): ReturnType<NonNullable<CommandDef['stages']>['end']> {
       if (effect.kind === 'failed') {

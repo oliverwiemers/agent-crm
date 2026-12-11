@@ -118,7 +118,7 @@ Deleting a record removes it from the tables but keeps its before image in the l
 
 The copy goes to `~/.agent-crm/backups/` unless you give `--out` with an absolute path. `--out` must be in a directory that exists, must not be inside the acrm program directory or directly in `~/.agent-crm`, and must name a file that does not exist yet. `export --out` follows the same rule. A directory that is a symlink is judged by where it leads. A refused path creates nothing.
 
-Before it answers, `backup` opens the copy and checks it: the schema version, the audit chain, the newest log entry and the number of rows in every table. If a check fails, the file is removed and the answer is an error. The answer holds the path, the size, `user_version`, `head` (the `seq` and `hash` of the newest log entry in the copy) and `counts`. A backup adds two entries to the log, one when it starts and one when it ends; the copy ends at the first.
+Before it answers, `backup` opens the copy and checks it: the schema version, the audit chain, the newest log entry and the number of rows in every table, each compared with the database as it was at the moment of the copy. If a check fails, the file is removed and the answer is an error. The answer holds the path, the size, `user_version`, `head` (the `seq` and `hash` of the newest log entry in the copy) and `counts`. A backup adds two entries to the log, one when it starts and one when it ends. The copy holds everything up to the moment of the copy, including what other commands wrote after the first entry, and never the second entry.
 
 What it copies is the database only. Sign-in tokens live in `~/.agent-crm/secrets/` and are not in it, so after a restore the email accounts need connecting again. The file holds every contact and email body, so it is mode 0600 like the database: keep it as carefully, and do not leave it on a disk or in a folder that others can read. `acrm doctor` shows the newest file in `backups/` and how old it is. The migration code also writes its own copies there before it changes the database layout.
 
@@ -127,9 +127,16 @@ To restore:
 1. Stop every agent that uses the CRM.
 2. Make a new directory, for example `~/.agent-crm-restored`, with mode 0700.
 3. Copy the backup file into it with the name `crm.db`.
-4. Point `ACRM_HOME` at that directory.
-5. Run `acrm doctor`, then `acrm audit verify --as <name>`.
-6. Start a new anchor with `acrm audit head --as <name>`, and write it down as described in "The audit log".
+4. Make sure the file is mode 0600 and the directory mode 0700.
+5. Make the agents use it. Either set `ACRM_HOME` to the new directory for every agent and every MCP server entry, or move the old `~/.agent-crm` aside (rename it, do not delete it yet) and move the new directory to `~/.agent-crm`.
+6. Run `acrm doctor`, then `acrm audit verify --as <name>`, with `ACRM_HOME` still pointing at the new directory (or after the move).
+7. Start a new anchor with `acrm audit head --as <name>`, and write it down as described in "The audit log".
+
+The new directory holds only `crm.db`. The rest of the old home is not in it:
+
+- `secrets/` holds the sign-in tokens. Connect the email accounts again, or, if you trust the old directory, copy `secrets/` over (mode 0700, files 0600).
+- `backups/` and `exports/` are your old files. Copy them across if you want to keep them there; `acrm doctor` shows the newest backup it finds.
+- `app/`, the acrm program itself, is there when you installed it inside the home. Clone it again into the new home, or keep it where it is and run it from there.
 
 A restored file keeps its history. An anchor you took before the backup still matches. An anchor you took after the backup reports a log cut short (`anchor.ok` is `false`), which is the truth: the log lost what happened after the backup.
 

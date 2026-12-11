@@ -1,7 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
-import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, lstatSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { buildRegistry } from '../src/commands/index.ts';
@@ -448,7 +448,7 @@ test('export writes 0600 JSONL with every table and no secret values', async (t)
 test('export: an existing file is a conflict and is left alone; a relative path is refused; an explicit path is used', async (t) => {
   const env = makeEnv();
   t.after(env.dispose);
-  const dir = mkdtempSync(join(tmpdir(), 'acrm-export-'));
+  const dir = realpathSync(mkdtempSync(join(tmpdir(), 'acrm-export-')));
   t.after(() => rmSync(dir, { recursive: true, force: true }));
   const target = join(dir, 'mine.jsonl');
   writeFileSync(target, 'precious');

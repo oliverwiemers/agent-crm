@@ -1,11 +1,11 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
-import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
+import { chmodSync, copyFileSync, existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, utimesSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { basename, dirname, join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { verifyChain } from '../src/core/audit.ts';
-import { makeEnv } from './helpers.ts';
+import { makeEnv, rawConnection } from './helpers.ts';
 import type { TestEnv } from './helpers.ts';
 
 const code = (answer: unknown): string => (answer as { error: { code: string } }).error.code;
@@ -14,7 +14,7 @@ const hint = (answer: unknown): string => (answer as { error: { hint: string } }
 function tmp(t: { after(fn: () => void): void }): string {
   const dir = mkdtempSync(join(tmpdir(), 'acrm-backup-'));
   t.after(() => { chmodSync(dir, 0o700); rmSync(dir, { recursive: true, force: true }); });
-  return dir;
+  return realpathSync(dir);
 }
 
 function headOf(path: string): { seq: number; hash: string } {
@@ -46,7 +46,7 @@ test('backup round trip: the file holds the database as of the copy, and its num
   assert.equal(result.counts.people, people);
   assert.equal(people, 3);
   assert.deepEqual(result.head, headOf(out));
-  // The copy ends at the begin operation; the end operation came after it, so the live log is longer.
+  // The copy never holds the backup's own second log entry, so the live log is longer.
   const verified = await env.ok('audit verify', { anchor_seq: result.head.seq, anchor_hash: result.head.hash });
   assert.equal(verified.ok, true);
   const copy = new DatabaseSync(out, { readOnly: true });
@@ -84,6 +84,8 @@ for (const command of ['backup', 'export']) {
     const inClone = join(env.rt.paths.appDir, `acrm-test-${command}.out`);
     const inHome = join(env.home, `${command}.out`);
     const missing = join(dir, 'nope', `${command}.out`);
+    // If the rule regresses these would be written into the repository: remove exactly these paths either way.
+    for (const p of [inClone, inHome, join(process.cwd(), `${command}.out`)]) t.after(() => rmSync(p, { force: true }));
     const cloneBefore = readdirSync(env.rt.paths.appDir).sort();
     const homeBefore = readdirSync(env.home).sort();
     for (const [label, out] of [['clone', inClone], ['home', inHome], ['relative', `${command}.out`], ['missing', missing]] as const) {
@@ -111,6 +113,7 @@ for (const command of ['backup', 'export']) {
     symlinkSync(env.home, toHome);
     const cloneBefore = readdirSync(join(env.rt.paths.appDir, 'docs')).sort();
     const homeBefore = readdirSync(env.home).sort();
+    for (const p of [join(env.rt.paths.appDir, 'docs', `${command}.out`), join(env.home, `${command}.out`)]) t.after(() => rmSync(p, { force: true }));
     assert.equal(code(await env.run(command, { out: join(toClone, `${command}.out`) })), 'validation');
     assert.equal(code(await env.run(command, { out: join(toHome, `${command}.out`) })), 'validation');
     assert.deepEqual(readdirSync(join(env.rt.paths.appDir, 'docs')).sort(), cloneBefore);
@@ -118,7 +121,7 @@ for (const command of ['backup', 'export']) {
   });
 }
 
-test('a failed copy removes the partial file and says what to check', async (t) => {
+test('an unwritable directory: nothing is created, and the error says what to check', async (t) => {
   if (process.getuid?.() === 0) { t.skip('root can write anywhere'); return; }
   const env = makeEnv();
   t.after(env.dispose);
@@ -133,6 +136,70 @@ test('a failed copy removes the partial file and says what to check', async (t) 
   chmodSync(locked, 0o700);
   assert.deepEqual(readdirSync(locked), []);
 });
+
+test('a copy that fails its read-back is removed with everything this call made next to it', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await withPeople(env);
+  // Break the chain: change an old entry with its protecting trigger taken out, then put the trigger back exactly as it was.
+  const raw = rawConnection(env.rt);
+  const trigger = raw.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger' AND name = 'acrm_audit_op_upd'").get() as { name: string; sql: string };
+  raw.exec(`DROP TRIGGER ${trigger.name}`);
+  raw.exec("UPDATE audit_op SET reason = 'edited' WHERE seq = 2");
+  raw.exec(trigger.sql);
+  raw.close();
+  const dir = tmp(t);
+  const answer = await env.run('backup', { out: join(dir, 'copy.db') });
+  assert.equal(code(answer), 'internal');
+  assert.match((answer as { error: { message: string } }).error.message, /audit check/);
+  assert.match(hint(answer), /acrm backup/);
+  assert.deepEqual(readdirSync(dir), []);
+});
+
+test('a leftover -wal, -journal or -shm next to the target is refused with conflict and left as it was', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = tmp(t);
+  for (const suffix of ['-wal', '-journal', '-shm']) {
+    const foreign = join(dir, `copy.db${suffix}`);
+    writeFileSync(foreign, 'not yours');
+    const answer = await env.run('backup', { out: join(dir, 'copy.db') });
+    assert.equal(code(answer), 'conflict', suffix);
+    assert.match(hint(answer), /another/, suffix);
+    assert.equal(readFileSync(foreign, 'utf8'), 'not yours');
+    assert.deepEqual(readdirSync(dir), [`copy.db${suffix}`]);
+    rmSync(foreign);
+  }
+});
+
+test('the path a command returns is the resolved one: a symlinked parent shows where the file really is', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const dir = tmp(t);
+  mkdirSync(join(dir, 'real'));
+  symlinkSync(join(dir, 'real'), join(dir, 'link'));
+  const result = await env.ok('backup', { out: join(dir, 'link', 'copy.db') });
+  assert.equal(result.path, join(dir, 'real', 'copy.db'));
+  assert.deepEqual(readdirSync(join(dir, 'real')), ['copy.db']);
+});
+
+for (const command of ['backup', 'export']) {
+  test(`${command}: a case variant of the home or the app clone is still refused on a case-insensitive filesystem`, async (t) => {
+    const env = makeEnv();
+    t.after(env.dispose);
+    const flip = (path: string): string => join(dirname(path), basename(path).toUpperCase());
+    const variants = [env.home, env.rt.paths.appDir].map(flip);
+    // Only a filesystem that answers to a changed-case name is a case-insensitive one.
+    if (!variants.every((v) => existsSync(v))) { t.skip('this filesystem is case-sensitive'); return; }
+    for (const v of variants) {
+      const target = join(v, `acrm-case-${command}.out`);
+      t.after(() => rmSync(target, { force: true }));
+      const answer = await env.run(command, { out: target });
+      assert.equal(code(answer), 'validation', v);
+      assert.equal(existsSync(join(realpathSync(v), `acrm-case-${command}.out`)), false, v);
+    }
+  });
+}
 
 test('writers running during the backup do not break it', async (t) => {
   const env = makeEnv();
@@ -205,4 +272,21 @@ test('doctor shows the newest backup and its age, and says how to make one when 
   assert.equal((await backups()).detail, 'newest backup: backup-recent.db, 3 days old');
   utimesSync(recent, ago(30 * 3_600_000), ago(30 * 3_600_000));
   assert.equal((await backups()).detail, 'newest backup: backup-recent.db, 30 hours old');
+});
+
+test('doctor says so when backups/ cannot be read, rather than "no backup yet"', async (t) => {
+  if (process.getuid?.() === 0) { t.skip('root can read anything'); return; }
+  const env = makeEnv();
+  const dir = join(env.home, 'backups');
+  mkdirSync(dir, { recursive: true });
+  chmodSync(dir, 0o000);
+  // Hooks run in the order they are registered: the directory must be readable again before the home is removed.
+  t.after(() => chmodSync(dir, 0o700));
+  t.after(env.dispose);
+  const res = await env.cli(['doctor']);
+  const check = (JSON.parse(res.stdout) as { data: { checks: { name: string; ok: boolean; level: string; detail: string; fix: string | null }[] } }).data.checks.find((c) => c.name === 'backups')!;
+  assert.equal(check.ok, false);
+  assert.equal(check.level, 'warn');
+  assert.match(check.detail, /could not be read/);
+  assert.match(check.fix!, /chmod 700 .*backups/);
 });
