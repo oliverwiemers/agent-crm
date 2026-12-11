@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
+import { MIGRATIONS } from './migrations.ts';
 
 export const UNAUDITED_TABLES: readonly string[] = ['audit_op', 'audit_change', 'access_log', 'search_index', 'idempotency', 'meta'];
 
@@ -101,16 +102,24 @@ export function dropGeneratedTriggers(db: DatabaseSync): void {
   for (const t of existing) db.exec(`DROP TRIGGER ${q(t.name)}`);
 }
 
-/**
- * Every trigger this version generates for the live schema: audit and search triggers and the append-only guards.
- * `regenerateTriggers` runs exactly this list, and `triggerProblems` compares the database with it.
- */
-export function expectedTriggers(db: DatabaseSync): { name: string; sql: string }[] {
+/** The tables this version's migrations create. Read at call time: migrations.ts imports this file. */
+function knownTables(): Set<string> {
+  const names = new Set<string>();
+  for (const m of MIGRATIONS) for (const step of m.steps) if (step.kind === 'schema') for (const hit of step.sql.matchAll(/CREATE\s+TABLE\s+"?(\w+)"?/gi)) names.add(hit[1]!);
+  return names;
+}
+
+/** Audited tables acrm cannot or should not generate triggers for: not created by a migration, or without the id column every audit trigger needs. */
+function foreignTables(db: DatabaseSync): string[] {
+  const known = knownTables();
+  return auditedTables(db).filter((t) => !known.has(t) || !columnsOf(db, t).includes('id'));
+}
+
+function generate(db: DatabaseSync, skip: string[]): Trigger[] {
   const triggers: Trigger[] = [];
   for (const table of auditedTables(db)) {
-    const columns = columnsOf(db, table);
-    if (!columns.includes('id')) throw new AcrmError('internal', `audited table ${table} has no id column`, 'every audited table needs a TEXT primary key named id');
-    triggers.push(...auditTriggerSql(table, columns));
+    if (skip.includes(table)) continue;
+    triggers.push(...auditTriggerSql(table, columnsOf(db, table)));
   }
   for (const [table, wanted] of Object.entries(SEARCHABLE)) {
     const columns = columnsOf(db, table);
@@ -122,14 +131,27 @@ export function expectedTriggers(db: DatabaseSync): { name: string; sql: string 
 }
 
 /**
- * Compares every trigger in the database with expectedTriggers. Returns sorted lines `missing: <name>`, `rewritten: <name>`
- * (same name, different text) and `extra: <name>` (a trigger acrm does not generate, whoever made it); [] when they are the same.
+ * Every trigger this version generates for the live schema: audit and search triggers and the append-only guards.
+ * `regenerateTriggers` runs exactly this list, and `triggerProblems` compares the database with it.
+ */
+export function expectedTriggers(db: DatabaseSync): { name: string; sql: string }[] {
+  for (const table of auditedTables(db)) {
+    if (!columnsOf(db, table).includes('id')) throw new AcrmError('internal', `audited table ${table} has no id column`, 'every audited table needs a TEXT primary key named id; fix the migration that creates it');
+  }
+  return generate(db, []);
+}
+
+/**
+ * Compares every trigger in the database with the triggers acrm generates. Returns sorted lines `missing: <name>`, `rewritten: <name>`
+ * (same name, different text), `extra: <name>` (a trigger acrm does not generate, whoever made it) and `unexpected table: <name>`
+ * (a table no migration of this version creates, or one without an id column); [] when they are the same. Never throws for the shape of the database.
  */
 export function triggerProblems(db: DatabaseSync): string[] {
   const stored = new Map((db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all() as { name: string; sql: string }[]).map((r) => [r.name, r.sql]));
-  const problems: string[] = [];
+  const foreign = foreignTables(db);
+  const problems = foreign.map((t) => `unexpected table: ${t}`);
   const wanted = new Set<string>();
-  for (const t of expectedTriggers(db)) {
+  for (const t of generate(db, foreign)) {
     wanted.add(t.name);
     const have = stored.get(t.name);
     if (have === undefined) problems.push(`missing: ${t.name}`);

@@ -1,6 +1,8 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { createHash } from 'node:crypto';
+import { existsSync, readdirSync } from 'node:fs';
+import { dirname } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildRegistry } from '../src/commands/index.ts';
 import { openDb } from '../src/core/db.ts';
@@ -200,14 +202,83 @@ test('doctor: a database older than the code is not compared', async (t) => {
   assert.equal(d.by.triggers!.detail, 'not compared: the next command migrates the database and regenerates the triggers');
 });
 
+const KEPT = ['audit_op', 'audit_change', 'idempotency', 'agents'] as const;
+const counts = (raw: DatabaseSync): number[] => KEPT.map((t) => count(raw, t));
+const files = (dir: string): string[] => (existsSync(dir) ? (readdirSync(dir, { recursive: true }) as string[]).filter((f) => !f.startsWith('crm.db')).sort() : []);
+
+test('a write with an idempotency key, a batch, the first stage of backup and a setup for a new agent are refused and leave every table and file as it was', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  await env.ok('person add', { name: 'Ada' });
+  const raw = rawConnection(env.rt);
+  rewrite(raw, 'acrm_audit_people_ins', "'insert'", "'inserT'");
+  const before = counts(raw);
+  const treeBefore = files(dirname(env.home));
+  const refusals = [
+    await env.run('person add', { name: 'Grace' }, { idempotencyKey: 'key-1' }),
+    await env.run('batch', { commands: [{ command: 'person add', args: { name: 'B1' } }, { command: 'person add', args: { name: 'B2' } }] }, { reason: 'test' }),
+    await env.run('backup', {}),
+    await env.run('setup', { agent_name: 'newcomer', harness: 'generic' }),
+  ];
+  for (const answer of refusals) {
+    const err = failure(answer);
+    assert.equal(err.code, 'conflict', JSON.stringify(answer));
+    assert.equal(err.details!.reason, 'trigger_mismatch');
+    assert.equal('op' in answer, false);
+  }
+  assert.deepEqual(counts(raw), before, 'audit_op, audit_change, idempotency and agents are unchanged');
+  assert.deepEqual(files(dirname(env.home)), treeBefore, 'no backup file and no skill file was written');
+  raw.close();
+});
+
+test('a table that a tool added is reported as unexpected, with or without an id column; writes are refused and reads answer', async (t) => {
+  for (const shape of ['id TEXT PRIMARY KEY, note TEXT', 'note TEXT']) {
+    const env = makeEnv();
+    t.after(env.dispose);
+    await env.ok('person add', { name: 'Ada' });
+    const raw = rawConnection(env.rt);
+    raw.exec(`CREATE TABLE tool_notes (${shape})`);
+    assert.deepEqual(triggerProblems(raw), ['unexpected table: tool_notes'], shape);
+    const d = await doctor(env);
+    assert.equal(d.by.triggers!.ok, false, shape);
+    assert.match(d.by.triggers!.detail, /unexpected table: tool_notes/);
+    const err = failure(await env.run('person add', { name: 'Grace' }));
+    assert.equal(err.code, 'conflict');
+    assert.equal(err.details!.reason, 'trigger_mismatch');
+    assert.deepEqual(err.details!.problems, ['unexpected table: tool_notes']);
+    assert.equal((await env.ok('person list')).items.length, 1);
+    raw.close();
+  }
+});
+
+test('the what-to-do text says to check a restored copy with doctor and to try an older backup', async (t) => {
+  const env = makeEnv();
+  t.after(env.dispose);
+  const raw = rawConnection(env.rt);
+  raw.exec('DROP TRIGGER acrm_audit_people_ins');
+  raw.close();
+  const fix = (await doctor(env)).by.triggers!.fix!;
+  assert.ok(fix.startsWith(MISMATCH), fix);
+  assert.match(fix, /doctor.* on a restored copy before writing to it/);
+  assert.match(fix, /older backup/);
+});
+
 // A change here means every existing database will refuse writes until a migration regenerates its triggers,
 // so add a migration with a schema step and then update this constant.
 test('the generated trigger SQL has not changed without a migration', () => {
   const t = tempRuntime();
   try {
     const db = openDb(t.rt, { create: true });
-    const digest = createHash('sha256').update(expectedTriggers(db.raw).map((x) => x.sql).join('\n')).digest('hex');
+    const hash = (raw: DatabaseSync): string => createHash('sha256').update(expectedTriggers(raw).map((x) => x.sql).join('\n')).digest('hex');
+    const digest = hash(db.raw);
     db.close();
+    const old = tempRuntime();
+    try {
+      openDb(old.rt, { create: true, migrations: [initial] }).close();
+      const migrated = openDb(old.rt);
+      assert.equal(hash(migrated.raw), digest, 'a database migrated from version 1 generates the same triggers');
+      migrated.close();
+    } finally { old.dispose(); }
     assert.equal(digest, 'f677460c2752879325c37ab6ce7556fb205724e66077aa633647486143d8bf1e');
   } finally { t.dispose(); }
 });

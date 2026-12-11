@@ -78,9 +78,10 @@ It catches:
 - a trigger that was rewritten, even by one character;
 - a trigger that a tool added (any trigger acrm did not generate counts);
 - a manual repair that went wrong;
-- a database and a program of different versions, for example a backup restored under a newer or older acrm.
+- a program whose generated triggers differ from the ones in the database, which happens when a version of acrm changed its triggers without a migration;
+- a table that a tool added to the database, which acrm did not create.
 
-What to do: do not write. Restore the newest file in `~/.agent-crm/backups/` (see "Backup and restore"), or upgrade acrm to the version that made the database. A database that is only older than the program is not compared, because the next command migrates it and generates its triggers again.
+What to do: do not write. Restore a file from `~/.agent-crm/backups/` (see "Backup and restore") or upgrade acrm. The newest backup may have been made after the damage, so run `acrm doctor` against the restored copy before writing to it, and try an older backup if its `triggers` check also fails. Two version cases never reach this check: a database made by a newer acrm is refused earlier with `schema_changed`, and one made by an older acrm is migrated by the next command, which generates its triggers again (`doctor` says "not compared" for it).
 
 What it does not catch, the same limit as under "The audit log": any connection can turn triggers off, or drop them and create them again around a write, and a program that runs as you can do that. The check runs before a write, not during it, so a program that drops a trigger after the check and restores it afterwards is not seen by it. The check makes a damaged or mismatched database stop writing. It does not stop a program that means to get around it.
 
