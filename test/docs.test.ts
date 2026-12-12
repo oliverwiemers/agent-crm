@@ -14,7 +14,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path: string): string => readFileSync(join(ROOT, path), 'utf8');
 const registry: Registry = buildRegistry();
 
-const DOCS = ['README.md', 'INSTALL.md', 'SECURITY.md', 'CONTRIBUTING.md', 'docs/email-gmail.md', 'docs/email-outlook.md', 'docs/security.md', 'docs/first-live-send.md'];
+const DOCS = ['README.md', 'INSTALL.md', 'SECURITY.md', 'CONTRIBUTING.md', 'docs/README.md', 'docs/email-gmail.md', 'docs/email-outlook.md', 'docs/security.md', 'docs/first-live-send.md'];
 /** Documents that tell a reader to run commands. The skill is checked too: its placeholders are filled in first. */
 const COMMAND_DOCS = [...DOCS, 'skill/SKILL.md'];
 
@@ -436,4 +436,22 @@ test('the first-live-send checklist is linked from the README\'s known limitatio
   const limitation = readme.slice(readme.indexOf('## Known limitation'), readme.indexOf('\n## ', readme.indexOf('## Known limitation') + 1));
   assert.match(limitation, /\(docs\/first-live-send\.md\)/);
   assert.match(read('INSTALL.md'), /`~\/\.agent-crm\/app\/docs\/first-live-send\.md`/);
+});
+
+test('the documentation index links to every document', () => {
+  const mdIn = (dir: string): string[] => readdirSync(join(ROOT, dir), { withFileTypes: true }).filter((e) => e.isFile() && e.name.endsWith('.md')).map((e) => `${dir}/${e.name}`);
+  const documents = [
+    ...mdIn('docs').filter((p) => p !== 'docs/README.md'),
+    ...mdIn('docs/superpowers/specs'),
+    ...mdIn('docs/superpowers/plans'),
+    'README.md', 'INSTALL.md', 'SECURITY.md', 'CONTRIBUTING.md', 'skill/SKILL.md',
+  ];
+  assert.ok(documents.length >= 13, `only ${documents.length} documents were found; the directory reading is probably broken`);
+  const linked = new Set<string>();
+  for (const m of read('docs/README.md').matchAll(/\[[^\]]*\]\(([^)\s]+)\)/g)) {
+    const target = m[1]!;
+    if (/^(https?:|mailto:|#)/.test(target)) continue;
+    linked.add(resolve(ROOT, 'docs', target.split('#')[0]!));
+  }
+  for (const doc of documents) assert.ok(linked.has(join(ROOT, doc)), `docs/README.md has no link to ${doc}`);
 });

@@ -38,7 +38,7 @@ Ask your agent: "What did the agents do in the CRM in the last day?" It runs `ac
 
 1. Every agent that uses acrm runs as you, so a hostile program on your computer could read your files and your email sign-in, and acrm cannot prevent that.
 2. What acrm does is make honest mistakes and overreaching agents visible and reversible: nothing changes without a log entry that names the agent, and most changes can be undone; the exceptions are a sent email, policy and permission changes, and a few more (see the security page).
-3. The log is chained with fingerprints, so editing or deleting anything in the middle is detected; cutting off the end or rewriting everything is detected only if you keep a copy of the latest fingerprint somewhere the agents cannot write.
+3. The log is chained with fingerprints, so editing or deleting anything in the middle is detected; cutting off the end or rewriting everything is detected only if you keep a copy of the latest fingerprint somewhere the agents cannot write. To help with that, acrm can save these fingerprints for you in a file outside its own folder each time the log is checked and found good; that guards against forgetting, but a program running as you can still change that file. One small script can also publish them to a git repository that you keep elsewhere, and a second checks that published copy. [docs/security.md](docs/security.md) says what each of these catches and what it does not.
 4. The words an agent records as "what you said" are only a record, not proof; an agent that lies is caught by you reading the log, not by the software.
 5. Your email sign-in is stored in a folder only your user can read, never in the database or the log, and acrm contacts nobody except Google or Microsoft when you use email or run `doctor --online` (which checks the email sign-in), and, when you ask it to update, whatever repository the app folder's git `origin` remote points at (normally the one it was installed from).
 
@@ -54,9 +54,16 @@ Sending through real Gmail and Outlook is covered by tests against simulated pro
 - Node.js 22.18 or newer, and git. Nothing else: no packages to install, nothing to build.
 - An AI agent that can run shell commands. A chat app without a shell can use the CRM through its built-in server, described in INSTALL.md.
 
-## More
+## Documentation
 
-[INSTALL.md](INSTALL.md) (for agents), [docs/security.md](docs/security.md), [SECURITY.md](SECURITY.md) (reporting a vulnerability), [CONTRIBUTING.md](CONTRIBUTING.md).
+- [INSTALL.md](INSTALL.md): the steps your agent follows to install and set up acrm.
+- [docs/security.md](docs/security.md): what acrm protects, what it cannot stop, and the permission rules to set in your agent.
+- [docs/email-gmail.md](docs/email-gmail.md): connecting a Gmail address.
+- [docs/email-outlook.md](docs/email-outlook.md): connecting an Outlook address.
+- [docs/first-live-send.md](docs/first-live-send.md): the checklist for your first real email.
+- [SECURITY.md](SECURITY.md): how to report a vulnerability.
+- [CONTRIBUTING.md](CONTRIBUTING.md): how to work on the code.
+- [docs/README.md](docs/README.md): the full index of the documents.
 
 ## License
 
