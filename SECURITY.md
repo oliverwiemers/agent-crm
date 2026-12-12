@@ -2,7 +2,7 @@
 
 ## Reporting a vulnerability
 
-Please report a vulnerability privately, through a GitHub private security advisory on this repository (the repository's "Advisories" page, then "Report a vulnerability"). Do not open a public issue for it. Include what you did, what you expected and what happened, and the output of `acrm version`.
+Please report a vulnerability privately, through a GitHub private security advisory on this repository (the repository's "Advisories" page, then "Report a vulnerability"), or go straight to <https://github.com/oliverwiemers/agent-crm/security/advisories/new>. Do not open a public issue for it. Include what you did, what you expected and what happened, and the output of `acrm version`.
 
 ## What the security model is
 
