@@ -47,6 +47,73 @@ The brief leaves these open. Each is decided here; the cost if wrong follows the
 - **R15. `search` keeps its keys `type` and `id`.** It already returns a snippet cut around the first matching word, the kind of record and its id; renaming the keys to `entity_type` and `entity_id` would break every caller for no gain. — If the owner needs those names, the rename is a breaking change later.
 - **R16. `batch --dry-run` checks every entry the way a real batch does before it runs anything** (the command exists and is batchable, the role, the arguments, the reason) and runs no handler. It goes through the read path, so nothing can be written. Its answer says that conflicts with existing records only show in the real run. — A dry run can pass and the real batch still be refused at the first conflict (which also writes nothing).
 
+## Rulings made during the build
+
+These are the decisions made while the plan was being built, where neither the brief nor the plan gave the answer.
+
+- **R17. `--as-of` and `--since` also accept the product's own timestamp form with milliseconds** (`YYYY-MM-DDTHH:MM:SS.sssZ`), and this changes Review Focus 1. A time copied from any acrm output was refused with a generic hint; the brief names two forms and this is a superset. Offsets and lower case stay refused. Made during task 2. Cost if wrong: one more accepted spelling.
+
+### Before task 1
+
+- Two rules disagree on purpose: "every command is logged" (a global constraint) and R11 (a write refused for a trigger mismatch is not logged). The brief says such a write "changes nothing" and its fix text says "do not write", and a database whose triggers are wrong cannot be trusted to record anything. Cost if wrong: a refused write leaves no trace in the log; `doctor` shows the state.
+- `batch --dry-run` "appends no audit op" (the brief) and "every command is logged" both hold, because a dry run is logged as a read in `access_log`. Cost if wrong: none.
+
+### Task 1
+
+- The brief's raw-INSERT test with `cadence_days` `'7'` is a plan error: SQLite's INTEGER column affinity turns the text `'7'` into 7 before the CHECK runs. The test uses `'7x'` and 7.5, and the command's own validation is what makes the argument strict. Cost if wrong: a raw write of the text `'7'` is stored as the integer 7, which is harmless.
+- A non-integer `--cadence-days` flag answers `usage` (exit 2), as every integer flag already does, not `validation`. Cost if wrong: none (same exit code).
+- The change outside the brief in `src/core/migrations.ts` is accepted: no backup between migrations 001 and 002 when the database was created by that very call. Without it every new home starts with a useless backup of an empty database. Cost if wrong: not stated.
+
+### Task 3
+
+- The plan's cleanup of `<target>-journal`, `-wal` and `-shm` could remove files this call did not create. `backup` now refuses when any of them exists, and the cleanup removes only what this call created. Cost if wrong: a backup target next to a stale sidecar file is refused until another name is chosen.
+- The seven minor problems found in the first check are fixed together with the important ones, because they are in the code that creates and removes files on a person's disk and in the restore instructions. Cost if wrong: a larger fix to read.
+
+### Task 4
+
+- The minor problems found in the first check are fixed together with the main ones: a foreign table made every write fail with `internal` and a hint that named no command (breaking a global constraint), so it is now reported as a trigger problem; tests were added for the refusal from a keyed write, a batch, a staged first stage and setup; the golden hash is also checked on a migrated database; "restore the newest backup" is corrected in the document and in `doctor`'s fix. Cost if wrong: a larger fix to read.
+
+### Task 5
+
+- A line is appended to the anchor file only when the file is empty or the head's `seq` is greater than the last line's `seq`. A last line equal to or ahead of this call's head (another verify ran in between) that verifies appends nothing, because two verifies racing must not write lines out of order, which would mark the file bad for good. Cost if wrong: none known.
+- The modification time is set only when the verify passed and every line was good. Otherwise a failing verify would reset the age that `doctor` reports. Cost if wrong: none.
+- `doctor` states the age whenever the file's time can be read; a missing file says `never confirmed`, because a missing file has no age. Cost if wrong: the plan's test line is read that way.
+- A symlink at the anchor path is judged by where it points, at `policy set` and at every verify. `--check-file` on a missing or unreadable file answers `check_file.ok: false` with a detail and is not a thrown error, because the scripts tell ALARM from ERROR themselves. Cost if wrong: none known.
+- A symlink that leads nowhere is refused, and verify opens the judged real path with `O_NOFOLLOW`; following a dangling link by hand is more code for no gain. Cost if wrong: a person who wants the file behind a not-yet-existing link target must create the target first.
+- The kind of problem is an internal value that `doctor` branches on; the answers of `audit verify` keep the keys the brief names. Cost if wrong: an agent reads the reason from the `detail` text only.
+- Minor problems 5 to 8 of the first check are fixed together with the main ones, because they sit in the same lines. Cost if wrong: a larger fix to read.
+
+### Task 6
+
+- The scripts tell three answers of `audit verify` apart: stdout beginning `{"ok":true,"data":{"ok":true,` passes, one beginning `{"ok":true,"data":{"ok":false,` is ALARM, and anything else (an error envelope, a crash) is ERROR. A wrong agent name must not look like tampering. Cost if wrong: none known.
+- An empty remote (no commit yet) is a valid first run, and the branch is the checked-out one even when unborn, because the person has just created the repository. Cost if wrong: none.
+- A state tip that is not a commit in the clone stays ALARM, with a line that names both causes (history replaced, or another repository: remove the state file). The script cannot tell them apart, and treating it as a new start would hide a replaced history behind a fresh clone. Cost if wrong: a person who moves repositories sees one alarm and must delete a file.
+- Decision 7 is amended: `db_id` may appear in the printed line, because it is the published file's name. Cost if wrong: none.
+- `anchors` existing as a non-folder is ERROR (not an anchors repository), and both scripts get an exit-trap guard that prints an ERROR line whenever the script ends without one, so R14's one-line rule holds for failures nobody listed. Cost if wrong: an unexpected failure is reported as ERROR, never ALARM.
+- Minor problems 8 to 14 of the first check are fixed together with the main ones (untrue or incomplete sentences, one-line script fixes, one untested push branch). Cost if wrong: a larger fix to read.
+
+### Task 7
+
+- A dry run given `--idempotency-key` ignores the key as every read does and stores nothing, because it is a read. Cost if wrong: none.
+- `readOnlyWhen` is asked after the arguments are validated and after the role check, so a dry run needs the batch's own role and still answers on a database whose triggers do not match (reads work, R11). Cost if wrong: none known.
+- I20, I21 and I22 become named fast-check properties, and the design's sentence stays: the owner's bar is invariants as property tests, and two of the three already had an unnamed property. Cost if wrong: a few seconds of suite time.
+- A dry run still stops at a line that is not JSON, as a real batch does, and that refused command is logged like every refused command; the texts are corrected instead. The audit model (every command logged) is on the owner's leave-alone list, and "append no audit op" is read as binding a dry run that ran. Cost if wrong: an import file with several unparseable lines needs one dry run per such line.
+- Minor problems 4 to 7 of the first check are fixed together with the main ones. Cost if wrong: a larger fix to read.
+
+### Final review
+
+- A dry run on a database with mismatched triggers reports the mismatch as an extra error item and `ok: false`, because a dry run exists to predict the real run. Cost if wrong: one trigger comparison per dry run (about 0.4 ms).
+- The migration backup is set to mode 0600, because the security page says copies are 0600 and this is the first migration every existing home will run. Cost if wrong: none.
+- A backup killed during its copy can leave a partial file that `doctor` lists as the newest backup. This is fixed in the documents only (the answer of `backup` is the proof, and the restore steps' checks catch a bad copy), because writing to a temporary name and renaming would rework file handling that needed ten fixes already, with no second round to catch a slip. Cost if wrong: after a power loss during a backup, `doctor` can name an incomplete file as the newest backup until the next good one.
+- On the points left open at the end: `person duplicates` grouping people without email stays (the plan says so); `backup` refusing a copy whose chain fails stays (the brief mandates the read-back) and the page now says to rename the home to keep a damaged database; R15 stays; an anchor file inside the anchors clone gets one warning sentence; per-line hash recomputation stays; Node 22.18 stays untested here and is listed as a known gap. Cost if wrong: not stated.
+- Six remaining wording items get one sentence-only pass at the end. Normally one round of fixes is allowed, but these are sentences the owner reads at the worst moment (a restore), each fix is one or two lines, and parking them would ship a known-misleading step. Cost if wrong: a deviation from the one-round rule; those sentence changes were not checked a second time.
+
+### Publishing
+
+- The README and CONTRIBUTING name the real address of the repository, while INSTALL.md keeps `<repo-url>`, because the installing agent fills in the address or folder it was given. Cost if wrong: a fork's README points at the original.
+- The anchor path test expects a changed-case home to be refused only where the filesystem ignores case. The first CI run on Linux failed because the test expected an upper-cased home path to be refused, which is true only on a case-insensitive filesystem; the product code was correct and the test was made portable. Cost if wrong: not stated.
+- The time limit of the end-to-end scenario becomes 300 seconds, a guard against a hang and not a speed promise. A run took 71.8 s on a slow CI runner against a limit of 60 s, 60 s was only 1.4 times the usual 44 s under load, and no document promises a time. Cost if wrong: a slowdown of up to several times no longer fails a test; the diagnostic line still prints the time. The 5 s limit in `test/email.test.ts` stays (0.5 s on the slow runner).
+
 ## Review Focus
 
 1. A date that is not real or not in the stated form (`2026-02-30`, `2026-03-01T09:00:00+01:00`, `2026-03-01t09:00:00z`, `2026-03-01T09:00:00.000Z`) given as `--as-of` or `--since`: refused with `validation`, never silently read as another day. (Task 2)
