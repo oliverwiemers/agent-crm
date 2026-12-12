@@ -3,8 +3,8 @@ import fc from 'fast-check';
 import type { Envelope, Globals } from '../../src/core/types.ts';
 import type { TestEnv } from '../helpers.ts';
 
-/** The ids that exist right now (re-read from the database after every action, so it cannot drift) and the successful ops that changed rows. */
-export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; ops: string[] }
+/** The ids that exist right now (`tiers` holds names, the way a command names a tier) (re-read from the database after every action, so it cannot drift) and the successful ops that changed rows. */
+export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; tiers: string[]; ops: string[] }
 export type Action = { command: string; args: (m: Model) => Record<string, unknown>; globals?: Globals };
 
 /** One executed action: what was actually sent and what came back. */
@@ -62,6 +62,11 @@ const DATES = ['2026-06-30', '2027-01-15'];
 const dne = fc.option(fc.constantFrom(false, false, true), { nil: undefined, freq: 8 });
 const tags = fc.array(fc.constantFrom('hot', 'cold', 'vip'), { maxLength: 3 });
 
+// Tier names: some the model holds, some it does not yet, and one that never exists. `tier add` on a held name is refused, `tier set` on a missing one is not_found.
+const TIER_NAMES = ['vip', 'friend', 'cold', 'hot', 'key', 'weekly'];
+const tierName = (m: Model, n: number, fresh: boolean): string => (fresh || m.tiers.length === 0 ? TIER_NAMES[n % TIER_NAMES.length]! : m.tiers[n % m.tiers.length]!);
+const days = fc.constantFrom(1, 3, 7, 14, 30, 366);
+
 const action = (command: string, args: (m: Model) => Record<string, unknown>, globals?: Globals): Action => ({ command, args, ...(globals ? { globals } : {}) });
 
 const personAdd = fc.record({ name: text, email: maybe(fc.constantFrom(...EMAILS)), c: index, withCompany: fc.boolean(), tags: maybe(tags), phone: maybe(phone), title: maybe(titles), custom: maybe(custom), dne })
@@ -70,6 +75,14 @@ const personUpdate = fc.record({ i: index, name: maybe(text), email: maybe(fc.co
   .map((r) => action('person update', (m) => strip({ id: pick(m, 'people', r.i), name: r.name, email: r.email, company_id: r.c === undefined ? undefined : r.c % 4 === 0 ? null : pick(m, 'companies', r.c), add_tags: r.add, remove_tags: r.remove, phone: r.phone, title: r.title, custom: r.custom, do_not_email: r.dne })));
 const personDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('person delete', (m) => ({ id: pick(m, 'people', r.i), force: r.force })));
 const personUpsert = fc.record({ email: fc.constantFrom(...EMAILS), name: maybe(text), tags: maybe(tags) }).map((r) => action('person upsert', () => strip({ email: r.email, name: r.name, tags: r.tags })));
+
+const tierAdd = fc.record({ n: index, fresh: fc.boolean(), days })
+  .map((r) => action('tier add', (m) => ({ name: tierName(m, r.n, r.fresh), cadence_days: r.days })));
+const tierSet = fc.record({ n: index, missing: fc.constantFrom(false, false, false, true), days })
+  .map((r) => action('tier set', (m) => ({ name: r.missing ? 'ghost' : tierName(m, r.n, false), cadence_days: r.days })));
+// A person's tier: a name the model holds (or may hold), a name no tier has, or null.
+const personTier = fc.record({ i: index, n: index, kind: fc.constantFrom('known', 'known', 'unknown', 'clear') })
+  .map((r) => action('person update', (m) => ({ id: pick(m, 'people', r.i), tier: r.kind === 'clear' ? null : r.kind === 'unknown' ? 'ghost' : tierName(m, r.n, false) })));
 
 const companyAdd = fc.record({ name: text, domain: maybe(fc.constantFrom(...DOMAINS)), custom: maybe(custom) }).map((r) => action('company add', () => strip({ name: r.name, domain: r.domain, custom: r.custom })));
 const companyUpdate = fc.record({ i: index, name: maybe(text), domain: maybe(fc.constantFrom(...DOMAINS, null)), add: maybe(tags), custom: maybe(custom) })
@@ -194,13 +207,14 @@ const batchAction = fc.record({ entries: fc.array(batchEntry, { minLength: 1, ma
 
 const writes = fc.oneof(
   { weight: 3, arbitrary: personAdd }, { weight: 2, arbitrary: personUpdate }, { weight: 3, arbitrary: personDelete }, { weight: 2, arbitrary: personUpsert },
+  { weight: 2, arbitrary: tierAdd }, { weight: 1, arbitrary: tierSet }, { weight: 3, arbitrary: personTier },
   { weight: 3, arbitrary: companyAdd }, { weight: 2, arbitrary: companyUpdate }, { weight: 3, arbitrary: companyDelete }, { weight: 2, arbitrary: companyUpsert },
   { weight: 3, arbitrary: dealAdd }, { weight: 2, arbitrary: dealUpdate }, { weight: 2, arbitrary: dealDelete }, { weight: 3, arbitrary: dealMove },
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
-  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 3, arbitrary: forceDelete },
+  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 4, arbitrary: forceDelete },
 );
 
 const ADMIN_ONLY = /^(policy set|agent |audit revert)/;
@@ -215,12 +229,13 @@ export const actionArb: fc.Arbitrary<Action> = fc.tuple(
   globals: { ...(n === 0 && !ADMIN_ONLY.test(a.command) ? { as: 'wrt' } : {}), ...(key ? { idempotencyKey: key } : {}), ...a.globals },
 }));
 
-const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], ops: [] });
+const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], tiers: [], ops: [] });
 
 /** Re-reads the live ids and the ops that changed rows (setup and migrations excluded) from the database. */
 function refresh(db: DatabaseSync, m: Model): void {
   const ids = (table: string): string[] => (db.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as { id: string }[]).map((r) => r.id);
   m.people = ids('people'); m.companies = ids('companies'); m.deals = ids('deals'); m.activities = ids('activities'); m.tasks = ids('tasks');
+  m.tiers = (db.prepare('SELECT name FROM tiers ORDER BY name').all() as { name: string }[]).map((r) => r.name);
   m.ops = (db.prepare("SELECT id FROM audit_op WHERE ok = 1 AND change_count > 0 AND command NOT LIKE 'system.%' AND command != 'setup' ORDER BY seq").all() as { id: string }[]).map((r) => r.id);
 }
 

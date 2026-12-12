@@ -43,6 +43,9 @@ export interface CommandDef {
   // never be replayed or kept in the idempotency table, such as a sign-in whose answer holds a one-time URL, state and code.
   refusesIdempotencyKey?: boolean;
   examples?: string[];
+  // Asked with the validated arguments, after the role check. True: the pipeline runs the handler as a read whatever `kind` says (query-only,
+  // logged in `access_log`, no operation appended, an idempotency key ignored). `batch --dry-run` uses it.
+  readOnlyWhen?(args: any): boolean;
   // What an op logs for this command's args, in place of the default (the declared non-secret args). `batch` uses it to redact its entries' secret args.
   // It must tolerate arguments that failed validation.
   redactArgs?(args: Record<string, unknown>, registry: Registry, failed: boolean): Record<string, unknown>;
@@ -84,6 +87,7 @@ export class Registry {
   constructor(defs: CommandDef[]) {
     for (const def of defs) {
       if (this.byName.has(def.name)) throw new Error(`duplicate command name: ${def.name}`);
+      if (def.readOnlyWhen !== undefined && def.handler === undefined) throw new Error(`${def.name} declares readOnlyWhen but has no handler to run as a read`);
       this.byName.set(def.name, def);
     }
   }

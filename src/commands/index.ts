@@ -3,9 +3,12 @@ import { accountCommands } from './accounts.ts';
 import { activityCommands } from './activities.ts';
 import { agentCommands } from './agents.ts';
 import { auditCommands } from './audit.ts';
+import { backupCommands } from './backup.ts';
 import { batchCommands } from './batch.ts';
+import { cadenceCommands } from './cadence.ts';
 import { companyCommands } from './companies.ts';
 import { dealCommands } from './deals.ts';
+import { duplicateCommands } from './duplicates.ts';
 import { emailCommands } from './email.ts';
 import { installCommands } from './install.ts';
 import { personCommands } from './people.ts';
@@ -14,8 +17,9 @@ import { searchCommands } from './search.ts';
 import { suppressionCommands } from './suppressions.ts';
 import { systemCommands } from './system.ts';
 import { taskCommands } from './tasks.ts';
+import { tierCommands } from './tiers.ts';
 
 /** Every command the CLI and MCP front ends expose. Each later task adds its definitions here. */
 export function buildRegistry(): Registry {
-  return new Registry([...systemCommands, ...agentCommands, ...policyCommands, ...personCommands, ...companyCommands, ...dealCommands, ...activityCommands, ...taskCommands, ...emailCommands, ...accountCommands, ...suppressionCommands, ...searchCommands, ...auditCommands, ...batchCommands, ...installCommands]);
+  return new Registry([...systemCommands, ...agentCommands, ...policyCommands, ...personCommands, ...duplicateCommands, ...companyCommands, ...dealCommands, ...activityCommands, ...taskCommands, ...tierCommands, ...cadenceCommands, ...emailCommands, ...accountCommands, ...suppressionCommands, ...searchCommands, ...auditCommands, ...backupCommands, ...batchCommands, ...installCommands]);
 }

@@ -151,8 +151,8 @@ function requireEditable(row: Row, now: string, verb: string): void {
   const id = String(row.id);
   const why: Record<string, [string, string]> = {
     sent: [`email ${id} was already sent and cannot be ${verb}`, 'draft a new email instead'],
-    sending: [`email ${id} is being sent and cannot be ${verb}`, `wait two minutes; if it then reads unknown, ask the person to check their Sent folder and run \`${line('email resolve', `${id} --outcome sent|failed`)}\``],
-    unknown: [`email ${id} may already have been delivered, so it cannot be ${verb}`, `ask the person to check their Sent folder, then run \`${line('email resolve', `${id} --outcome sent|failed`)}\``],
+    sending: [`email ${id} is being sent and cannot be ${verb}`, `wait two minutes; if it then reads unknown, ask the person to check their Sent folder and run \`${line('email resolve', `${id} --outcome sent`)}\` (or \`--outcome failed\` if it is not there)`],
+    unknown: [`email ${id} may already have been delivered, so it cannot be ${verb}`, `ask the person to check their Sent folder, then run \`${line('email resolve', `${id} --outcome sent`)}\` (or \`--outcome failed\` if it is not there)`],
   };
   const [message, hint] = why[status] ?? [`email ${id} is ${status} and cannot be ${verb}`, 'only drafts and failed emails can change'];
   throw new AcrmError('conflict', message, hint);
@@ -256,8 +256,8 @@ const asList = (text: unknown): string[] => JSON.parse(String(text)) as string[]
 function refuseUnsendable(row: Row, status: string): never {
   const id = String(row.id);
   if (status === 'sent') throw new AcrmError('conflict', `email ${id} was already sent`, 'a sent email cannot be sent again; draft a new one');
-  if (status === 'sending') throw new AcrmError('conflict', `email ${id} is being sent right now`, `wait; if it still reads sending after two minutes it will show as unknown, and then run \`${line('email resolve', `${id} --outcome sent|failed`)}\` once the person has checked their Sent folder`);
-  if (status === 'unknown') throw new AcrmError('conflict', `email ${id} may already have been delivered, so it will not be sent again`, `ask the person to check their Sent folder, then run \`${line('email resolve', `${id} --outcome sent|failed`)}\``);
+  if (status === 'sending') throw new AcrmError('conflict', `email ${id} is being sent right now`, `wait; if it still reads sending after two minutes it will show as unknown. Then, once the person has checked their Sent folder, run \`${line('email resolve', `${id} --outcome sent`)}\` (or \`--outcome failed\` if it is not there)`);
+  if (status === 'unknown') throw new AcrmError('conflict', `email ${id} may already have been delivered, so it will not be sent again`, `ask the person to check their Sent folder, then run \`${line('email resolve', `${id} --outcome sent`)}\` (or \`--outcome failed\` if it is not there)`);
   throw new AcrmError('conflict', `email ${id} is ${status} and cannot be sent`, 'only drafts and failed emails can be sent');
 }
 
@@ -399,7 +399,7 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
       // Edited after this attempt was given up on, and not claimed again: the provider took an earlier version, so what it holds is not what the row says.
       updateRow(ctx, 'emails', begun.id, { status: 'unknown', error: 'an earlier version of this email was accepted by the provider before it was edited' });
       return { ok: false, summary: { provider_result: 'sent', parked: 'unknown' }, error: new AcrmError('provider_error', 'the provider accepted an earlier version of this email, which has since been edited',
-        `do not send it again: ask the person to check their Sent folder for "${cutText(begun.message.subject, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
+        `do not send it again: ask the person to check their Sent folder for "${cutText(begun.message.subject, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent --reason "<what they found>"`)}\` (or \`--outcome failed\` if it is not there)`) };
     }
     return { ok: false, summary: { provider_result: outcome.kind }, error: new AcrmError('conflict', `email ${begun.id} changed while it was being sent (it is now ${row === undefined ? 'gone' : String(row.status)}), so the result was not recorded`,
       `the provider answered "${outcome.kind}"; check the email's state with \`acrm email get ${begun.id}\` and the person's Sent folder`, { provider_result: outcome.kind }) };
@@ -415,7 +415,7 @@ function end(ctx: HandlerCtx, begun: Begun, outcome: SendResult): StageOutcome {
   }
   updateRow(ctx, 'emails', begun.id, { status: 'unknown', error: outcome.message });
   return { ok: false, error: new AcrmError('provider_error', `the provider did not confirm the email: ${outcome.message}`,
-    `do not send it again: it may have been delivered. Ask the person to check their Sent folder for "${cutText(begun.message.subject, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent|failed --reason "<what they found>"`)}\``) };
+    `do not send it again: it may have been delivered. Ask the person to check their Sent folder for "${cutText(begun.message.subject, 80)}", then run \`${line('email resolve', `${begun.id} --outcome sent --reason "<what they found>"`)}\` (or \`--outcome failed\` if it is not there)`) };
 }
 
 const send: CommandDef = {

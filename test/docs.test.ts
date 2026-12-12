@@ -14,7 +14,7 @@ const ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const read = (path: string): string => readFileSync(join(ROOT, path), 'utf8');
 const registry: Registry = buildRegistry();
 
-const DOCS = ['README.md', 'INSTALL.md', 'SECURITY.md', 'CONTRIBUTING.md', 'docs/email-gmail.md', 'docs/email-outlook.md', 'docs/security.md'];
+const DOCS = ['README.md', 'INSTALL.md', 'SECURITY.md', 'CONTRIBUTING.md', 'docs/email-gmail.md', 'docs/email-outlook.md', 'docs/security.md', 'docs/first-live-send.md'];
 /** Documents that tell a reader to run commands. The skill is checked too: its placeholders are filled in first. */
 const COMMAND_DOCS = [...DOCS, 'skill/SKILL.md'];
 
@@ -172,7 +172,7 @@ test('relative links in the docs point at files that exist', () => {
 
 test('every file path named in a document exists', () => {
   for (const path of DOCS) {
-    for (const m of read(path).matchAll(/`((?:docs\/|skill\/|bin\/|src\/|test\/|assets\/|\.github\/)[\w./-]+|[A-Z]+\.md|package-lock\.json)`/g)) {
+    for (const m of read(path).matchAll(/`((?:docs\/|skill\/|bin\/|scripts\/|src\/|test\/|assets\/|\.github\/)[\w./-]+|[A-Z]+\.md|package-lock\.json)`/g)) {
       assert.ok(existsSync(join(ROOT, m[1]!)), `${path} names ${m[1]}, which does not exist`);
     }
   }
@@ -182,10 +182,24 @@ test('README is under 120 lines, keeps the icon line and contains the install se
   const text = read('README.md');
   assert.ok(text.split('\n').length < 120, `README has ${text.split('\n').length} lines`);
   assert.ok(text.startsWith('<img src="assets/icon.svg" width="64" height="64" alt="">'), 'the icon line is gone');
-  assert.match(text, /Install <repo-url> and set it up for me/);
+  assert.match(text, /Install https:\/\/github\.com\/oliverwiemers\/agent-crm and set it up for me/);
   assert.ok(text.includes('INSTALL.md'));
-  assert.doesNotMatch(text, /https?:\/\/github\.com\//, 'the repository has no public URL yet');
+  assert.doesNotMatch(text, /<repo-url>/, 'the install sentence must carry the real address, not a placeholder');
   assert.match(text, /not yet been (confirmed|tested|verified)[^.]*(live|real)/i, 'the live-service limitation must be stated');
+});
+
+test('the first-live-send checklist says the tests use fake providers and that no real send has been made', () => {
+  const text = read('docs/first-live-send.md');
+  assert.match(text, /fake Gmail and Outlook providers/);
+  assert.match(text, /have not sent a real message/);
+  assert.match(text, /Nothing on this page has been ticked/);
+  const drafts = text.split('\n').filter((l) => l.includes('acrm email draft'));
+  assert.equal(drafts.length, 2, 'one draft command in each provider part');
+  for (const d of drafts) assert.match(d, /--account-id <acct_id>/, 'a draft names the account it sends from');
+  const parts = text.split(/^## /m).filter((p) => /^(Gmail|Outlook)\n/.test(p));
+  assert.equal(parts.length, 2);
+  for (const part of parts) assert.match(part, /details\.preview\.from/, 'each part tells the owner to check the sender in the preview');
+  for (const word of ['approval_required', 'doctor --online', 'email resolve', 'Sent', 'Allow public client flows', 'Testing', 'Gmail API']) assert.ok(text.includes(word), `the checklist never mentions ${word}`);
 });
 
 test('LICENSE is MIT', () => {
@@ -344,6 +358,7 @@ test('the documents do not promise more undo, or a weaker anchor check, than the
   const security = read('docs/security.md');
   for (const needle of ['policy set', 'agent update', 'agent registration', 'never-email list', 'later operation', 'older database layout']) assert.ok(security.includes(needle), `security.md does not list the undo exception ${needle}`);
   assert.match(security, /audit verify --anchor-seq <seq> --anchor-hash <hash>/);
+  for (const needle of ['## The anchor file', 'audit.anchor_path', 'audit.anchor_max_age_hours', '--check-file', 'db_id', 'modification time', 'cannot enforce', 'leads nowhere']) assert.ok(security.includes(needle), `security.md does not mention ${needle}`);
   assert.match(security, /anchor\.ok/);
   assert.doesNotMatch(security, /audit show <op>[^.]*(must be|equal|same)/i, 'security.md still compares a stored hash by eye');
   for (const path of ['README.md', 'INSTALL.md']) assert.match(read(path), /most changes|docs\/security\.md/, `${path} points to the undo exceptions`);
@@ -391,4 +406,34 @@ test('SECURITY.md and CONTRIBUTING.md say what they must', () => {
   assert.match(security, /advisor/i);
   const contributing = read('CONTRIBUTING.md');
   for (const needle of ['npm ci', 'npm test', 'npm run typecheck', 'runtime dependenc', 'invariant']) assert.ok(contributing.includes(needle), `CONTRIBUTING.md never mentions ${needle}`);
+});
+
+test('no command in a document, a help text or a hint writes a choice as a|b, which a shell runs as a pipe', () => {
+  const glued = /[\w>]\|[\w<-]/;
+  const problems: string[] = [];
+  for (const path of COMMAND_DOCS) {
+    let fenced = false;
+    for (const raw of render(path).split('\n')) {
+      if (/^\s*```/.test(raw)) { fenced = !fenced; continue; }
+      const spans = fenced ? [raw] : [...raw.matchAll(/`([^`]+)`/g)].map((m) => m[1]!);
+      for (const span of spans) if (glued.test(span)) problems.push(`${path}: ${span.trim()}`);
+    }
+  }
+  const flagChoice = /--[a-z][a-z-]* [\w<>-]+\|[\w<>-]/;
+  for (const def of registry.list()) {
+    const text = JSON.stringify({ summary: def.summary, examples: def.examples, args: def.args, argHints: def.argHints });
+    if (flagChoice.test(text)) problems.push(`help ${def.name}: ${flagChoice.exec(text)![0]}`);
+  }
+  const sources = (readdirSync(join(ROOT, 'src'), { recursive: true }) as string[]).filter((f) => f.endsWith('.ts'));
+  for (const file of sources) {
+    for (const [i, l] of read(join('src', file)).split('\n').entries()) if (flagChoice.test(l)) problems.push(`src/${file}:${i + 1}: ${flagChoice.exec(l)![0]}`);
+  }
+  assert.deepEqual(problems, []);
+});
+
+test('the first-live-send checklist is linked from the README\'s known limitation and from INSTALL.md\'s hand-over', () => {
+  const readme = read('README.md');
+  const limitation = readme.slice(readme.indexOf('## Known limitation'), readme.indexOf('\n## ', readme.indexOf('## Known limitation') + 1));
+  assert.match(limitation, /\(docs\/first-live-send\.md\)/);
+  assert.match(read('INSTALL.md'), /`~\/\.agent-crm\/app\/docs\/first-live-send\.md`/);
 });

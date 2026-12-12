@@ -1,5 +1,6 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import { buildRegistry } from '../src/commands/index.ts';
 import type { Globals } from '../src/core/types.ts';
@@ -35,6 +36,7 @@ const TABLE: Table = {
   'agent show': () => ({ args: { name: 'tester' } }),
   'agent whoami': () => ({ args: {} }),
   'policy get': () => ({ args: {} }),
+  'tier list': () => ({ args: {} }),
   'person get': (f) => ({ args: { id: f.person } }),
   'person list': () => ({ args: {} }),
   'company get': (f) => ({ args: { id: f.company } }),
@@ -52,14 +54,19 @@ const TABLE: Table = {
   search: () => ({ args: { query: 'ada' } }),
   context: (f) => ({ args: { id: f.person } }),
   brief: () => ({ args: {} }),
+  'cadence due': () => ({ args: {} }),
+  'person duplicates': () => ({ args: {} }),
   'audit log': () => ({ args: {} }),
   'audit show': (f) => ({ args: { op: f.revertible } }),
   'audit history': (f) => ({ args: { id: f.company } }),
   'audit verify': () => ({ args: {} }),
   'audit head': () => ({ args: {} }),
+  backup: (f) => ({ args: { out: join(f.dir, 'backup.db') } }),
   export: (f) => ({ args: { out: join(f.dir, 'export.jsonl') } }),
   setup: () => ({ args: { agent_name: 'wendy', harness: 'generic', no_link: true, skill: 'skip' }, unique: 'agent_name', per: { '"write"': { harness: 'claude-code' } } }),
   'agent register': () => ({ args: { name: 'rita', kind: 'x' }, unique: 'name' }),
+  'tier add': () => ({ args: { name: 'vip', cadence_days: 14 } }),
+  'tier set': () => ({ args: { name: 'vip', cadence_days: 21 } }),
   'person add': () => ({ args: { name: 'Grace', email: 'grace@example.com' } }),
   'person update': (f) => ({ args: { id: f.person, name: 'Ada L' } }),
   'person upsert': () => ({ args: { name: 'Ada', email: 'ada@example.com' } }),
@@ -101,6 +108,7 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
   await addAccount(env);
   const person = (await env.ok('person add', { name: 'Ada Lovelace', email: 'ada.l@example.com' })).id as string;
   const company = (await env.ok('company add', { name: 'Analytical Engines', domain: 'analytical.example' })).id as string;
+  mkdirSync(join(env.home, 'exports'), { recursive: true });
   const fixture: Fixture = {
     person, company,
     deal: (await env.ok('deal add', { title: 'Pilot, 20 seats', company_id: company })).id,
@@ -109,7 +117,7 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
     draft: (await env.ok('email draft', { to: ['ada.l@example.com'], subject: 'Quote', body_text: 'Hi' })).id,
     draft2: (await env.ok('email draft', { to: ['ada.l@example.com'], subject: 'Spare', body_text: 'Hi' })).id,
     revertible: '',
-    dir: env.home,
+    dir: join(env.home, 'exports'), // files may not be written directly in the home
   };
   // the op that made a company, for audit show and audit revert
   await env.ok('company add', { name: 'To undo', domain: 'undo.example' });

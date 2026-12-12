@@ -22,7 +22,7 @@ test('a fresh database verifies', () => {
     const report = verifyChain(s.db.raw);
     assert.deepEqual(report.problems, []);
     assert.equal(report.ok, true);
-    assert.equal(report.ops, 2);
+    assert.equal(report.ops, 3);
     assert.equal(report.changes, 7);
   } finally { s.done(); }
 });
@@ -32,7 +32,7 @@ test('seq is gapless and each prev_hash equals the previous hash', () => {
   try {
     for (const id of ['com_a', 'com_b', 'com_c']) { s.clock.advance(1000); addCompany(s.rt, s.db, id); }
     const rows = s.db.raw.prepare('SELECT seq, prev_hash, hash FROM audit_op ORDER BY seq').all() as { seq: number; prev_hash: string | null; hash: string }[];
-    assert.deepEqual(rows.map((r) => r.seq), [1, 2, 3, 4, 5]);
+    assert.deepEqual(rows.map((r) => r.seq), [1, 2, 3, 4, 5, 6]);
     assert.equal(rows[0]!.prev_hash, null);
     for (let i = 1; i < rows.length; i++) assert.equal(rows[i]!.prev_hash, rows[i - 1]!.hash);
     assert.deepEqual(verifyChain(s.db.raw).problems, []);
@@ -51,7 +51,7 @@ test('a rolled-back operation leaves no op, no changes and no gap', () => {
     assert.deepEqual([after.ops, after.changes, after.head], [before.ops, before.changes, before.head]);
     addCompany(s.rt, s.db, 'com_y');
     const seqs = (s.db.raw.prepare('SELECT seq FROM audit_op ORDER BY seq').all() as { seq: number }[]).map((r) => r.seq);
-    assert.deepEqual(seqs, [1, 2, 3]);
+    assert.deepEqual(seqs, [1, 2, 3, 4]);
     assert.deepEqual(verifyChain(s.db.raw).problems, []);
   } finally { s.done(); }
 });
@@ -65,10 +65,10 @@ test('I3: tampering is detected', () => {
     const kinds = () => verifyChain(s.db.raw).problems.map((p) => p.kind);
 
     // (a) edit one audit_op.args
-    tamper.exec("UPDATE audit_op SET args = '{\"x\":1}' WHERE seq = 3");
+    tamper.exec("UPDATE audit_op SET args = '{\"x\":1}' WHERE seq = 4");
     assert.deepEqual(kinds(), ['hash_mismatch']);
-    assert.equal(verifyChain(s.db.raw).problems[0]!.seq, 3);
-    tamper.exec("UPDATE audit_op SET args = '{}' WHERE seq = 3");
+    assert.equal(verifyChain(s.db.raw).problems[0]!.seq, 4);
+    tamper.exec("UPDATE audit_op SET args = '{}' WHERE seq = 4");
     assert.deepEqual(kinds(), []);
 
     // (b) edit one audit_change.after
@@ -79,7 +79,7 @@ test('I3: tampering is detected', () => {
     assert.deepEqual(kinds(), []);
 
     // (c) delete one op
-    tamper.exec('DELETE FROM audit_op WHERE seq = 3');
+    tamper.exec('DELETE FROM audit_op WHERE seq = 4');
     assert.ok(kinds().includes('seq_gap'));
     assert.ok(kinds().includes('orphan_change'));
 
@@ -103,10 +103,10 @@ test('I3: ok must be exactly 0 or 1, since the hash cannot tell 0 from -1 or 2',
     tamper.exec('DROP TRIGGER acrm_audit_op_upd');
     assert.deepEqual(verifyChain(s.db.raw).problems, []);
     for (const to of [-1, 2, 7]) {
-      tamper.exec(`UPDATE audit_op SET ok = ${to} WHERE seq = 3`);
+      tamper.exec(`UPDATE audit_op SET ok = ${to} WHERE seq = 4`);
       assert.deepEqual(verifyChain(s.db.raw).problems.map((p) => p.kind), ['hash_mismatch'], `ok 0 -> ${to}`);
     }
-    tamper.exec('UPDATE audit_op SET ok = 0 WHERE seq = 3');
+    tamper.exec('UPDATE audit_op SET ok = 0 WHERE seq = 4');
     assert.deepEqual(verifyChain(s.db.raw).problems, []);
   } finally { tamper.close(); s.done(); }
 });
@@ -119,18 +119,18 @@ test('I3: the chain commits to stored text, not to a reading of it', () => {
     addCompany(s.rt, s.db, 'com_a');
     for (const t of ['audit_op_upd', 'audit_change_upd']) tamper.exec(`DROP TRIGGER acrm_${t}`);
     const attempts: [string, string][] = [
-      ["UPDATE audit_op SET args = ' ' || args WHERE seq = 3", 'args with added whitespace'],
-      ["UPDATE audit_op SET result_summary = 'null' WHERE seq = 3 AND result_summary IS NULL", 'NULL result_summary as the text null'],
-      ["UPDATE audit_op SET reason = '' WHERE seq = 3", 'NULL reason as the empty string'],
-      ["UPDATE audit_op SET ts = 5 WHERE seq = 3", 'ts as a number'],
-      ["UPDATE audit_op SET ok = 2 WHERE seq = 3", 'ok as 2'],
+      ["UPDATE audit_op SET args = ' ' || args WHERE seq = 4", 'args with added whitespace'],
+      ["UPDATE audit_op SET result_summary = 'null' WHERE seq = 4 AND result_summary IS NULL", 'NULL result_summary as the text null'],
+      ["UPDATE audit_op SET reason = '' WHERE seq = 4", 'NULL reason as the empty string'],
+      ["UPDATE audit_op SET ts = 5 WHERE seq = 4", 'ts as a number'],
+      ["UPDATE audit_op SET ok = 2 WHERE seq = 4", 'ok as 2'],
       ["UPDATE audit_change SET id = id + 1000 WHERE row_id = 'com_a'", 'a change id'],
     ];
-    const original = tamper.prepare('SELECT args, result_summary, reason, ts, ok FROM audit_op WHERE seq = 3').get() as Record<string, never>;
+    const original = tamper.prepare('SELECT args, result_summary, reason, ts, ok FROM audit_op WHERE seq = 4').get() as Record<string, never>;
     for (const [sql, what] of attempts) {
       tamper.exec(sql);
       assert.ok(verifyChain(s.db.raw).problems.length > 0, `${what} went unnoticed`);
-      tamper.prepare('UPDATE audit_op SET args = ?, result_summary = ?, reason = ?, ts = ?, ok = ? WHERE seq = 3').run(original.args, original.result_summary, original.reason, original.ts, original.ok);
+      tamper.prepare('UPDATE audit_op SET args = ?, result_summary = ?, reason = ?, ts = ?, ok = ? WHERE seq = 4').run(original.args, original.result_summary, original.reason, original.ts, original.ok);
       tamper.exec("UPDATE audit_change SET id = id % 1000 WHERE row_id = 'com_a'");
     }
     assert.deepEqual(verifyChain(s.db.raw).problems, []);
@@ -143,7 +143,7 @@ test('verifyChain reports odd stored values as problems and does not throw', () 
   try {
     addCompany(s.rt, s.db, 'com_a');
     for (const t of ['audit_op_upd', 'audit_change_upd']) tamper.exec(`DROP TRIGGER acrm_${t}`);
-    tamper.exec("UPDATE audit_op SET args = X'ff00' WHERE seq = 3");
+    tamper.exec("UPDATE audit_op SET args = X'ff00' WHERE seq = 4");
     tamper.exec("UPDATE audit_change SET \"after\" = X'0102' WHERE row_id = 'com_a'");
     tamper.exec("UPDATE audit_op SET reason = 1.5e300 * 1e300 WHERE seq = 2");
     const report = verifyChain(s.db.raw);
@@ -159,11 +159,11 @@ test('verifyChain reports integers outside the safe range and keeps checking the
     addCompany(s.rt, s.db, 'com_a');
     addCompany(s.rt, s.db, 'com_b');
     for (const t of ['audit_op_upd', 'audit_change_upd']) tamper.exec(`DROP TRIGGER acrm_${t}`);
-    tamper.exec('UPDATE audit_op SET ok = 9007199254740993 WHERE seq = 3');
-    tamper.exec("UPDATE audit_op SET reason = 'rewritten' WHERE seq = 4");
+    tamper.exec('UPDATE audit_op SET ok = 9007199254740993 WHERE seq = 4');
+    tamper.exec("UPDATE audit_op SET reason = 'rewritten' WHERE seq = 5");
     const problems = verifyChain(s.db.raw).problems;
-    assert.ok(problems.some((p) => p.seq === 3 && /outside the safe range/.test(p.detail)), JSON.stringify(problems));
-    assert.ok(problems.some((p) => p.seq === 4 && p.kind === 'hash_mismatch'), 'op 4 is still checked');
+    assert.ok(problems.some((p) => p.seq === 4 && /outside the safe range/.test(p.detail)), JSON.stringify(problems));
+    assert.ok(problems.some((p) => p.seq === 5 && p.kind === 'hash_mismatch'), 'op 5 is still checked');
   } finally { tamper.close(); s.done(); }
 });
 
@@ -199,10 +199,10 @@ test('tampering with a change count or the last op is detected', () => {
     addCompany(s.rt, s.db, 'com_a');
     tamper.exec('DROP TRIGGER acrm_audit_op_upd');
     tamper.exec('DROP TRIGGER acrm_audit_op_del');
-    tamper.exec('UPDATE audit_op SET change_count = 9 WHERE seq = 3');
+    tamper.exec('UPDATE audit_op SET change_count = 9 WHERE seq = 4');
     assert.ok(verifyChain(s.db.raw).problems.some((p) => p.kind === 'change_count_mismatch'));
-    tamper.exec('UPDATE audit_op SET change_count = 1 WHERE seq = 3');
-    tamper.exec('DELETE FROM audit_op WHERE seq = 3');
+    tamper.exec('UPDATE audit_op SET change_count = 1 WHERE seq = 4');
+    tamper.exec('DELETE FROM audit_op WHERE seq = 4');
     assert.deepEqual(verifyChain(s.db.raw).problems.map((p) => p.kind), ['orphan_change']);
   } finally { tamper.close(); s.done(); }
 });

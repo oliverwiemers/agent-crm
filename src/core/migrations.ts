@@ -1,18 +1,20 @@
-import { mkdirSync } from 'node:fs';
+import { chmodSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { appendOp } from './audit.ts';
 import { AcrmError } from './errors.ts';
 import { sha256Hex } from './json.ts';
 import type { Db } from './db.ts';
+import { shellWord } from './shell.ts';
 import { initial } from './schema/001_initial.ts';
+import { cadence } from './schema/002_cadence.ts';
 import { createSearchIndex, dropGeneratedTriggers, regenerateTriggers } from './triggers.ts';
 import type { Runtime } from './types.ts';
 
 export type Step = { kind: 'schema'; sql: string } | { kind: 'data'; run(db: DatabaseSync, now: string): void };
 export interface Migration { version: number; name: string; steps: Step[] }
 
-export const MIGRATIONS: Migration[] = [initial];
+export const MIGRATIONS: Migration[] = [initial, cadence];
 
 const tableExists = (raw: DatabaseSync, name: string): boolean =>
   raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;
@@ -70,14 +72,20 @@ export function ftsMode(raw: DatabaseSync): boolean {
 export function runMigrations(rt: Runtime, db: Db, migrations: Migration[]): void {
   const raw = db.raw;
   let backedUp = false;
+  // A new database has nothing to lose: only one that held data when it was opened is copied first.
+  const openedAt = db.schemaVersion();
   for (const m of [...migrations].sort((a, b) => a.version - b.version)) {
     if (m.version <= db.schemaVersion()) continue;
-    const from = db.schemaVersion();
-    if (from > 0 && !backedUp) {
+    if (openedAt > 0 && !backedUp) {
       mkdirSync(rt.paths.backupsDir, { recursive: true, mode: 0o700 });
       const stamp = rt.deps.clock.now().replace(/[:.]/g, '-');
-      const target = join(rt.paths.backupsDir, `crm-v${from}-${stamp}.db`);
+      const target = join(rt.paths.backupsDir, `crm-v${openedAt}-${stamp}.db`);
       raw.exec(`VACUUM INTO '${target.replace(/'/g, "''")}'`);
+      // The copy holds every contact, like the database: readable by this user only. If that cannot be set, no schema step runs.
+      try { chmodSync(target, 0o600); } catch (e) {
+        throw new AcrmError('internal', `the copy made before the migration, ${target}, could not be made private (${e instanceof Error ? e.message : String(e)})`,
+          `run chmod 600 ${shellWord(target)}, or move that file out of ${rt.paths.backupsDir}, then run the command again; the database was not changed`);
+      }
       backedUp = true;
     }
     raw.exec('BEGIN IMMEDIATE');

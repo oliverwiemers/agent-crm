@@ -200,7 +200,8 @@ test('audit head returns the newest seq, hash and ts', async (t) => {
   assert.notEqual(after.hash, before.hash);
   const db = env.openRaw();
   try {
-    assert.deepEqual({ ...(db.raw.prepare('SELECT seq, hash, ts FROM audit_op ORDER BY seq DESC LIMIT 1').get() as Row) }, after);
+    const first = db.raw.prepare('SELECT hash FROM audit_op WHERE seq = 1').get() as Row;
+    assert.deepEqual({ ...(db.raw.prepare('SELECT seq, hash, ts FROM audit_op ORDER BY seq DESC LIMIT 1').get() as Row), db_id: first.hash.slice(0, 16) }, after);
   } finally { db.close(); }
 });
 

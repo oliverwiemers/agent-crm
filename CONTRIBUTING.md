@@ -5,7 +5,7 @@
 acrm needs Node.js 22.18 or newer and git. It has no runtime dependencies and nothing to build. The development tools (TypeScript, the Node type definitions, fast-check) are installed from the lock file:
 
 ```
-git clone <repo-url> agent-crm
+git clone https://github.com/oliverwiemers/agent-crm.git agent-crm
 cd agent-crm
 npm ci
 ```

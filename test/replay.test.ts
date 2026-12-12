@@ -7,6 +7,7 @@ import type { Db } from '../src/core/db.ts';
 import { AcrmError } from '../src/core/errors.ts';
 import { MIGRATIONS } from '../src/core/migrations.ts';
 import type { Migration } from '../src/core/migrations.ts';
+import { initial } from '../src/core/schema/001_initial.ts';
 import { diffAudited, replayInto } from '../src/core/replay.ts';
 import { rawConnection, tempRuntime, withOp } from './helpers.ts';
 
@@ -71,8 +72,8 @@ test('diffAudited reports a row that differs', () => {
   } finally { s.done(); }
 });
 
-const SYNTH: Migration = {
-  version: 2, name: 'note_and_rebuild_suppressions',
+const synth = (version: number): Migration => ({
+  version, name: 'note_and_rebuild_suppressions',
   steps: [
     { kind: 'schema', sql: 'ALTER TABLE companies ADD COLUMN note TEXT' },
     { kind: 'schema', sql: 'CREATE TABLE suppressions_new (id TEXT PRIMARY KEY, reason TEXT, source TEXT, created_at TEXT NOT NULL, updated_at TEXT NOT NULL)' },
@@ -83,22 +84,24 @@ const SYNTH: Migration = {
     } },
     { kind: 'schema', sql: 'DROP TABLE suppressions; ALTER TABLE suppressions_new RENAME TO suppressions' },
   ],
-};
+});
 
-test('I18: invariants hold across a migration that adds a column and rebuilds a table', () => {
+// The migration alone on top of version 1, and on top of the real list: both must keep I1 to I3 and replay.
+for (const [label, lists] of [['on version 1', (m: Migration) => [initial, m]], ['after the real migrations', (m: Migration) => [...MIGRATIONS, m]]] as const) {
+test(`I18: invariants hold across a migration that adds a column and rebuilds a table, ${label}`, () => {
   const t = tempRuntime();
   try {
-    const v1 = openDb(t.rt, { create: true });
+    const migrations = lists(synth(label === 'on version 1' ? 2 : MIGRATIONS.length + 1));
+    const v1 = openDb(t.rt, { create: true, migrations: migrations.slice(0, -1) });
     withOp(t.rt, v1, () => {
       v1.raw.prepare('INSERT INTO companies(id,name,created_at,updated_at) VALUES(?,?,?,?)').run('com_1', 'Acme', 't', 't');
       v1.raw.prepare('INSERT INTO suppressions(id,reason,created_at,updated_at) VALUES(?,?,?,?)').run('a@x.test', 'bounced', 't', 't');
       v1.raw.prepare('INSERT INTO suppressions(id,reason,created_at,updated_at) VALUES(?,?,?,?)').run('b@x.test', 'asked', 't', 't');
     });
     v1.close();
-    const migrations = [...MIGRATIONS, SYNTH];
     const db = openDb(t.rt, { migrations });
     try {
-      assert.equal(db.schemaVersion(), 2);
+      assert.equal(db.schemaVersion(), migrations.length);
       withOp(t.rt, db, () => {
         db.raw.prepare('INSERT INTO companies(id,name,note,created_at,updated_at) VALUES(?,?,?,?,?)').run('com_2', 'Beta', 'new', 't', 't');
         db.raw.prepare('INSERT INTO suppressions(id,reason,source,created_at,updated_at) VALUES(?,?,?,?,?)').run('c@x.test', 'manual', 'cli', 't', 't');
@@ -111,6 +114,7 @@ test('I18: invariants hold across a migration that adds a column and rebuilds a 
     } finally { db.close(); }
   } finally { t.dispose(); }
 });
+}
 
 test('replay refuses when a migration that already ran was edited', () => {
   const s = setup();

@@ -16,6 +16,8 @@ export interface FieldSpec {
   format?: 'email' | 'date' | 'date-time';
   enum?: string[];
   ref?: string; // table the value points at; `agents` is looked up by name
+  byName?: { column: string; find(db: DatabaseSync, name: string): { id: string } }; // given by another table's unique name, stored as that row's id in `column`; null clears; an unknown name is whatever `find` throws
+  nullable?: boolean; // the argument accepts null on add and upsert as well as on update
   lower?: boolean; // an address or domain: refused with hidden characters, stored NFC and lower case (addressForm)
   unique?: boolean; // a duplicate is a conflict; the matching `upsert` command is named in the hint
   filter?: boolean; // an equality filter on `list`
@@ -41,6 +43,8 @@ export interface EntitySpec {
   afterWrite?(ctx: HandlerCtx, row: Row, existing: Row | undefined): void;
   /** Filters beyond the equality filters, as list args. */
   extraFilters?: Record<string, ExtraFilter>;
+  /** Turns a stored row into the row an agent sees. Every command of the entity returns rows through it. */
+  show?(db: DatabaseSync, row: Row): Row;
 }
 
 /** Every table a command can name by id, with the id prefix and the command group that manages it. */
@@ -53,6 +57,7 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'emails', prefix: 'eml', group: 'email' },
   { table: 'email_accounts', prefix: 'acct', group: 'account' },
   { table: 'agents', prefix: 'agt', group: 'agent' },
+  { table: 'tiers', prefix: 'tier', group: 'tier' },
 ];
 
 const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported']);
@@ -191,7 +196,7 @@ function fieldSchema(f: FieldSpec, nullable: boolean): Schema {
     case 'custom': s = { type: 'object', description: 'free-form JSON object' }; break;
   }
   if (f.description) s.description = f.description;
-  if (nullable && f.type !== 'tags' && f.type !== 'custom') {
+  if ((nullable || f.nullable) && f.type !== 'tags' && f.type !== 'custom') {
     s.type = [s.type as string, 'null'];
     if (s.enum) s.enum = [...s.enum, null];
   }
@@ -274,6 +279,10 @@ function toValues(ctx: HandlerCtx, spec: EntitySpec, args: Row, existing: Row | 
       continue;
     }
     if (args[f.name] === undefined) continue;
+    if (f.byName) {
+      values[f.byName.column] = args[f.name] === null ? null : f.byName.find(ctx.db, args[f.name] as string).id;
+      continue;
+    }
     const value = normalize(f, args[f.name]);
     checkRef(ctx, f, value);
     checkUnique(ctx, spec, f, value, existing?.id as string | undefined);
@@ -286,7 +295,7 @@ export function createEntity(ctx: HandlerCtx, spec: EntitySpec, args: Row): Row 
   const values = spec.beforeWrite ? spec.beforeWrite(ctx, undefined, toValues(ctx, spec, args, undefined)) : toValues(ctx, spec, args, undefined);
   const row = insertRow(ctx, spec.table, values);
   spec.afterWrite?.(ctx, row, undefined);
-  return row;
+  return shown(ctx.db, spec, row);
 }
 
 export function updateEntity(ctx: HandlerCtx, spec: EntitySpec, id: string, args: Row): Row {
@@ -294,8 +303,10 @@ export function updateEntity(ctx: HandlerCtx, spec: EntitySpec, id: string, args
   const values = toValues(ctx, spec, args, existing);
   const row = updateRow(ctx, spec.table, id, spec.beforeWrite ? spec.beforeWrite(ctx, existing, values) : values);
   spec.afterWrite?.(ctx, row, existing);
-  return row;
+  return shown(ctx.db, spec, row);
 }
+
+const shown = (db: DatabaseSync, spec: EntitySpec, row: Row): Row => (spec.show ? spec.show(db, row) : row);
 
 function addProperties(spec: EntitySpec, nullable: boolean): Record<string, Schema> {
   const props: Record<string, Schema> = {};
@@ -303,7 +314,7 @@ function addProperties(spec: EntitySpec, nullable: boolean): Record<string, Sche
   return props;
 }
 
-function encodeCursor(row: Row): string {
+export function encodeCursor(row: Row): string {
   return Buffer.from(JSON.stringify([row.created_at, row.id])).toString('base64url');
 }
 
@@ -323,7 +334,7 @@ export function listCommand(spec: EntitySpec): CommandDef {
   };
   if (spec.fields.some((f) => f.type === 'tags')) properties.tag = { type: 'string', maxLength: 100, description: 'only records carrying this tag' };
   const filters = spec.fields.filter((f) => f.filter);
-  for (const f of filters) properties[f.name] = { ...fieldSchema({ ...f, required: false }, false), description: `only records whose ${f.name} equals this` };
+  for (const f of filters) properties[f.name] = { ...fieldSchema({ ...f, required: false, nullable: false }, false), description: `only records whose ${f.name} equals this` };
   for (const [name, extra] of Object.entries(spec.extraFilters ?? {})) properties[name] = extra.schema;
 
   return {
@@ -345,6 +356,11 @@ export function listCommand(spec: EntitySpec): CommandDef {
       }
       for (const f of filters) {
         if (args[f.name] === undefined) continue;
+        if (f.byName) {
+          where.push(`${q(f.byName.column)} = ?`);
+          params.push(f.byName.find(ctx.db, args[f.name]).id);
+          continue;
+        }
         where.push(`${q(f.name)} = ?`);
         params.push(toColumn(normalize(f, args[f.name])));
       }
@@ -362,7 +378,7 @@ export function listCommand(spec: EntitySpec): CommandDef {
       const rows = ctx.db.prepare(`SELECT * FROM ${q(spec.table)}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`)
         .all(...params, limit + 1).map((r) => ({ ...r })) as Row[];
       const page = rows.slice(0, limit);
-      return { items: page.map((r) => present(r)), next_cursor: rows.length > limit ? encodeCursor(page[page.length - 1]!) : null };
+      return { items: page.map((r) => shown(ctx.db, spec, present(r))), next_cursor: rows.length > limit ? encodeCursor(page[page.length - 1]!) : null };
     },
   };
 }
@@ -386,7 +402,7 @@ export function crudCommands(spec: EntitySpec): CommandDef[] {
     name: `${spec.name} get`, kind: 'read', role: 'reader', summary: `Show one ${spec.name} by id`, positional: ['id'],
     args: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: idArg } },
     examples: [`acrm ${spec.name} get ${spec.idPrefix}_<id> --as me`],
-    handler: (ctx, args) => present(requireRow(ctx.db, spec.table, args.id)),
+    handler: (ctx, args) => shown(ctx.db, spec, present(requireRow(ctx.db, spec.table, args.id))),
   };
 
   const updateProps = addProperties(spec, true);

@@ -1,5 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
+import { MIGRATIONS } from './migrations.ts';
 
 export const UNAUDITED_TABLES: readonly string[] = ['audit_op', 'audit_change', 'access_log', 'search_index', 'idempotency', 'meta'];
 
@@ -41,12 +42,16 @@ export function createSearchIndex(db: DatabaseSync, wantFts: boolean): boolean {
   return false;
 }
 
-function auditTriggerSql(table: string, columns: string[]): string[] {
+interface Trigger { name: string; sql: string }
+
+function auditTriggerSql(table: string, columns: string[]): Trigger[] {
   const image = (row: 'NEW' | 'OLD'): string => `json_object(${columns.map((c) => `${lit(c)}, ${row}.${q(c)}`).join(', ')})`;
   const insert = (kind: string, rowRef: 'NEW' | 'OLD', before: string, after: string): string =>
     `INSERT INTO audit_change(op_id, tbl, row_id, kind, "before", "after") VALUES (acrm_op(), ${lit(table)}, ${rowRef}.${q('id')}, ${lit(kind)}, ${before}, ${after});`;
-  const make = (suffix: string, event: string, body: string): string =>
-    `CREATE TRIGGER ${q(`acrm_audit_${table}_${suffix}`)} AFTER ${event} ON ${q(table)} BEGIN ${body} END`;
+  const make = (suffix: string, event: string, body: string): Trigger => {
+    const name = `acrm_audit_${table}_${suffix}`;
+    return { name, sql: `CREATE TRIGGER ${q(name)} AFTER ${event} ON ${q(table)} BEGIN ${body} END` };
+  };
   return [
     make('ins', 'INSERT', insert('insert', 'NEW', 'NULL', image('NEW'))),
     make('upd', 'UPDATE', insert('update', 'NEW', image('OLD'), image('NEW'))),
@@ -54,12 +59,14 @@ function auditTriggerSql(table: string, columns: string[]): string[] {
   ];
 }
 
-function searchTriggerSql(table: string, searchColumns: string[]): string[] {
+function searchTriggerSql(table: string, searchColumns: string[]): Trigger[] {
   const text = (row: 'NEW' | 'OLD'): string => searchColumns.map((c) => `coalesce(${row}.${q(c)}, '')`).join(` || ' ' || `);
   const remove = `DELETE FROM search_index WHERE entity_type = ${lit(table)} AND entity_id = OLD.${q('id')};`;
   const add = `INSERT INTO search_index(entity_type, entity_id, text) VALUES (${lit(table)}, NEW.${q('id')}, ${text('NEW')});`;
-  const make = (suffix: string, event: string, body: string): string =>
-    `CREATE TRIGGER ${q(`acrm_search_${table}_${suffix}`)} AFTER ${event} ON ${q(table)} BEGIN ${body} END`;
+  const make = (suffix: string, event: string, body: string): Trigger => {
+    const name = `acrm_search_${table}_${suffix}`;
+    return { name, sql: `CREATE TRIGGER ${q(name)} AFTER ${event} ON ${q(table)} BEGIN ${body} END` };
+  };
   return [make('ins', 'INSERT', add), make('upd', 'UPDATE', remove + ' ' + add), make('del', 'DELETE', remove)];
 }
 
@@ -79,19 +86,79 @@ function uniqueKeys(db: DatabaseSync, table: string): string[][] {
  * UPDATE and DELETE abort. So does an INSERT whose key is already taken: `INSERT OR REPLACE`, `REPLACE` and an upsert would otherwise delete or
  * rewrite the old row, and a REPLACE's delete fires no trigger on a connection with recursive_triggers off.
  */
-function appendOnlySql(db: DatabaseSync, table: string): string[] {
+function appendOnlySql(db: DatabaseSync, table: string): Trigger[] {
   const abort = "BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END";
   const taken = uniqueKeys(db, table).map((cols) => `(${cols.map((c) => `${q(c)} = NEW.${q(c)}`).join(' AND ')})`).join(' OR ');
-  return [
-    ...['UPDATE', 'DELETE'].map((event) => `CREATE TRIGGER ${q(`acrm_${table}_${event === 'UPDATE' ? 'upd' : 'del'}`)} BEFORE ${event} ON ${q(table)} ${abort}`),
-    `CREATE TRIGGER ${q(`acrm_${table}_ins`)} BEFORE INSERT ON ${q(table)} WHEN EXISTS (SELECT 1 FROM ${q(table)} WHERE ${taken}) ${abort}`,
-  ];
+  const make = (suffix: string, event: string, when: string): Trigger => {
+    const name = `acrm_${table}_${suffix}`;
+    return { name, sql: `CREATE TRIGGER ${q(name)} BEFORE ${event} ON ${q(table)} ${when}${abort}` };
+  };
+  return [make('upd', 'UPDATE', ''), make('del', 'DELETE', ''), make('ins', 'INSERT', `WHEN EXISTS (SELECT 1 FROM ${q(table)} WHERE ${taken}) `)];
 }
 
 /** Drops every trigger named acrm_*. Needed before DDL that removes columns the triggers name. */
 export function dropGeneratedTriggers(db: DatabaseSync): void {
   const existing = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'acrm\\_%' ESCAPE '\\'").all() as { name: string }[];
   for (const t of existing) db.exec(`DROP TRIGGER ${q(t.name)}`);
+}
+
+/** The tables this version's migrations create. Read at call time: migrations.ts imports this file. */
+function knownTables(): Set<string> {
+  const names = new Set<string>();
+  for (const m of MIGRATIONS) for (const step of m.steps) if (step.kind === 'schema') for (const hit of step.sql.matchAll(/CREATE\s+TABLE\s+"?(\w+)"?/gi)) names.add(hit[1]!);
+  return names;
+}
+
+/** Audited tables acrm cannot or should not generate triggers for: not created by a migration, or without the id column every audit trigger needs. */
+function foreignTables(db: DatabaseSync): string[] {
+  const known = knownTables();
+  return auditedTables(db).filter((t) => !known.has(t) || !columnsOf(db, t).includes('id'));
+}
+
+function generate(db: DatabaseSync, skip: string[]): Trigger[] {
+  const triggers: Trigger[] = [];
+  for (const table of auditedTables(db)) {
+    if (skip.includes(table)) continue;
+    triggers.push(...auditTriggerSql(table, columnsOf(db, table)));
+  }
+  for (const [table, wanted] of Object.entries(SEARCHABLE)) {
+    const columns = columnsOf(db, table);
+    if (columns.length === 0) continue;
+    triggers.push(...searchTriggerSql(table, wanted.filter((c) => columns.includes(c))));
+  }
+  triggers.push(...appendOnlySql(db, 'audit_op'), ...appendOnlySql(db, 'audit_change'));
+  return triggers;
+}
+
+/**
+ * Every trigger this version generates for the live schema: audit and search triggers and the append-only guards.
+ * `regenerateTriggers` runs exactly this list, and `triggerProblems` compares the database with it.
+ */
+export function expectedTriggers(db: DatabaseSync): { name: string; sql: string }[] {
+  for (const table of auditedTables(db)) {
+    if (!columnsOf(db, table).includes('id')) throw new AcrmError('internal', `audited table ${table} has no id column`, 'every audited table needs a TEXT primary key named id; fix the migration that creates it');
+  }
+  return generate(db, []);
+}
+
+/**
+ * Compares every trigger in the database with the triggers acrm generates. Returns sorted lines `missing: <name>`, `rewritten: <name>`
+ * (same name, different text), `extra: <name>` (a trigger acrm does not generate, whoever made it) and `unexpected table: <name>`
+ * (a table no migration of this version creates, or one without an id column); [] when they are the same. Never throws for the shape of the database.
+ */
+export function triggerProblems(db: DatabaseSync): string[] {
+  const stored = new Map((db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all() as { name: string; sql: string }[]).map((r) => [r.name, r.sql]));
+  const foreign = foreignTables(db);
+  const problems = foreign.map((t) => `unexpected table: ${t}`);
+  const wanted = new Set<string>();
+  for (const t of generate(db, foreign)) {
+    wanted.add(t.name);
+    const have = stored.get(t.name);
+    if (have === undefined) problems.push(`missing: ${t.name}`);
+    else if (have !== t.sql) problems.push(`rewritten: ${t.name}`);
+  }
+  for (const name of stored.keys()) if (!wanted.has(name)) problems.push(`extra: ${name}`);
+  return problems.sort();
 }
 
 /**
@@ -101,17 +168,5 @@ export function dropGeneratedTriggers(db: DatabaseSync): void {
  */
 export function regenerateTriggers(db: DatabaseSync): void {
   dropGeneratedTriggers(db);
-  const statements: string[] = [];
-  for (const table of auditedTables(db)) {
-    const columns = columnsOf(db, table);
-    if (!columns.includes('id')) throw new AcrmError('internal', `audited table ${table} has no id column`, 'every audited table needs a TEXT primary key named id');
-    statements.push(...auditTriggerSql(table, columns));
-  }
-  for (const [table, wanted] of Object.entries(SEARCHABLE)) {
-    const columns = columnsOf(db, table);
-    if (columns.length === 0) continue;
-    statements.push(...searchTriggerSql(table, wanted.filter((c) => columns.includes(c))));
-  }
-  statements.push(...appendOnlySql(db, 'audit_op'), ...appendOnlySql(db, 'audit_change'));
-  for (const sql of statements) db.exec(sql);
+  for (const t of expectedTriggers(db)) db.exec(t.sql);
 }

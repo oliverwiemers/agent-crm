@@ -12,9 +12,12 @@ import type { Schema } from '../core/validate.ts';
 import { VERSION } from '../version.ts';
 import { AGENT_NAME_PATTERN } from './agents.ts';
 import { shellWord } from '../core/shell.ts';
-import { genericMcpSnippet, HARNESSES, installSkill, launcherPath, lstatOk, mcpServer } from './install.ts';
+import { launcherPath } from '../core/launcher.ts';
+import { genericMcpSnippet, HARNESSES, installSkill, lstatOk, mcpServer } from './install.ts';
 import type { SkillResult } from './install.ts';
 import { cutText } from '../core/validate.ts';
+import { insertRow } from './entities.ts';
+import { SEED_TIERS } from './tiers.ts';
 
 type LinkStatus = 'created' | 'exists' | 'skipped' | 'foreign';
 
@@ -75,12 +78,17 @@ const setup: CommandDef = {
     // Runs as the system agent on every call, so an agent that already exists is returned exactly as it is.
     let agent = ctx.db.prepare('SELECT name, role FROM agents WHERE name = ?').get(args.agent_name) as { name: string; role: string } | undefined;
     const created = agent === undefined;
+    const cadenceTiers: string[] = [];
     if (!agent) {
       const others = (ctx.db.prepare("SELECT COUNT(*) AS n FROM agents WHERE id <> 'agt_system'").get() as { n: number }).n;
       const role = others === 0 ? 'admin' : 'writer';
       ctx.db.prepare('INSERT INTO agents(id, name, kind, role, email_send, disabled, created_at, updated_at) VALUES (?, ?, ?, ?, NULL, 0, ?, ?)')
         .run(ctx.newId('agt'), args.agent_name, args.harness, role, ctx.now, ctx.now);
       agent = { name: args.agent_name, role };
+      // The first agent of a database gets the three starting tiers, unless someone already made tiers.
+      if (others === 0 && (ctx.db.prepare('SELECT COUNT(*) AS n FROM tiers').get() as { n: number }).n === 0) {
+        for (const [name, days] of SEED_TIERS) { insertRow(ctx, 'tiers', { name, cadence_days: days }); cadenceTiers.push(name); }
+      }
     }
     closeHome(ctx.rt.paths.home);
     const { blocker, ...link } = linkLauncher(ctx.rt, args.no_link === true);
@@ -98,7 +106,7 @@ const setup: CommandDef = {
     if (blocker) nextSteps.push(`${blocker} exists but is not a directory, so acrm was not linked there and it was left alone; use ${launcher} directly`);
     else if (link.status === 'foreign') nextSteps.push(`${link.path} already exists and was left alone; use ${launcher} directly`);
     if (link.status === 'created' || link.status === 'exists') nextSteps.push(`To type just acrm, make sure ${dirname(link.path)} is on PATH`);
-    return { home: ctx.rt.paths.home, db: ctx.rt.paths.dbPath, agent: { name: agent.name, role: agent.role, created }, link, skill, mcp, next_steps: nextSteps };
+    return { home: ctx.rt.paths.home, db: ctx.rt.paths.dbPath, agent: { name: agent.name, role: agent.role, created }, cadence_tiers: cadenceTiers, link, skill, mcp, next_steps: nextSteps };
   },
 };
 

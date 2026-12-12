@@ -6,18 +6,19 @@ agent-crm is a small CRM (a place to keep your contacts, companies, deals, tasks
 
 ## Install
 
-Paste this to your AI coding agent (Claude Code, Codex, Gemini CLI, Hermes and similar), replacing the address with the repository's:
+Paste this to your AI coding agent (Claude Code, Codex, Gemini CLI, Hermes and similar):
 
-> Install <repo-url> and set it up for me. Follow INSTALL.md in the repository.
+> Install https://github.com/oliverwiemers/agent-crm and set it up for me. Follow INSTALL.md in the repository.
 
 The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-crm`, checks that it works, and tells you what it did. It asks you only two things: whether you want to connect an email account, and, if Node.js or git is missing on your computer, whether it may install them.
 
 ## What your agents can do with it
 
 - Keep people, companies, deals, tasks and notes, and find them again by name, tag or words in a note.
-- Start each session with a short brief: what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
+- Start each session with a short brief: which people are due a call, email or meeting (you give each person a tier, such as every 3, 7 or 30 days), what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
 - Import a list of contacts in one step, all or nothing (the agent first turns your spreadsheet into one JSON object per line).
 - Draft emails for you, and send them from your own Gmail or Outlook address once you have connected it (see below).
+- Report people who look like duplicates (it never merges them), and make a checked copy of the database when you ask.
 - Tell you what happened: who changed what, when and why.
 - Undo most changes they made (not a sent email, a policy or permission change, or an address added to the never-email list).
 
@@ -45,7 +46,7 @@ Read [docs/security.md](docs/security.md) for the full list of what acrm does an
 
 ## Known limitation
 
-Sending through real Gmail and Outlook is covered by tests against simulated providers. It has not yet been confirmed against the live services, so treat your first real send as the final test.
+Sending through real Gmail and Outlook is covered by tests against simulated providers. It has not yet been confirmed against the live services, so treat your first real send as the final test. [docs/first-live-send.md](docs/first-live-send.md) is the checklist for it.
 
 ## Requirements
 
