@@ -649,7 +649,8 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     assert.equal(count('/graph/sendMail'), 1);
     assert.deepEqual(provider.requests.map((r) => r.path).filter((p) => !['/google/token', '/gmail/send', '/graph/sendMail', '/graph/me'].includes(p) && !/^\/ms\/common\/(token|devicecode)$/.test(p)), []);
     assert.equal(provider.sent.filter((s) => s.provider === 'gmail').length, 4);
-    assert.ok(Date.now() - started < 60_000, `the scenario took ${Date.now() - started} ms`);
+    // A guard against a hang, not a promise of speed: a slow shared CI machine has taken over 70 seconds for a run that usually takes under 45.
+    assert.ok(Date.now() - started < 300_000,`the scenario took ${Date.now() - started} ms`);
     t.diagnostic(`scenario took ${((Date.now() - started) / 1000).toFixed(1)} s with ${captured.length} launcher calls`);
   });
 
