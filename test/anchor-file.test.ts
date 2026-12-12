@@ -114,8 +114,10 @@ test('a path inside the home, inside the app clone, relative, or behind a symlin
   writeFileSync(join(env.home, 'inside.txt'), '');
   symlinkSync(join(env.home, 'inside.txt'), join(dir, 'filelink.txt'));
   const bad = [join(env.home, 'anchor.txt'), join(env.home, 'sub', 'anchor.txt'), join(env.rt.paths.appDir, 'anchor.txt'), 'anchor.txt', './anchor.txt',
-    join(dir, 'link', 'anchor.txt'), join(dir, 'homelink', 'new', 'anchor.txt'), join(dir, 'filelink.txt'), env.home.toUpperCase() + '/x.txt'];
-  for (const path of bad) assert.equal(code(await setFile(env, path)), 'validation', path);
+    join(dir, 'link', 'anchor.txt'), join(dir, 'homelink', 'new', 'anchor.txt'), join(dir, 'filelink.txt')];
+  // Only a filesystem that answers to a changed-case name is case-insensitive; on any other, the upper-case path is simply another place.
+  if (env.home.toUpperCase() !== env.home && existsSync(env.home.toUpperCase())) bad.push(env.home.toUpperCase() + '/x.txt');
+  for (const path of bad) assert.equal((await setFile(env, path) as { error?: { code?: string } }).error?.code, 'validation', path);
   assert.equal((await env.ok('policy get', { key: 'audit.anchor_path' })).value, null);
   await env.ok('policy set', { key: 'audit.anchor_path', value: join(dir, 'ok.txt') }, GATE);
   await env.ok('policy set', { key: 'audit.anchor_path', value: null }, GATE);
