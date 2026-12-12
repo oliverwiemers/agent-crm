@@ -6,9 +6,9 @@ agent-crm is a small CRM (a place to keep your contacts, companies, deals, tasks
 
 ## Install
 
-Paste this to your AI coding agent (Claude Code, Codex, Gemini CLI, Hermes and similar), replacing the address with the repository's:
+Paste this to your AI coding agent (Claude Code, Codex, Gemini CLI, Hermes and similar):
 
-> Install <repo-url> and set it up for me. Follow INSTALL.md in the repository.
+> Install https://github.com/oliverwiemers/agent-crm and set it up for me. Follow INSTALL.md in the repository.
 
 The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-crm`, checks that it works, and tells you what it did. It asks you only two things: whether you want to connect an email account, and, if Node.js or git is missing on your computer, whether it may install them.
 

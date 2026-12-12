@@ -182,9 +182,9 @@ test('README is under 120 lines, keeps the icon line and contains the install se
   const text = read('README.md');
   assert.ok(text.split('\n').length < 120, `README has ${text.split('\n').length} lines`);
   assert.ok(text.startsWith('<img src="assets/icon.svg" width="64" height="64" alt="">'), 'the icon line is gone');
-  assert.match(text, /Install <repo-url> and set it up for me/);
+  assert.match(text, /Install https:\/\/github\.com\/oliverwiemers\/agent-crm and set it up for me/);
   assert.ok(text.includes('INSTALL.md'));
-  assert.doesNotMatch(text, /https?:\/\/github\.com\//, 'the repository has no public URL yet');
+  assert.doesNotMatch(text, /<repo-url>/, 'the install sentence must carry the real address, not a placeholder');
   assert.match(text, /not yet been (confirmed|tested|verified)[^.]*(live|real)/i, 'the live-service limitation must be stated');
 });
 
