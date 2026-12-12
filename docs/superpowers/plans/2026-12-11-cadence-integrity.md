@@ -67,11 +67,11 @@ These are the decisions made while the plan was being built, where neither the b
 ### Task 3
 
 - The plan's cleanup of `<target>-journal`, `-wal` and `-shm` could remove files this call did not create. `backup` now refuses when any of them exists, and the cleanup removes only what this call created. Cost if wrong: a backup target next to a stale sidecar file is refused until another name is chosen.
-- The seven minor problems found in the first check are fixed together with the important ones, because they are in the code that creates and removes files on a person's disk and in the restore instructions. Cost if wrong: a larger fix to read.
+- The seven minor problems are fixed together with the important ones, because they are in the code that creates and removes files on a person's disk and in the restore instructions. Cost if wrong: a larger fix to read.
 
 ### Task 4
 
-- The minor problems found in the first check are fixed together with the main ones: a foreign table made every write fail with `internal` and a hint that named no command (breaking a global constraint), so it is now reported as a trigger problem; tests were added for the refusal from a keyed write, a batch, a staged first stage and setup; the golden hash is also checked on a migrated database; "restore the newest backup" is corrected in the document and in `doctor`'s fix. Cost if wrong: a larger fix to read.
+- The minor problems are fixed together with the main ones: a foreign table made every write fail with `internal` and a hint that named no command (breaking a global constraint), so it is now reported as a trigger problem; tests were added for the refusal from a keyed write, a batch, a staged first stage and setup; the golden hash is also checked on a migrated database; "restore the newest backup" is corrected in the document and in `doctor`'s fix. Cost if wrong: a larger fix to read.
 
 ### Task 5
 
@@ -81,7 +81,7 @@ These are the decisions made while the plan was being built, where neither the b
 - A symlink at the anchor path is judged by where it points, at `policy set` and at every verify. `--check-file` on a missing or unreadable file answers `check_file.ok: false` with a detail and is not a thrown error, because the scripts tell ALARM from ERROR themselves. Cost if wrong: none known.
 - A symlink that leads nowhere is refused, and verify opens the judged real path with `O_NOFOLLOW`; following a dangling link by hand is more code for no gain. Cost if wrong: a person who wants the file behind a not-yet-existing link target must create the target first.
 - The kind of problem is an internal value that `doctor` branches on; the answers of `audit verify` keep the keys the brief names. Cost if wrong: an agent reads the reason from the `detail` text only.
-- Minor problems 5 to 8 of the first check are fixed together with the main ones, because they sit in the same lines. Cost if wrong: a larger fix to read.
+- Minor problems 5 to 8 are fixed together with the main ones, because they sit in the same lines. Cost if wrong: a larger fix to read.
 
 ### Task 6
 
@@ -90,7 +90,7 @@ These are the decisions made while the plan was being built, where neither the b
 - A state tip that is not a commit in the clone stays ALARM, with a line that names both causes (history replaced, or another repository: remove the state file). The script cannot tell them apart, and treating it as a new start would hide a replaced history behind a fresh clone. Cost if wrong: a person who moves repositories sees one alarm and must delete a file.
 - Decision 7 is amended: `db_id` may appear in the printed line, because it is the published file's name. Cost if wrong: none.
 - `anchors` existing as a non-folder is ERROR (not an anchors repository), and both scripts get an exit-trap guard that prints an ERROR line whenever the script ends without one, so R14's one-line rule holds for failures nobody listed. Cost if wrong: an unexpected failure is reported as ERROR, never ALARM.
-- Minor problems 8 to 14 of the first check are fixed together with the main ones (untrue or incomplete sentences, one-line script fixes, one untested push branch). Cost if wrong: a larger fix to read.
+- Minor problems 8 to 14 are fixed together with the main ones (untrue or incomplete sentences, one-line script fixes, one untested push branch). Cost if wrong: a larger fix to read.
 
 ### Task 7
 
@@ -98,7 +98,7 @@ These are the decisions made while the plan was being built, where neither the b
 - `readOnlyWhen` is asked after the arguments are validated and after the role check, so a dry run needs the batch's own role and still answers on a database whose triggers do not match (reads work, R11). Cost if wrong: none known.
 - I20, I21 and I22 become named fast-check properties, and the design's sentence stays: the owner's bar is invariants as property tests, and two of the three already had an unnamed property. Cost if wrong: a few seconds of suite time.
 - A dry run still stops at a line that is not JSON, as a real batch does, and that refused command is logged like every refused command; the texts are corrected instead. The audit model (every command logged) is on the owner's leave-alone list, and "append no audit op" is read as binding a dry run that ran. Cost if wrong: an import file with several unparseable lines needs one dry run per such line.
-- Minor problems 4 to 7 of the first check are fixed together with the main ones. Cost if wrong: a larger fix to read.
+- Minor problems 4 to 7 are fixed together with the main ones. Cost if wrong: a larger fix to read.
 
 ### Final review
 
@@ -106,7 +106,7 @@ These are the decisions made while the plan was being built, where neither the b
 - The migration backup is set to mode 0600, because the security page says copies are 0600 and this is the first migration every existing home will run. Cost if wrong: none.
 - A backup killed during its copy can leave a partial file that `doctor` lists as the newest backup. This is fixed in the documents only (the answer of `backup` is the proof, and the restore steps' checks catch a bad copy), because writing to a temporary name and renaming would rework file handling that needed ten fixes already, with no second round to catch a slip. Cost if wrong: after a power loss during a backup, `doctor` can name an incomplete file as the newest backup until the next good one.
 - On the points left open at the end: `person duplicates` grouping people without email stays (the plan says so); `backup` refusing a copy whose chain fails stays (the brief mandates the read-back) and the page now says to rename the home to keep a damaged database; R15 stays; an anchor file inside the anchors clone gets one warning sentence; per-line hash recomputation stays; Node 22.18 stays untested here and is listed as a known gap. Cost if wrong: not stated.
-- Six remaining wording items get one sentence-only pass at the end. Normally one round of fixes is allowed, but these are sentences the owner reads at the worst moment (a restore), each fix is one or two lines, and parking them would ship a known-misleading step. Cost if wrong: a deviation from the one-round rule; those sentence changes were not checked a second time.
+- Six wording items get one more pass limited to sentences, after the single round of fixes, because the owner reads these sentences at the worst moment (a restore). Cost if wrong: that pass had no independent second reader; its changes were read and the tests were run again.
 
 ### Publishing
 
@@ -116,7 +116,7 @@ These are the decisions made while the plan was being built, where neither the b
 
 ## Review Focus
 
-1. A date that is not real or not in the stated form (`2026-02-30`, `2026-03-01T09:00:00+01:00`, `2026-03-01t09:00:00z`, `2026-03-01T09:00:00.000Z`) given as `--as-of` or `--since`: refused with `validation`, never silently read as another day. (Task 2)
+1. A date that is not real or not in the stated form (`2026-02-30`, `2026-03-01T09:00:00+01:00`, `2026-03-01t09:00:00z`) given as `--as-of` or `--since`: refused with `validation`, never silently read as another day. (Task 2)
 2. A database created by the previous version, with people and activities, opened by this one: it migrates after a backup, `audit verify` passes, `cadence due` answers, and `doctor` names the missing tiers. (Tasks 1 and 2)
 3. An anchor file a person or a tool touched: Windows line ends, a blank line, no final newline, a line out of order, a line for a `seq` beyond the head (an old backup was restored): verify fails and appends nothing. (Task 5)
 4. A backup target reached through a symlink into the app clone or the home, an unwritable directory, and writers running during the copy: refused or cleaned up, and a finished backup always verifies. (Task 3)

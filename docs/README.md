@@ -13,7 +13,7 @@ The owner is the person whose CRM it is.
 - [Security model](security.md): what acrm protects and what it cannot stop. The parts people look for most:
   - "The audit log": what is recorded, and how to check that nobody changed it.
   - "The anchor file": a file where acrm keeps copies of the log's latest fingerprint.
-  - "Publishing the anchor": two scripts that put those copies in a git repository.
+  - "Publishing the anchor": one script that puts those copies in a git repository and one that checks them.
   - "Backup and restore": how to make a copy of the database and how to bring it back.
   - "The permission rules to set in your agent": the rules that make your agent ask you before it sends email or changes what acrm may do.
   - "What acrm cannot stop": the limits, stated plainly.

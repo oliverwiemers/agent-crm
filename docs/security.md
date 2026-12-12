@@ -94,7 +94,7 @@ What the anchor file does not stop: a program that runs as you can rewrite the d
 
 ## Publishing the anchor
 
-The anchor file above lives on your machine. Two scripts publish checkpoints to a git repository, so that a copy exists that the database and its agents cannot reach with a simple file write. Each run of the first script publishes the newest checkpoint, as one `<seq>:<hash>` line in the same format as the anchor file. It reads `audit head`, not the anchor file, so it works with or without `audit.anchor_path`, and the two files do not hold the same lines. The scripts use only `git`, `acrm` and POSIX tools. acrm does not run them, `acrm update` does not call them, and no scheduler is installed.
+The anchor file above lives on your machine. Two scripts keep checkpoints in a git repository: one publishes them and the other checks them, so that a copy exists that the database and its agents cannot reach with a simple file write. Each run of the first script publishes the newest checkpoint, as one `<seq>:<hash>` line in the same format as the anchor file. It reads `audit head`, not the anchor file, so it works with or without `audit.anchor_path`, and the two files do not hold the same lines. The scripts use only `git`, `acrm` and POSIX tools. acrm does not run them, `acrm update` does not call them, and no scheduler is installed.
 
 You create the repository yourself, on a host you trust, and clone it. Nothing in the app creates the remote repository. An empty repository is fine for the first run. The repository gets one file per database, `anchors/<db_id>.log`, named by the `db_id` that `audit head` prints, so several databases can share one repository.
 
