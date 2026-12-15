@@ -5,6 +5,7 @@ import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { q } from '../core/triggers.ts';
 import { companySpec } from './companies.ts';
 import { checkCustom, referencesTo, requireRow, updateRow } from './entities.ts';
+import { dropRepeatedLinks } from './stakeholders.ts';
 import type { EntitySpec } from './entities.ts';
 import { personSpec } from './people.ts';
 
@@ -40,6 +41,8 @@ function merge(ctx: HandlerCtx, rules: MergeRules, keepId: string, fromId: strin
   // Everything that points at the duplicate now points at the record kept.
   const moved = referencesTo(ctx.db, spec.table, fromId);
   for (const ref of moved) ctx.db.prepare(`UPDATE ${q(ref.table)} SET ${q(ref.column)} = ?, updated_at = ? WHERE id = ?`).run(keepId, ctx.now, ref.id);
+  // A link both records had (both on one deal, both related to the same person, or related to each other) would now repeat or point at itself.
+  const dropped = dropRepeatedLinks(ctx, moved.map((m) => m.id));
 
   const patch: Row = {};
   const filled: string[] = [];
@@ -71,7 +74,7 @@ function merge(ctx: HandlerCtx, rules: MergeRules, keepId: string, fromId: strin
   spec.afterWrite?.(ctx, row, keep);
   return {
     id: keepId, merged: fromId,
-    moved: moved.map((m) => ({ table: m.table, id: m.id, column: m.column })),
+    moved: moved.filter((m) => !dropped.includes(m.id)).map((m) => ({ table: m.table, id: m.id, column: m.column })), dropped,
     filled: [...new Set(filled)], conflicts,
     record: spec.show ? spec.show(ctx.db, row) : row,
   };

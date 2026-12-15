@@ -2,6 +2,7 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdirSync } from 'node:fs';
 import { join } from 'node:path';
+import { STAKEHOLDER_ROLES } from '../src/commands/stakeholders.ts';
 import { buildRegistry } from '../src/commands/index.ts';
 import type { Globals } from '../src/core/types.ts';
 import { addAccount, makeEnv } from './helpers.ts';
@@ -15,7 +16,7 @@ import { addAccount, makeEnv } from './helpers.ts';
  * flags in several forms and notes after the command, which cannot be run as they stand.
  */
 
-interface Fixture { person: string; person2: string; company: string; company2: string; deal: string; activity: string; task: string; draft: string; draft2: string; template: string; revertible: string; dir: string }
+interface Fixture { person: string; person2: string; company: string; company2: string; deal: string; activity: string; task: string; draft: string; draft2: string; template: string; revertible: string; dir: string; stakeDeal: string; stakePeople: string[]; stakeholder: string; relation: string }
 /**
  * Every argument with an `enum` (or an array whose items have one) is swept: the command runs once more for each allowed value, so a handler
  * that behaves differently for one value cannot hide behind the base arguments. `unique` names an argument made different on each run (a name
@@ -102,6 +103,17 @@ const TABLE: Table = {
   'field list': () => ({ args: {} }),
   'field update': () => ({ args: { entity: 'person', key: 'note_kind', description: 'what kind of note' } }),
   'field delete': () => ({ args: { entity: 'person', key: 'gone' }, per: { '"person"': { key: 'gone_person' }, '"company"': { key: 'gone_company' }, '"deal"': { key: 'gone_deal' } } }),
+  'stakeholder add': (f) => ({
+    args: { deal_id: f.stakeDeal, person_id: f.stakePeople[0], role: 'champion' },
+    per: Object.fromEntries(STAKEHOLDER_ROLES.map((role, i) => [JSON.stringify(role), { person_id: f.stakePeople[i + 1] }])),
+  }),
+  'stakeholder get': (f) => ({ args: { id: f.stakeholder } }),
+  'stakeholder list': (f) => ({ args: { deal_id: f.stakeDeal } }),
+  'stakeholder update': (f) => ({ args: { id: f.stakeholder, note: 'signs above 50k' }, skip: { values: [null], why: 'role is required, so null is refused with validation' } }),
+  'relation add': (f) => ({ args: { person_id: f.stakePeople[0], kind: 'reports_to', other_person_id: f.stakePeople[1] }, per: { '"reports_to"': { other_person_id: f.stakePeople[2] } } }),
+  'relation get': (f) => ({ args: { id: f.relation } }),
+  'relation list': (f) => ({ args: { involving: f.stakePeople[0] } }),
+  'relation update': (f) => ({ args: { id: f.relation, note: 'met at the conference' }, skip: { values: [null], why: 'kind is required, so null is refused with validation' } }),
   'email record': () => ({ args: { to: ['ada@example.com'], subject: 'Earlier', body_text: 'Sent by hand', sent_at: '2026-01-01T00:00:00Z' } }),
   'email received': () => ({ args: { from: 'ada@example.com', subject: 'Re: Earlier', body_text: 'Thanks', message_id: '<r1@example.com>' } }),
   'suppression add': () => ({ args: { address: 'stop@example.com' }, globals: { reason: 'asked to stop' } }),
@@ -110,6 +122,8 @@ const TABLE: Table = {
   'person merge': (f) => ({ args: { id: f.person, from: f.person2 } }),
   'company merge': (f) => ({ args: { id: f.company, from: f.company2 } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
+  'stakeholder delete': (f) => ({ args: { id: f.stakeholder } }),
+  'relation delete': (f) => ({ args: { id: f.relation } }),
   'template delete': (f) => ({ args: { id: f.template } }),
   'activity delete': (f) => ({ args: { id: f.activity } }),
   'task delete': (f) => ({ args: { id: f.task } }),
@@ -144,7 +158,14 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
     template: (await env.ok('template add', { name: 'intro', subject: 'Hi {{first_name}}', body_text: 'Hello {{first_name|there}}' })).id,
     revertible: '',
     dir: join(env.home, 'exports'), // files may not be written directly in the home
+    stakeDeal: (await env.ok('deal add', { title: 'With stakeholders' })).id,
+    stakePeople: [],
+    stakeholder: '', relation: '',
   };
+  for (let i = 0; i < STAKEHOLDER_ROLES.length + 3; i++) fixture.stakePeople.push((await env.ok('person add', { name: `Stake ${i}` })).id);
+  const [s1, s2] = fixture.stakePeople.slice(-2) as [string, string];
+  fixture.stakeholder = (await env.ok('stakeholder add', { deal_id: fixture.stakeDeal, person_id: s1, role: 'buyer' })).id;
+  fixture.relation = (await env.ok('relation add', { person_id: s1, kind: 'knows', other_person_id: s2 })).id;
   // declared fields for field update (on every entity) and field delete (one per call)
   for (const entity of ['person', 'company', 'deal']) {
     await env.ok('field add', { entity, key: 'note_kind', type: 'text' });
