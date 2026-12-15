@@ -16,7 +16,7 @@ const compare = (a: string, b: string): number => (a < b ? -1 : a > b ? 1 : 0);
 
 const duplicates: CommandDef = {
   name: 'person duplicates', kind: 'read', role: 'reader',
-  summary: `Report people who may be one person, and change nothing: groups that share a name (ignoring case, spacing and width), and people with no company whose email domain is a company's domain. To act: \`person update <id> --company-id <id>\` links one; merge two people by hand with \`person update\` and \`person delete\`. Returns same_name and unlinked_company, each with items, total and truncated; limit caps each list`,
+  summary: `Report people who may be one person, and change nothing: groups that share a name (ignoring case, spacing and width), and people with no company whose email domain is a company's domain. To act: \`person update <id> --company-id <id>\` links one; \`person merge <keep id> --from <duplicate id>\` makes two people one (and \`audit revert\` undoes it). Returns same_name and unlinked_company, each with items, total and truncated; limit caps each list`,
   args: {
     type: 'object', additionalProperties: false,
     properties: { limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `the most items in each list; default ${DEFAULT_LIMIT}` } },

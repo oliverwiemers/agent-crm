@@ -144,6 +144,14 @@ const agentRegister = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4'),
 const agentUpdate = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4', 'wrt', 'rdr'), role: maybe(fc.constantFrom('reader', 'writer')), disabled: maybe(fc.boolean()) })
   .map((r) => action('agent update', () => strip({ name: r.name, role: r.role, disabled: r.disabled }), ATTESTED));
 
+// A merge of two existing records (or, one draw in ten, an unknown or identical id): the kept one and the one merged into it.
+const mergeAction = fc.record({ i: index, j: index, kind: fc.constantFrom('person', 'company') }).map((r) => action(`${r.kind} merge`, (m) => {
+  const ids = r.kind === 'person' ? m.people : m.companies;
+  const keep = pick(m, r.kind === 'person' ? 'people' : 'companies', r.i);
+  const others = ids.filter((id) => id !== keep);
+  return { id: keep, from: others.length === 0 || r.j % 10 === 0 ? keep : others[r.j % others.length]! };
+}));
+
 // Keys go to the agents the sequence registers and to the reader, never to `tester` or `wrt`, whose calls carry no key: a key on them would only turn the rest
 // of the sequence into refusals. Each issue writes a new file, so every call gets its own path, numbered within the sequence (the same sequence names the same files).
 // `rdr` always exists, so it is drawn more often; the w agents exist only once the sequence registered them.
@@ -231,7 +239,7 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
-  { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 1, arbitrary: agentScope },
+  { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 1, arbitrary: agentScope }, { weight: 3, arbitrary: mergeAction },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );

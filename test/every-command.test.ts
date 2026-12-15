@@ -15,7 +15,7 @@ import { addAccount, makeEnv } from './helpers.ts';
  * flags in several forms and notes after the command, which cannot be run as they stand.
  */
 
-interface Fixture { person: string; company: string; deal: string; activity: string; task: string; draft: string; draft2: string; revertible: string; dir: string }
+interface Fixture { person: string; person2: string; company: string; company2: string; deal: string; activity: string; task: string; draft: string; draft2: string; revertible: string; dir: string }
 /**
  * Every argument with an `enum` (or an array whose items have one) is swept: the command runs once more for each allowed value, so a handler
  * that behaves differently for one value cannot hide behind the base arguments. `unique` names an argument made different on each run (a name
@@ -87,6 +87,8 @@ const TABLE: Table = {
   'suppression add': () => ({ args: { address: 'stop@example.com' }, globals: { reason: 'asked to stop' } }),
   batch: () => ({ args: { commands: [{ command: 'person upsert', args: { name: 'Bo', email: 'bo@example.com' } }] }, globals: { reason: 'import' } }),
   'audit revert': (f) => ({ args: { op: f.revertible }, globals: { reason: 'undo that' } }),
+  'person merge': (f) => ({ args: { id: f.person, from: f.person2 } }),
+  'company merge': (f) => ({ args: { id: f.company, from: f.company2 } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
   'activity delete': (f) => ({ args: { id: f.activity } }),
   'task delete': (f) => ({ args: { id: f.task } }),
@@ -111,6 +113,8 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
   mkdirSync(join(env.home, 'exports'), { recursive: true });
   const fixture: Fixture = {
     person, company,
+    person2: (await env.ok('person add', { name: 'Ada L.' })).id,
+    company2: (await env.ok('company add', { name: 'Engines (old)' })).id,
     deal: (await env.ok('deal add', { title: 'Pilot, 20 seats', company_id: company })).id,
     activity: (await env.ok('activity add', { body: 'Intro call', person_id: person })).id,
     task: (await env.ok('task add', { title: 'Send the quote', person_id: person })).id,

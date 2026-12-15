@@ -270,9 +270,9 @@ test('every new command has a summary and an example, and help describes it', as
   const names = env.registry.list().map((d) => d.name).filter((n) => /^(person|company|deal|activity|task) /.test(n)).sort();
   assert.deepEqual(names, [
     'activity add', 'activity delete', 'activity get', 'activity list', 'activity update',
-    'company add', 'company delete', 'company get', 'company list', 'company update', 'company upsert',
+    'company add', 'company delete', 'company get', 'company list', 'company merge', 'company update', 'company upsert',
     'deal add', 'deal delete', 'deal get', 'deal list', 'deal move', 'deal update',
-    'person add', 'person delete', 'person duplicates', 'person get', 'person list', 'person update', 'person upsert',
+    'person add', 'person delete', 'person duplicates', 'person get', 'person list', 'person merge', 'person update', 'person upsert',
     'task add', 'task delete', 'task done', 'task get', 'task list', 'task update',
   ]);
   for (const name of names) {

@@ -61,7 +61,7 @@ Give an agent that reads outside text a key and the writer or reader role, and k
 A role is coarse: a writer may delete any record. A scope narrows one reader or writer to the commands, and the arguments, it needs. An admin sets it, with your words:
 
 ```
-~/.agent-crm/app/bin/acrm agent scope hestia --allow search --allow context --allow "person *" --allow "company *" --allow "activity *" --allow "task add" --allow "task list" --deny "* delete" --deny "* --tier" --deny "* --do-not-email" --as <name> --attest-human "<the person's words>"
+~/.agent-crm/app/bin/acrm agent scope hestia --allow search --allow context --allow "person *" --allow "company *" --allow "activity *" --allow "task add" --allow "task list" --deny "* delete" --deny "* merge" --deny "* --tier" --deny "* --do-not-email" --as <name> --attest-human "<the person's words>"
 ```
 
 - A rule is one or two command words, each of which may be `*` (`person *`, `* delete`, `email send`, `search`; `*` alone is every command). A deny rule may end with one flag (`* --force`, `person update --do-not-email`), which refuses the command only when that argument is given.
@@ -69,6 +69,7 @@ A role is coarse: a writer may delete any record. A scope narrows one reader or 
 - acrm checks the scope for every call, on the command line, over MCP and for each entry of a `batch`, reads included. An argument counts when the caller gave it, in a flag or in `--json`; a default the command fills in does not. A refusal is `permission_denied` with `details.reason` `scope` and the rule that refused it, and the log keeps both.
 - `agent whoami` always works, and shows the agent its scope.
 - `agent scope` replaces the whole scope; `--clear` removes it. Only readers and writers have scopes: an admin cannot be given one, and a scoped agent cannot be made an admin until its scope is cleared, so no scope can lock out the last admin.
+- A merge (`person merge`, `company merge`) deletes the record it merges from, so `* delete` does not cover it: deny `* merge` too.
 - A scope limits commands, not records: an agent allowed `search` or `context` sees what those show, which can include every contact.
 
 A scope is the second half of what a wrapper script did. The key makes sure the agent is who it says; the scope limits what it may do even when a stranger's text talks it into trying.
@@ -229,7 +230,7 @@ It refuses to undo:
 - operations made under an older database layout (schema version);
 - any operation whose rows a later operation changed. Undo the later operation first.
 
-Deleting a record removes it from the tables but keeps its before image in the log, so a delete can be undone.
+Deleting a record removes it from the tables but keeps its before image in the log, so a delete can be undone. A merge can be undone the same way: the record it removed comes back, and every link it moved goes back to it.
 
 ## Backup and restore
 
