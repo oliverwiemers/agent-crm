@@ -88,9 +88,12 @@ const tierSet = fc.record({ n: index, missing: fc.constantFrom(false, false, fal
 const personTier = fc.record({ i: index, n: index, kind: fc.constantFrom('known', 'known', 'unknown', 'clear') })
   .map((r) => action('person update', (m) => ({ id: pick(m, 'people', r.i), tier: r.kind === 'clear' ? null : r.kind === 'unknown' ? 'ghost' : tierName(m, r.n, false) })));
 
-const companyAdd = fc.record({ name: text, domain: maybe(fc.constantFrom(...DOMAINS)), custom: maybe(custom) }).map((r) => action('company add', () => strip({ name: r.name, domain: r.domain, custom: r.custom })));
-const companyUpdate = fc.record({ i: index, name: maybe(text), domain: maybe(fc.constantFrom(...DOMAINS, null)), add: maybe(tags), custom: maybe(custom) })
-  .map((r) => action('company update', (m) => strip({ id: pick(m, 'companies', r.i), name: r.name, domain: r.domain, add_tags: r.add, custom: r.custom })));
+const companyAdd = fc.record({ name: text, domain: maybe(fc.constantFrom(...DOMAINS)), custom: maybe(custom), p: maybe(index) })
+  .map((r) => action('company add', (m) => strip({ name: r.name, domain: r.domain, custom: r.custom, parent_id: r.p === undefined ? undefined : ref(m, 'companies', r.p) })));
+// A parent may be the company itself or one under it (refused), another company, or null.
+const companyUpdate = fc.record({ i: index, name: maybe(text), domain: maybe(fc.constantFrom(...DOMAINS, null)), add: maybe(tags), custom: maybe(custom), p: maybe(index) })
+  .map((r) => action('company update', (m) => strip({ id: pick(m, 'companies', r.i), name: r.name, domain: r.domain, add_tags: r.add, custom: r.custom,
+    parent_id: r.p === undefined ? undefined : r.p % 5 === 0 ? null : r.p % 7 === 0 ? pick(m, 'companies', r.i) : pick(m, 'companies', r.p) })));
 const companyDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('company delete', (m) => ({ id: pick(m, 'companies', r.i), force: r.force })));
 const companyUpsert = fc.record({ domain: fc.constantFrom(...DOMAINS), name: maybe(text) }).map((r) => action('company upsert', () => strip({ domain: r.domain, name: r.name })));
 

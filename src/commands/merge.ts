@@ -3,7 +3,7 @@
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { q } from '../core/triggers.ts';
-import { companySpec } from './companies.ts';
+import { chainUp, checkParent, companySpec } from './companies.ts';
 import { checkCustom, referencesTo, requireRow, updateRow } from './entities.ts';
 import { dropRepeatedLinks } from './stakeholders.ts';
 import type { EntitySpec } from './entities.ts';
@@ -27,7 +27,7 @@ const PEOPLE: MergeRules = {
   keepAlso: { email: 'other_emails', phone: 'other_phones' },
   either: ['do_not_email', 'external'],
 };
-const COMPANIES: MergeRules = { spec: companySpec, fill: ['domain'], keepAlso: { domain: 'other_domains' }, either: ['external'] };
+const COMPANIES: MergeRules = { spec: companySpec, fill: ['domain', 'parent_id'], keepAlso: { domain: 'other_domains' }, either: ['external'] };
 
 const empty = (v: unknown): boolean => v === null || v === undefined || v === '';
 const parse = <T>(text: unknown, fallback: T): T => { try { return JSON.parse(String(text)) as T; } catch { return fallback; } };
@@ -40,9 +40,25 @@ function merge(ctx: HandlerCtx, rules: MergeRules, keepId: string, fromId: strin
 
   // Everything that points at the duplicate now points at the record kept.
   const moved = referencesTo(ctx.db, spec.table, fromId);
-  for (const ref of moved) ctx.db.prepare(`UPDATE ${q(ref.table)} SET ${q(ref.column)} = ?, updated_at = ? WHERE id = ?`).run(keepId, ctx.now, ref.id);
+  for (const ref of moved) {
+    // A kept company under the duplicate moves up to the duplicate's own parent (it would otherwise be its own).
+    const to = ref.table === spec.table && ref.id === keepId ? (from[ref.column] === keepId ? null : from[ref.column] ?? null) : keepId;
+    ctx.db.prepare(`UPDATE ${q(ref.table)} SET ${q(ref.column)} = ?, updated_at = ? WHERE id = ?`).run(to as string | null, ctx.now, ref.id);
+  }
+  // A subsidiary of the duplicate that sits above the kept company would now be both above and below it: it loses its parent instead.
+  const unparented: string[] = [];
+  if (spec.table === 'companies') {
+    for (const ref of moved) {
+      if (ref.table !== 'companies' || ref.id === keepId) continue;
+      if (chainUp(ctx.db, keepId).includes(ref.id)) {
+        ctx.db.prepare('UPDATE companies SET parent_id = NULL, updated_at = ? WHERE id = ?').run(ctx.now, ref.id);
+        unparented.push(ref.id);
+      }
+    }
+  }
   // A link both records had (both on one deal, both related to the same person, or related to each other) would now repeat or point at itself.
   const dropped = dropRepeatedLinks(ctx, moved.map((m) => m.id));
+  const current = requireRow(ctx.db, spec.table, keepId);
 
   const patch: Row = {};
   const filled: string[] = [];
@@ -53,15 +69,20 @@ function merge(ctx: HandlerCtx, rules: MergeRules, keepId: string, fromId: strin
     else if (JSON.stringify(custom[k]) !== JSON.stringify(v)) conflicts.push({ field: `custom.${k}`, kept: custom[k], other: v });
   }
   for (const column of rules.fill) {
-    if (empty(from[column]) || keep[column] === from[column]) continue;
-    if (empty(keep[column])) { patch[column] = from[column]; filled.push(column); continue; }
+    if (empty(from[column]) || current[column] === from[column] || from[column] === keepId) continue;
+    if (empty(current[column])) {
+      if (column === 'parent_id') {
+        try { checkParent(ctx.db, keepId, from[column]); } catch { conflicts.push({ field: column, kept: null, other: from[column] }); continue; }
+      }
+      patch[column] = from[column]; filled.push(column); continue;
+    }
     const into = rules.keepAlso[column];
     if (into !== undefined) {
       const list = Array.isArray(custom[into]) ? [...(custom[into] as unknown[])] : [];
       if (!list.includes(from[column])) list.push(from[column]);
       custom[into] = list;
       filled.push(`custom.${into}`);
-    } else conflicts.push({ field: column, kept: keep[column], other: from[column] });
+    } else conflicts.push({ field: column, kept: current[column], other: from[column] });
   }
   for (const column of rules.either) if (from[column] === 1 && keep[column] !== 1) { patch[column] = true; filled.push(column); }
   const tags = [...new Set([...parse<string[]>(keep.tags, []), ...parse<string[]>(from.tags, [])])];
@@ -75,7 +96,7 @@ function merge(ctx: HandlerCtx, rules: MergeRules, keepId: string, fromId: strin
   return {
     id: keepId, merged: fromId,
     moved: moved.filter((m) => !dropped.includes(m.id)).map((m) => ({ table: m.table, id: m.id, column: m.column })), dropped,
-    filled: [...new Set(filled)], conflicts,
+    filled: [...new Set(filled)], conflicts, ...(spec.table === 'companies' ? { unparented } : {}),
     record: spec.show ? spec.show(ctx.db, row) : row,
   };
 }

@@ -123,6 +123,7 @@ const TABLE: Table = {
   'audit revert': (f) => ({ args: { op: f.revertible }, globals: { reason: 'undo that' } }),
   'person merge': (f) => ({ args: { id: f.person, from: f.person2 } }),
   'company merge': (f) => ({ args: { id: f.company, from: f.company2 } }),
+  'company tree': (f) => ({ args: { id: f.company } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
   'stakeholder delete': (f) => ({ args: { id: f.stakeholder } }),
   'relation delete': (f) => ({ args: { id: f.relation } }),
