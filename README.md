@@ -63,6 +63,7 @@ Sending through real Gmail and Outlook is covered by tests against simulated pro
 - [docs/first-live-send.md](docs/first-live-send.md): the checklist for your first real email.
 - [SECURITY.md](SECURITY.md): how to report a vulnerability.
 - [CONTRIBUTING.md](CONTRIBUTING.md): how to work on the code.
+- [docs/roadmap.md](docs/roadmap.md): what is planned next.
 - [docs/README.md](docs/README.md): the full index of the documents.
 
 ## License
