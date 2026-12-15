@@ -2,7 +2,7 @@ import { DatabaseSync } from 'node:sqlite';
 import type { SQLInputValue } from 'node:sqlite';
 import { anchorPathProblem, checkAnchorFile, syncAnchorFile } from '../core/anchor-file.ts';
 import type { AnchorFileReport } from '../core/anchor-file.ts';
-import { recomputeHashAt, verifyChain } from '../core/audit.ts';
+import { anchorHashAt, verifyChain } from '../core/audit.ts';
 import { AcrmError } from '../core/errors.ts';
 import { canonicalJson } from '../core/json.ts';
 import type { CommandDef } from '../core/registry.ts';
@@ -222,7 +222,7 @@ const verify: CommandDef = {
     const { ok: chainOk, ...rest } = report;
     let anchor: { seq: number; ok: boolean; found_hash: string | null; detail: string } | undefined;
     if (args.anchor_seq !== undefined) {
-      const at = recomputeHashAt(ctx.db, args.anchor_seq);
+      const at = anchorHashAt(ctx.db, args.anchor_seq);
       const matches = at.hash !== null && at.hash === args.anchor_hash;
       anchor = {
         seq: args.anchor_seq, ok: chainOk && matches, found_hash: at.hash,
@@ -242,7 +242,7 @@ const verify: CommandDef = {
     if (anchorPath !== null) {
       const problem = anchorPathProblem(ctx.rt, anchorPath);
       const top = ctx.db.prepare('SELECT max(seq) AS seq FROM audit_op').get() as { seq: number | null };
-      const hash = top.seq === null ? null : recomputeHashAt(ctx.db, top.seq).hash;
+      const hash = top.seq === null ? null : anchorHashAt(ctx.db, top.seq).hash;
       anchorFile = problem !== null
         ? { path: anchorPath, ok: false, checkpoints: 0, appended: false, detail: `${problem}; set the policy audit.anchor_path to another path, and nothing was written` }
         : syncAnchorFile(ctx.db, anchorPath, { passed: passed && hash !== null, head: { seq: top.seq ?? 0, hash: hash ?? '' }, now: ctx.now });

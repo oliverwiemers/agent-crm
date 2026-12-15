@@ -27,6 +27,7 @@ export const GATED: Record<string, Gated> = Object.fromEntries(([
   { name: 'email send', sends: true, requiresReason: true },
   { name: 'key issue', sensitive: true },
   { name: 'key revoke', sensitive: true },
+  { name: 'person erase', sensitive: true, requiresReason: true },
   { name: 'policy set', sensitive: true, requiresReason: true },
   { name: 'suppression remove', sensitive: true, requiresReason: true },
   { name: 'update', sensitive: true },

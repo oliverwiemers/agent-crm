@@ -272,7 +272,7 @@ test('every new command has a summary and an example, and help describes it', as
     'activity add', 'activity delete', 'activity get', 'activity list', 'activity update',
     'company add', 'company delete', 'company get', 'company list', 'company merge', 'company update', 'company upsert',
     'deal add', 'deal delete', 'deal get', 'deal list', 'deal move', 'deal update',
-    'person add', 'person delete', 'person duplicates', 'person get', 'person list', 'person merge', 'person update', 'person upsert',
+    'person add', 'person delete', 'person duplicates', 'person erase', 'person export', 'person get', 'person list', 'person merge', 'person update', 'person upsert',
     'task add', 'task delete', 'task done', 'task get', 'task list', 'task update',
   ]);
   for (const name of names) {
@@ -282,7 +282,7 @@ test('every new command has a summary and an example, and help describes it', as
     const help = await env.ok('help', { command: name.split(' ')[0], verb: name.split(' ')[1] });
     assert.equal(help.name, name);
     assert.ok(help.examples.length >= 1);
-    assert.ok(help.requires_reason === false);
+    assert.equal(help.requires_reason, name === 'person erase', name);
   }
 });
 

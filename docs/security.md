@@ -120,7 +120,7 @@ A scope says what an agent may run, not how much. An agent that runs away, or th
 Every command is logged, whether it worked or not: bad arguments, permission denied, refused sends and calls from unknown names all appear. The only commands not logged are `help`, `version` and `doctor`, because they must work before any database exists.
 
 - Every change to a record is logged with the whole row before and after (a "before image" and an "after image"), written by the database itself, so a command cannot forget to log. A write to the CRM tables that does not go through acrm's own code fails.
-- The log can only be added to. The database refuses to update or delete a log row.
+- The log can only be added to. The database refuses to update or delete a log row, with one exception: `person erase` blanks a person's data in it (see "Erasing a person" below).
 - The log is chained: each entry stores a fingerprint (a SHA-256 hash) of itself and of the entry before it. The fingerprint covers the values as stored, so changing, deleting or reordering any entry in the middle breaks every fingerprint after it.
 - The log is never pruned.
 - Secrets passed as arguments (a client secret, for example) are stored as `[redacted]`.
@@ -151,6 +151,28 @@ To check against an anchor later, give both values to `audit verify`:
 Read `data.anchor.ok` in the answer; when `anchor.ok` is `false`, `data.ok` is `false` too. `audit verify` recomputes every fingerprint from the stored entries, so it does not trust the fingerprints written in the log: `anchor.ok` is `true` only when the chain is good, the entry at that position still exists, and its recomputed fingerprint equals the one you wrote down. It is `false` when the log was cut short before that position, or when the entry at that position was rewritten. A rewrite of an earlier entry also makes it `false`, through the chain, and `chain_ok` and `problems` then say where. Read `data.ok` first: it is the answer. Looking at a stored hash by eye is not a check, because someone who edits earlier entries can leave the stored text unchanged; only the recomputation catches it. The check proves nothing about entries after your anchor, so keep anchoring.
 
 Reads are logged separately. A successful read (a `get`, `list`, `search`, `brief`) goes into a second table. It is not chained, so it can be cut short without breaking `audit verify`, and old reads are deleted after the number of days in the policy `audit.read_retention_days` (90 by default). Writes, failures and refusals stay for good. `audit log --include-reads` shows both. One of two refusals is not in the log for this reason: an operation refused because the database was busy before it started (`conflict` with `details.busy`) changed nothing and left no entry; run it again. The other is the trigger refusal, described under "The trigger check".
+
+### Erasing a person
+
+When someone asks to be forgotten, `person export per_<id>` first gives them a copy (a JSON file, mode 0600), then `person erase per_<id>` deletes them and what is theirs: their activities, tasks and emails, and their stakeholder and relation links. Their deals stay, unlinked. It is sensitive (an admin, `--reason` and `--attest-human`), and it cannot be undone.
+
+The log keeps every change in full, so deleting the rows alone would leave the person in it. The erasure therefore also blanks:
+
+- the personal columns of every before and after image of the rows it deleted;
+- every word in the arguments of entries that wrote one of those rows, keeping record ids; in a batch, only the entries that name the person;
+- the person's name, email, phone and the texts of their records, wherever another entry's arguments, result, reason or attested words hold them.
+
+It also drops reads that named them from the read log, and blanks stored answers of repeated calls. Those keys stay claimed, so a late retry replays the blanked answer and does not add the person again.
+
+The log guards let only this through. Every blanked field is first listed in `audit_redaction`, which is append-only. The guard refuses an update to any field not listed there, and to any other column of the entry. The stored fingerprints do not change, so anchors taken before the erasure still hold. The erasure records, in its own chained entry, a fresh fingerprint (a "seal") of each entry it blanked. `audit verify` checks a blanked entry against that seal, so a later change to any field the erasure did not blank is still caught. It also reports how many entries are blanked (`redacted_ops`), and that each was blanked by a later, successful `person erase`.
+
+What an erasure does not reach:
+
+- backups made before it;
+- copies you exported;
+- text in other records that names the person (a company note, a deal title). Search for the name to find it.
+
+Their address stays on the never-email list if it was there, so they are not emailed again. The `--reason` and `--attest-human` words of the erasure itself are kept, so do not name the person in them.
 
 ## The anchor file
 
@@ -255,7 +277,7 @@ The never-email list. When someone asks not to be emailed, an agent adds the add
 
 ## What "attested by a human" means
 
-Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), giving an agent a key or taking it away (`key issue`, `key revoke`), limiting what an agent may run (`agent scope`) and how much it may change (`agent limit`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log. `key recover` needs no attestation: you type a code at a terminal instead (see "A lost key").
+Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), giving an agent a key or taking it away (`key issue`, `key revoke`), limiting what an agent may run (`agent scope`) and how much it may change (`agent limit`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `person erase` and `update` (the self-update). acrm records those words verbatim in the log. `key recover` needs no attestation: you type a code at a terminal instead (see "A lost key").
 
 That is a record, not proof. It is whatever text the agent typed, and acrm cannot know whether a person said it. An agent that invents approval is not stopped by the software; it is caught by you reading the log, where the claimed words are next to the command. This is why the permission prompt of your agent matters: it is the only place where a person really has to click.
 
@@ -266,7 +288,7 @@ That is a record, not proof. It is whatever text the agent typed, and acrm canno
 It refuses to undo:
 
 - email sends and anything else that had an effect outside acrm;
-- every command that needed the person's words, such as policy changes (`policy set`) and permission changes (`agent update`, `agent scope`, `agent limit`, `key issue`, `key revoke`), and the account, `email resolve`, `suppression remove` and `update` commands, because the person's attestation cannot be replayed;
+- every command that needed the person's words, such as policy changes (`policy set`) and permission changes (`agent update`, `agent scope`, `agent limit`, `key issue`, `key revoke`), and the account, `email resolve`, `suppression remove`, `person erase` and `update` commands, because the person's attestation cannot be replayed;
 - agent registration, because agents are never deleted;
 - any operation that added an address to the never-email list;
 - failed operations, and operations that changed no rows;
@@ -331,7 +353,7 @@ acrm contacts the network only to talk to Google or Microsoft when you connect, 
 
 There are two gates in front of the commands that matter, and they are different in kind.
 
-The product's own gate always holds, whatever your agent's settings are. A sensitive command (sending in `ask` mode, `policy set`, `agent update`, `agent scope`, `agent limit`, `key issue`, `key revoke`, connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `update`) is refused unless the agent supplies the person's words in `--attest-human`. A send in `ask` mode is refused without the approval code for the exact email. And every attempt, refused or not, is in the log. That gate cannot tell a real person's words from invented ones (see "What attested by a human means"), so it is a record rather than a lock.
+The product's own gate always holds, whatever your agent's settings are. A sensitive command (sending in `ask` mode, `policy set`, `agent update`, `agent scope`, `agent limit`, `key issue`, `key revoke`, connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `person erase`, `update`) is refused unless the agent supplies the person's words in `--attest-human`. A send in `ask` mode is refused without the approval code for the exact email. And every attempt, refused or not, is in the log. That gate cannot tell a real person's words from invented ones (see "What attested by a human means"), so it is a record rather than a lock.
 
 The harness's permission prompt is the only gate where a person must actually click. It is a second line of defence, and it is weaker than it looks: permission rules match the text of the command as the agent typed it, they depend on the permission mode your agent runs in, and an agent that writes the command another way, or runs in a mode that skips prompts, is not stopped. Set the rules below, but do not treat them as the thing that makes sending safe.
 
@@ -354,6 +376,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(acrm account disconnect *)",
       "Bash(acrm account finish *)",
       "Bash(acrm agent limit *)",
+      "Bash(acrm person erase *)",
       "Bash(acrm agent scope *)",
       "Bash(acrm agent update *)",
       "Bash(acrm email resolve *)",
@@ -368,6 +391,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.agent-crm/app/bin/acrm account disconnect *)",
       "Bash(~/.agent-crm/app/bin/acrm account finish *)",
       "Bash(~/.agent-crm/app/bin/acrm agent limit *)",
+      "Bash(~/.agent-crm/app/bin/acrm person erase *)",
       "Bash(~/.agent-crm/app/bin/acrm agent scope *)",
       "Bash(~/.agent-crm/app/bin/acrm agent update *)",
       "Bash(~/.agent-crm/app/bin/acrm email resolve *)",
@@ -382,6 +406,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.agent-crm/app/bin/acrm account disconnect *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm account finish *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm agent limit *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm person erase *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm agent scope *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm agent update *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm email resolve *)",
@@ -396,6 +421,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.local/bin/acrm account disconnect *)",
       "Bash(~/.local/bin/acrm account finish *)",
       "Bash(~/.local/bin/acrm agent limit *)",
+      "Bash(~/.local/bin/acrm person erase *)",
       "Bash(~/.local/bin/acrm agent scope *)",
       "Bash(~/.local/bin/acrm agent update *)",
       "Bash(~/.local/bin/acrm email resolve *)",
@@ -410,6 +436,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.local/bin/acrm account disconnect *)",
       "Bash(/home/you/.local/bin/acrm account finish *)",
       "Bash(/home/you/.local/bin/acrm agent limit *)",
+      "Bash(/home/you/.local/bin/acrm person erase *)",
       "Bash(/home/you/.local/bin/acrm agent scope *)",
       "Bash(/home/you/.local/bin/acrm agent update *)",
       "Bash(/home/you/.local/bin/acrm email resolve *)",

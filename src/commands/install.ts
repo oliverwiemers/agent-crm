@@ -587,7 +587,7 @@ const exportCommand: CommandDef = {
     }
     const counts: Record<string, number> = {};
     try {
-      const tables = [...auditedTables(ctx.db), 'audit_op', 'audit_change'];
+      const tables = [...auditedTables(ctx.db), 'audit_op', 'audit_change', ...(ctx.db.prepare("SELECT 1 FROM sqlite_master WHERE name = 'audit_redaction'").get() ? ['audit_redaction'] : [])];
       for (const table of tables) {
         const order = table === 'audit_op' ? 'seq' : 'id';
         const stmt = ctx.db.prepare(`SELECT * FROM "${table}" ORDER BY ${order}`);

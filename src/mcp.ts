@@ -106,7 +106,7 @@ const toolsFor = (registry: Registry): Tool[] => [
   {
     name: 'acrm_run',
     description: 'Run one CRM command, for example command "person add" with args {"name":"Ada","email":"ada@example.com"}. The answer is an envelope: '
-      + '{ok:true,data,op} or {ok:false,error:{code,message,hint,details}}; on an error follow the hint. Every change is logged under your agent identity; most can be undone with "audit revert", which answers not_revertible for the rest (sends, for example). '
+      + '{ok:true,data,op} or {ok:false,error:{code,message,hint,details}}; on an error follow the hint. Every change is logged under your agent identity; most can be undone with "audit revert" (not sends: it answers not_revertible). '
       + 'Give a reason with writes. Use the "batch" command for many writes as one all-or-nothing operation. Sensitive commands run with acrm_run_sensitive (' + sensitiveList(registry) + ') and emails are sent with acrm_send_email; this tool refuses both. Call acrm_help first.',
     inputSchema: runArgs,
     annotations: { readOnlyHint: false, destructiveHint: true, openWorldHint: false },
