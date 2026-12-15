@@ -93,6 +93,7 @@ const TABLE: Table = {
   'template update': (f) => ({ args: { id: f.template, subject: 'Hi again {{first_name}}' } }),
   'template upsert': () => ({ args: { name: 'welcome', subject: 'Welcome back', body_text: 'Hi' } }),
   'email record': () => ({ args: { to: ['ada@example.com'], subject: 'Earlier', body_text: 'Sent by hand', sent_at: '2026-01-01T00:00:00Z' } }),
+  'email received': () => ({ args: { from: 'ada@example.com', subject: 'Re: Earlier', body_text: 'Thanks', message_id: '<r1@example.com>' } }),
   'suppression add': () => ({ args: { address: 'stop@example.com' }, globals: { reason: 'asked to stop' } }),
   batch: () => ({ args: { commands: [{ command: 'person upsert', args: { name: 'Bo', email: 'bo@example.com' } }] }, globals: { reason: 'import' } }),
   'audit revert': (f) => ({ args: { op: f.revertible }, globals: { reason: 'undo that' } }),

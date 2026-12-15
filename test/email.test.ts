@@ -620,7 +620,7 @@ test('drafting, updating and deleting are ordinary revertible writes; a send is 
 
 test('help for every email and suppression command describes each argument and has an example', async (t) => {
   const r = await rig(t);
-  for (const name of ['email draft', 'email update', 'email get', 'email list', 'email delete', 'email send', 'email resolve', 'email record', 'suppression add', 'suppression remove', 'suppression list']) {
+  for (const name of ['email draft', 'email update', 'email get', 'email list', 'email delete', 'email send', 'email resolve', 'email record', 'email received', 'suppression add', 'suppression remove', 'suppression list']) {
     const def = r.env.registry.get(name)!;
     assert.ok(def, name);
     assert.ok(def.examples && def.examples.length > 0, `${name} has an example`);

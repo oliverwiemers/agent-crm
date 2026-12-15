@@ -35,7 +35,7 @@ The incident that set this order, 2026-12-15: the agent Hestia reads the owner's
 | C5 | Recurring tasks | Salesforce, Pipedrive, Zoho | A task can repeat every N days, weeks or months; marking it done creates the next one. | Shipped (#43) |
 | C6 | Typed custom fields | All of them | Declare a field per entity (text, number, date, choice, yes/no) so agents write the same key and type every time; undeclared keys still work. | Planned |
 | C7 | Deal contacts and relationships | Salesforce, HubSpot, Attio | Several people on one deal with a role (buyer, champion, signer), and links between people (introduced by, reports to). | Planned |
-| C8 | Inbound email log | All of them (inbox sync) | Record an email the person received, with its Message-ID so the same one is never logged twice, so a reply moves the cadence clock. acrm still does not read the inbox itself. | Planned |
+| C8 | Inbound email log | All of them (inbox sync) | Record an email the person received, with its Message-ID so the same one is never logged twice, so a reply moves the cadence clock. acrm still does not read the inbox itself. | Shipped (#45) |
 | C9 | Saved views | All of them | Store a named filter (`view save`), run it by name. | Planned |
 | C10 | CSV import and export | All of them | Read and write CSV directly, next to JSONL. | Planned |
 | C11 | Several pipelines | Pipedrive, HubSpot | More than one list of deal stages (sales, partnerships, hiring). | Planned |
