@@ -3,6 +3,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { getPolicy } from './policy.ts';
 import { pipelineByName, pipelineName, pipelineOf, stagesHint } from './pipelines.ts';
+import { checkDealAgainstItems } from './products.ts';
 import { crudCommands, EXTERNAL_FIELD, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
@@ -46,6 +47,7 @@ export const dealSpec: EntitySpec = {
   ],
   beforeWrite(ctx, existing, values) {
     const out = { ...values };
+    if (existing !== undefined) checkDealAgainstItems(ctx.db, existing, out);
     const moved = Object.hasOwn(out, 'pipeline_id') && (existing === undefined || out.pipeline_id !== existing.pipeline_id);
     const pipeline = pipelineOf(ctx.db, (Object.hasOwn(out, 'pipeline_id') ? out.pipeline_id : existing?.pipeline_id ?? null) as string | null);
     if (!existing) {

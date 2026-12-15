@@ -9,7 +9,7 @@ import { validationError } from '../core/pipeline.ts';
 
 type Row = Record<string, unknown>;
 
-const ENTITIES = ['person', 'company', 'deal', 'activity', 'task', 'stakeholder', 'relation'];
+const ENTITIES = ['person', 'company', 'deal', 'activity', 'task', 'stakeholder', 'relation', 'product', 'item'];
 const PAGE = 500;
 const MAX_ROWS = 100_000;
 /** Columns an import would not take back, left out so a file can go round: when it was made and changed is the CRM's to say. */
@@ -19,11 +19,11 @@ const codeOf = (e: unknown): string => (e as { code?: string }).code ?? 'unknown
 
 const exportCsv: CommandDef = {
   name: 'csv export', kind: 'read', role: 'reader',
-  summary: `Write the records of one entity (person, company, deal, activity, task, stakeholder, relation) to a CSV file a spreadsheet opens, file mode 0600: one column per field, tags joined with "; ", each custom key a custom.<key> column. --filter takes the same filters as that entity's list. A cell that starts like a formula (=, +, -, @) gets a leading apostrophe, so a spreadsheet never runs it; importing strips it. At most ${MAX_ROWS} rows. To import, \`acrm batch --file people.csv --run "person upsert"\`. Returns the path, the columns and the row count`,
+  summary: `Write the records of one entity (person, company, deal, activity, task, stakeholder, relation, product, item) to a CSV file a spreadsheet opens, file mode 0600: one column per field, tags joined with "; ", each custom key a custom.<key> column. --filter takes the same filters as that entity's list. A cell that starts like a formula (=, +, -, @) gets a leading apostrophe, so a spreadsheet never runs it; importing strips it. At most ${MAX_ROWS} rows. To import, \`acrm batch --file people.csv --run "person upsert"\`. Returns the path, the columns and the row count`,
   args: {
     type: 'object', additionalProperties: false, required: ['entity'],
     properties: {
-      entity: { type: 'string', enum: ENTITIES, description: 'which records: person, company, deal, activity, task, stakeholder or relation' },
+      entity: { type: 'string', enum: ENTITIES, description: 'which records: person, company, deal, activity, task, stakeholder, relation, product or item' },
       filter: { type: 'object', description: 'the arguments of `<entity> list` that pick the rows, such as {"tags_any":["vip"]} or {"stage":"proposal"}; all rows when left out' },
       out: { type: 'string', minLength: 1, maxLength: 4096, description: 'an absolute path for the new file, in a directory that exists, outside the acrm program directory and not directly in the home directory; default <home>/exports/<entity>-<time>.csv' },
     },

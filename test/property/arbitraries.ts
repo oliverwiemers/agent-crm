@@ -6,7 +6,7 @@ import type { Envelope, Globals } from '../../src/core/types.ts';
 import type { TestEnv } from '../helpers.ts';
 
 /** The ids that exist right now (`tiers` holds names, the way a command names a tier) (re-read from the database after every action, so it cannot drift) and the successful ops that changed rows. */
-export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; templates: string[]; fields: string[]; stakeholders: string[]; relations: string[]; tiers: string[]; ops: string[]; batchOps: string[]; keyDir: string; keysIssued: number }
+export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; templates: string[]; fields: string[]; stakeholders: string[]; relations: string[]; products: string[]; items: string[]; tiers: string[]; ops: string[]; batchOps: string[]; keyDir: string; keysIssued: number }
 /** The model's lists of ids (or names), the things an action can point at. */
 type IdKind = Exclude<keyof Model, 'keyDir' | 'keysIssued' | 'batchOps'>;
 export type Action = { command: string; args: (m: Model) => Record<string, unknown>; globals?: Globals };
@@ -190,6 +190,22 @@ const VIEW_SHAPES: [string, Record<string, unknown>][] = [
 const viewSave = fc.record({ n: fc.nat(VIEW_NAMES.length - 1), s: fc.nat(VIEW_SHAPES.length - 1) })
   .map((r) => action('view save', () => ({ name: VIEW_NAMES[r.n]!, command: VIEW_SHAPES[r.s]![0], filter: VIEW_SHAPES[r.s]![1] })));
 const viewDelete = fc.nat(VIEW_NAMES.length - 1).map((n) => action('view delete', () => ({ name: VIEW_NAMES[n]! })));
+// Products and line items: prices that are fine, zero or negative; lines from a product (whose currency may not be the deal's) or free,
+// with quantities and discounts on and past the edges. A deal with lines refuses a direct amount change, so deal update meets that too.
+const SKUS = ['SEAT', 'SETUP', 'HOUR'];
+const priceArb = fc.oneof(fc.integer({ min: 0, max: 500 }), amount, fc.constant(-1));
+const productAdd = fc.record({ name: text, sku: maybe(fc.constantFrom(...SKUS)), price: priceArb, currency: maybe(currency), active: maybe(fc.boolean()) })
+  .map((r) => action('product add', () => strip({ name: r.name, sku: r.sku, price: r.price, currency: r.currency, active: r.active })));
+const productUpdate = fc.record({ i: index, name: maybe(text), price: maybe(priceArb), active: maybe(fc.boolean()) })
+  .map((r) => action('product update', (m) => strip({ id: pick(m, 'products', r.i), name: r.name, price: r.price, active: r.active })));
+const productDelete = fc.record({ i: index, force: fc.boolean() }).map((r) => action('product delete', (m) => ({ id: pick(m, 'products', r.i), force: r.force })));
+const productUpsert = fc.record({ sku: fc.constantFrom(...SKUS), name: maybe(text), price: maybe(priceArb) })
+  .map((r) => action('product upsert', () => strip({ sku: r.sku, name: r.name ?? 'Upserted', price: r.price ?? 5 })));
+const itemAdd = fc.record({ d: index, p: maybe(index), name: maybe(text), price: maybe(priceArb), qty: maybe(fc.constantFrom(1, 2, 0.5, 0)), disc: maybe(fc.constantFrom(0, 10, 100, 150)) })
+  .map((r) => action('item add', (m) => strip({ deal_id: pick(m, 'deals', r.d), product_id: r.p === undefined ? undefined : ref(m, 'products', r.p), name: r.name ?? (r.p === undefined ? 'Line' : undefined), unit_price: r.price ?? (r.p === undefined ? 10 : undefined), quantity: r.qty, discount_percent: r.disc })));
+const itemUpdate = fc.record({ i: index, qty: maybe(fc.constantFrom(1, 3, 0)), price: maybe(priceArb), disc: maybe(fc.constantFrom(0, 25, 101)) })
+  .map((r) => action('item update', (m) => strip({ id: pick(m, 'items', r.i), quantity: r.qty ?? (r.price === undefined && r.disc === undefined ? 2 : undefined), unit_price: r.price, discount_percent: r.disc })));
+const itemDelete = index.map((i) => action('item delete', (m) => ({ id: pick(m, 'items', i) })));
 const personErase = index.map((i) => action('person erase', (m) => ({ id: pick(m, 'people', i) }), { reason: 'deletion request', ...ATTESTED }));
 
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
@@ -320,6 +336,8 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: personErase },
   { weight: 2, arbitrary: viewSave }, { weight: 2, arbitrary: viewDelete },
   { weight: 1, arbitrary: dealPipeline }, { weight: 2, arbitrary: pipelineAdd }, { weight: 2, arbitrary: pipelineUpdate }, { weight: 1, arbitrary: pipelineDelete },
+  { weight: 2, arbitrary: productAdd }, { weight: 1, arbitrary: productUpdate }, { weight: 1, arbitrary: productDelete }, { weight: 1, arbitrary: productUpsert },
+  { weight: 3, arbitrary: itemAdd }, { weight: 2, arbitrary: itemUpdate }, { weight: 2, arbitrary: itemDelete },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
@@ -336,13 +354,13 @@ export const actionArb: fc.Arbitrary<Action> = fc.tuple(
   globals: { ...(n === 0 && !ADMIN_ONLY.test(a.command) ? { as: 'wrt' } : {}), ...(key ? { idempotencyKey: key } : {}), ...a.globals },
 }));
 
-const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], templates: [], fields: [], stakeholders: [], relations: [], tiers: [], ops: [], batchOps: [], keyDir: '', keysIssued: 0 });
+const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], templates: [], fields: [], stakeholders: [], relations: [], products: [], items: [], tiers: [], ops: [], batchOps: [], keyDir: '', keysIssued: 0 });
 
 /** Re-reads the live ids and the ops that changed rows (setup and migrations excluded) from the database. */
 function refresh(db: DatabaseSync, m: Model): void {
   const ids = (table: string): string[] => (db.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as { id: string }[]).map((r) => r.id);
   m.people = ids('people'); m.companies = ids('companies'); m.deals = ids('deals'); m.activities = ids('activities'); m.tasks = ids('tasks'); m.templates = ids('email_templates');
-  m.stakeholders = ids('stakeholders'); m.relations = ids('relations');
+  m.stakeholders = ids('stakeholders'); m.relations = ids('relations'); m.products = ids('products'); m.items = ids('line_items');
   m.fields = (db.prepare('SELECT entity, key FROM custom_fields ORDER BY entity, key').all() as { entity: string; key: string }[]).map((r) => `${r.entity}:${r.key}`);
   m.tiers = (db.prepare('SELECT name FROM tiers ORDER BY name').all() as { name: string }[]).map((r) => r.name);
   m.ops = (db.prepare("SELECT id FROM audit_op WHERE ok = 1 AND change_count > 0 AND command NOT LIKE 'system.%' AND command != 'setup' ORDER BY seq").all() as { id: string }[]).map((r) => r.id);
@@ -374,7 +392,7 @@ export async function seedFixture(env: TestEnv, tag: string): Promise<Fixture> {
 export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?(index: number): void; after?(call: Call, index: number): Promise<void> | void; run?(command: string, args: Record<string, unknown>, globals: Globals): Promise<Envelope> } = {}): Promise<Call[]> {
   await addAgents(env);
   const seed = await seedFixture(env, '0');
-  // A declared field, a person on the seed deal, a relation, a template, a view and a pipeline from the start, so the update and delete actions have something to aim at;
+  // A declared field, a person on the seed deal, a relation, a template, a view, a pipeline, a product and a deal with a line item from the start, so the update and delete actions have something to aim at;
   // no generated custom value uses the field's key.
   await env.ok('field add', { entity: 'person', key: 'birthday', type: 'date' });
   const partner = (await env.ok('person add', { name: 'Seed partner' })).id;
@@ -383,6 +401,8 @@ export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?
   await env.ok('template add', { name: 'seed', subject: 'Hello {{first_name|there}}', body_text: 'Hi {{name|there}}' });
   await env.ok('view save', { name: 'hot', command: 'deal list', filter: { open: true } });
   await env.ok('pipeline add', { name: 'hiring', stages: HIRING_STAGES });
+  const seat = (await env.ok('product add', { name: 'Seed seat', sku: 'SEAT', price: 49 })).id;
+  await env.ok('item add', { deal_id: (await env.ok('deal add', { title: 'Seed order' })).id, product_id: seat, quantity: 2 });
   const reader = env.openRaw();
   try {
     const model = emptyModel();

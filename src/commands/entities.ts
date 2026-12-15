@@ -67,9 +67,11 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'erasures', prefix: 'era', group: 'person' },
   { table: 'views', prefix: 'view', group: 'view' },
   { table: 'pipelines', prefix: 'pip', group: 'pipeline' },
+  { table: 'products', prefix: 'prod', group: 'product' },
+  { table: 'line_items', prefix: 'item', group: 'item' },
 ];
 
-const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text']);
+const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text', 'active']);
 /** The `external` field of every marked record. */
 export const EXTERNAL_FIELD: FieldSpec = {
   name: 'external', type: 'boolean', filter: true,
@@ -175,6 +177,8 @@ export function referencesTo(db: DatabaseSync, table: string, id: string): { tab
 
 /** The tables whose rows are only links (a person on a deal, two people related): a forced delete removes such a row instead of clearing its link. */
 export const LINK_TABLES = new Set(['stakeholders', 'relations']);
+/** Rows that belong to the record they point at (a deal's line items): a forced delete of that record removes them with it. */
+const OWNED_BY = new Set(['line_items.deal_id']);
 
 /**
  * Deletes one row. Rows that point at it block the delete unless `force`: then the pointing column is cleared, an activity
@@ -190,7 +194,7 @@ export function deleteRow(ctx: HandlerCtx, table: string, id: string, force: boo
   const deleted: string[] = [id];
   const unlinked: string[] = [];
   for (const ref of refs) {
-    if (LINK_TABLES.has(ref.table)) {
+    if (LINK_TABLES.has(ref.table) || OWNED_BY.has(`${ref.table}.${ref.column}`)) {
       if (!deleted.includes(ref.id)) { ctx.db.prepare(`DELETE FROM ${q(ref.table)} WHERE id = ?`).run(ref.id); deleted.push(ref.id); }
       continue;
     }
