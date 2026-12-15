@@ -14,7 +14,7 @@ The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-cr
 
 ## What your agents can do with it
 
-- Keep people, companies, deals, tasks and notes, and find them again by name, tags, custom fields, dates or words in a note, sorted any way you like.
+- Keep people, companies, deals, tasks (repeating ones too) and notes, and find them again by name, tags, custom fields, dates or words in a note, sorted any way you like.
 - Start each session with a short brief: which people are due a call, email or meeting (you give each person a tier, such as every 3, 7 or 30 days), what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
 - Import a list of contacts in one step, all or nothing (the agent first turns your spreadsheet into one JSON object per line).
 - Report on the pipeline (open value per stage, weighted by the win odds you set), on deals won and lost per month, and on calls, emails and meetings per agent or person.

@@ -50,7 +50,7 @@ Prefer `upsert` over `add`: it matches people by email and companies by domain, 
 {{ACRM_BIN}} person upsert --name "Ada Lovelace" --email ada@example.com --reason "met at the conference" --as {{AGENT_NAME}}
 {{ACRM_BIN}} company upsert --name "Analytical Engines Ltd" --domain engines.example --as {{AGENT_NAME}}
 {{ACRM_BIN}} deal add --title "Pilot, 20 seats" --amount 12000 --as {{AGENT_NAME}}
-{{ACRM_BIN}} task add --title "Send the quote" --due-at 2026-03-01T09:00:00Z --as {{AGENT_NAME}}
+{{ACRM_BIN}} task add --title "Check in with Ada" --due-at 2026-03-01T09:00:00Z --repeat 2w --as {{AGENT_NAME}}
 {{ACRM_BIN}} activity add --kind call --body "Intro call, wants a quote" --person-id per_<id> --as {{AGENT_NAME}}
 ```
 
