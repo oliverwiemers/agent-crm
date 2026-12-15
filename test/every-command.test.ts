@@ -124,6 +124,11 @@ const TABLE: Table = {
   'person merge': (f) => ({ args: { id: f.person, from: f.person2 } }),
   'company merge': (f) => ({ args: { id: f.company, from: f.company2 } }),
   'company tree': (f) => ({ args: { id: f.company } }),
+  'view save': () => ({ args: { name: 'open-deals', command: 'deal list', filter: { open: true } }, unique: 'name' }),
+  'view get': () => ({ args: { name: 'kept' } }),
+  'view list': () => ({ args: {} }),
+  'view run': () => ({ args: { name: 'kept' } }),
+  'view delete': () => ({ args: { name: 'to-delete' } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
   'stakeholder delete': (f) => ({ args: { id: f.stakeholder } }),
   'relation delete': (f) => ({ args: { id: f.relation } }),
@@ -175,6 +180,8 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
     await env.ok('field add', { entity, key: `gone_${entity}`, type: 'text' });
   }
   await env.ok('field add', { entity: 'person', key: 'gone', type: 'number' });
+  await env.ok('view save', { name: 'kept', command: 'person list', filter: { limit: 5 } });
+  await env.ok('view save', { name: 'to-delete', command: 'search', filter: { query: 'ada' } });
   // the op that made a company, for audit show and audit revert
   await env.ok('company add', { name: 'To undo', domain: 'undo.example' });
   const ops = await env.ok('audit log', { command: 'company add', limit: 1 });
