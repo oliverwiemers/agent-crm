@@ -67,6 +67,7 @@ function scanList(base: CommandDef): CommandDef {
       const { before_id: beforeId, ...rest } = args;
       if (beforeId !== undefined) {
         if (rest.cursor !== undefined) throw new AcrmError('validation', 'before_id and cursor both say where to continue', 'pass only one of them: before_id <the last id of the page>, or cursor <next_cursor>');
+        if (rest.sort !== undefined || rest.order !== undefined) throw new AcrmError('validation', 'before_id continues the newest-first order, not a sorted list', 'page a sorted list with --cursor <next_cursor>, or leave out --sort and --order');
         const at = getRow(ctx.db, 'activities', beforeId);
         if (!at) throw new AcrmError('not_found', `no activity with id "${cutText(beforeId, 100)}" to continue after`, 'start again without --before-id: run `acrm activity list --limit 50`');
         rest.cursor = encodeCursor(at);

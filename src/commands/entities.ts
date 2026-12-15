@@ -6,6 +6,7 @@ import { addressForm, cutText } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
 import { q } from '../core/triggers.ts';
+import { UTC_POINT_MAX_CHARS, UTC_POINT_FORMS, utcPoint } from '../core/clock.ts';
 
 type Row = Record<string, unknown>;
 
@@ -339,6 +340,50 @@ export function encodeCursor(row: Row): string {
   return Buffer.from(JSON.stringify([row.created_at, row.id])).toString('base64url');
 }
 
+const MAX_CUSTOM_FILTERS = 20;
+const TIME_FILTERS = [
+  { name: 'created_since', column: 'created_at', op: '>=', edge: 'start', what: 'added at or after' },
+  { name: 'created_until', column: 'created_at', op: '<=', edge: 'end', what: 'added at or before' },
+  { name: 'updated_since', column: 'updated_at', op: '>=', edge: 'start', what: 'last changed at or after' },
+  { name: 'updated_until', column: 'updated_at', op: '<=', edge: 'end', what: 'last changed at or before' },
+] as const;
+const TAG_FILTERS = [
+  { name: 'tags_all', what: 'every one of these tags', sql: (n: number) => `(SELECT COUNT(DISTINCT j.value) FROM json_each(tags) j WHERE j.value IN (SELECT value FROM json_each(?))) = ${n}` },
+  { name: 'tags_any', what: 'at least one of these tags', sql: () => 'EXISTS (SELECT 1 FROM json_each(tags) j WHERE j.value IN (SELECT value FROM json_each(?)))' },
+  { name: 'tags_none', what: 'none of these tags', sql: () => 'NOT EXISTS (SELECT 1 FROM json_each(tags) j WHERE j.value IN (SELECT value FROM json_each(?)))' },
+] as const;
+const timeHint = (name: string): string => `give --${name.replaceAll('_', '-')} as ${UTC_POINT_FORMS}`;
+
+/** The columns a list can be sorted by: the times, and every plain field. */
+function sortable(spec: EntitySpec): { name: string; text: boolean }[] {
+  const out = [{ name: 'created_at', text: false }, { name: 'updated_at', text: false }];
+  for (const f of spec.fields) {
+    if (['string', 'integer', 'number', 'boolean'].includes(f.type) && !f.byName && !out.some((o) => o.name === f.name)) out.push({ name: f.name, text: f.type === 'string' });
+  }
+  return out;
+}
+
+/** A custom value as json_each gives it: the type and the value to compare. */
+function customMatch(v: unknown): { types: string[]; value: SQLInputValue } {
+  if (typeof v === 'string') return { types: ['text'], value: v };
+  if (typeof v === 'number') return { types: ['integer', 'real'], value: v };
+  if (typeof v === 'boolean') return { types: [v ? 'true' : 'false'], value: v ? 1 : 0 };
+  throw new AcrmError('validation', 'a custom filter value must be a string, a number, true, false or null', 'compare one custom key at a time with a plain value, for example --custom \'{"source":"import"}\'');
+}
+
+/** The cursor of a sorted list: where the next page starts. */
+function decodeSortCursor(cursor: string, sort: string, order: string): number {
+  try {
+    const v = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown;
+    if (typeof v === 'object' && v !== null && !Array.isArray(v)) {
+      const c = v as { s?: unknown; o?: unknown; n?: unknown };
+      if (c.s === sort && c.o === order && Number.isSafeInteger(c.n) && (c.n as number) > 0) return c.n as number;
+      if (typeof c.s === 'string') throw new AcrmError('validation', 'the cursor belongs to a list with another sort or order', 'repeat the same --sort and --order as the call that gave the cursor, or start again without --cursor');
+    }
+  } catch (e) { if (e instanceof AcrmError) throw e; }
+  throw new AcrmError('validation', 'the cursor is not valid', 'pass the next_cursor value from the previous list result unchanged');
+}
+
 function decodeCursor(cursor: string): [string, string] {
   try {
     const v = JSON.parse(Buffer.from(cursor, 'base64url').toString('utf8')) as unknown;
@@ -353,16 +398,32 @@ export function listCommand(spec: EntitySpec): CommandDef {
     limit: { type: 'integer', minimum: 1, maximum: MAX_LIMIT, description: `page size, default ${DEFAULT_LIMIT}` },
     cursor: { type: 'string', maxLength: 500, description: 'next_cursor from the previous page' },
   };
-  if (spec.fields.some((f) => f.type === 'tags')) properties.tag = { type: 'string', maxLength: 100, description: 'only records carrying this tag' };
+  const tagged = spec.fields.some((f) => f.type === 'tags');
+  const customised = spec.fields.some((f) => f.type === 'custom');
+  if (tagged) {
+    properties.tag = { type: 'string', maxLength: 100, description: 'only records carrying this tag' };
+    for (const t of TAG_FILTERS) properties[t.name] = { type: 'array', items: { type: 'string', minLength: 1, maxLength: 100 }, minItems: 1, maxItems: MAX_TAGS, description: `only records carrying ${t.what}` };
+  }
+  if (customised) properties.custom = { type: 'object', description: `only records whose custom fields hold these values, such as {"source":"import"}; null means the key is not set; at most ${MAX_CUSTOM_FILTERS} keys` };
   const filters = spec.fields.filter((f) => f.filter);
   for (const f of filters) properties[f.name] = { ...fieldSchema({ ...f, required: false, nullable: false }, false), description: `only records whose ${f.name} equals this` };
   for (const [name, extra] of Object.entries(spec.extraFilters ?? {})) properties[name] = extra.schema;
+  for (const t of TIME_FILTERS) properties[t.name] = { type: 'string', maxLength: UTC_POINT_MAX_CHARS, description: `only records ${t.what} this UTC date (a date means the ${t.edge} of that day) or time` };
+  const columns = sortable(spec);
+  properties.sort = { type: 'string', enum: columns.map((c) => c.name), description: 'sort by this column instead of newest first; empty values come last' };
+  properties.order = { type: 'string', enum: ['asc', 'desc'], description: 'with sort: asc (the default) or desc' };
 
   return {
     name: `${spec.name} list`, kind: 'read', role: 'reader',
-    summary: `List ${spec.table}, newest first, ${DEFAULT_LIMIT} per page; filter with q, tag and field filters`,
+    summary: `List ${spec.table}, newest first, ${DEFAULT_LIMIT} per page; filter with q${tagged ? ', tag, tags_all, tags_any, tags_none' : ''}${customised ? ', custom' : ''}, field filters and created or updated time; sort by any column`,
     args: { type: 'object', additionalProperties: false, properties },
-    examples: [`acrm ${spec.name} list --as me`, `acrm ${spec.name} list --q ada --limit 20 --as me`, `acrm ${spec.name} list --cursor <next_cursor> --as me`],
+    argHints: Object.fromEntries(TIME_FILTERS.map((t) => [t.name, timeHint(t.name)])),
+    examples: [
+      `acrm ${spec.name} list --as me`, `acrm ${spec.name} list --q ada --limit 20 --as me`, `acrm ${spec.name} list --cursor <next_cursor> --as me`,
+      ...(tagged ? [`acrm ${spec.name} list --tags-all vip --tags-all investor --tags-none churned --as me`] : []),
+      ...(customised ? [`acrm ${spec.name} list --custom '{"source":"import"}' --updated-since 2026-03-01 --as me`] : []),
+      `acrm ${spec.name} list --sort ${columns[2]?.name ?? 'updated_at'} --order asc --as me`,
+    ],
     handler(ctx, args) {
       ensureLowerFunction(ctx.db);
       const where: string[] = [];
@@ -374,6 +435,29 @@ export function listCommand(spec: EntitySpec): CommandDef {
       if (args.tag !== undefined) {
         where.push('EXISTS (SELECT 1 FROM json_each(tags) WHERE value = ?)');
         params.push(args.tag);
+      }
+      for (const t of TAG_FILTERS) {
+        if (args[t.name] === undefined) continue;
+        const wanted = [...new Set(args[t.name] as string[])];
+        where.push(t.sql(wanted.length));
+        params.push(JSON.stringify(wanted));
+      }
+      if (args.custom !== undefined) {
+        const entries = Object.entries(args.custom as Row);
+        if (entries.length > MAX_CUSTOM_FILTERS) throw new AcrmError('validation', `custom filters at most ${MAX_CUSTOM_FILTERS} keys`, 'filter on fewer custom keys');
+        for (const [key, v] of entries) {
+          if (v === null) { where.push('NOT EXISTS (SELECT 1 FROM json_each(custom) j WHERE j.key = ?)'); params.push(key); continue; }
+          const m = customMatch(v);
+          where.push(`EXISTS (SELECT 1 FROM json_each(custom) j WHERE j.key = ? AND j.type IN (${m.types.map(() => '?').join(', ')}) AND j.value = ?)`);
+          params.push(key, ...m.types, m.value);
+        }
+      }
+      for (const t of TIME_FILTERS) {
+        if (args[t.name] === undefined) continue;
+        const point = utcPoint(String(args[t.name]), t.edge);
+        if (point === null) throw new AcrmError('validation', `${t.name} "${cutText(String(args[t.name]), 30)}" is not a UTC date or time in the accepted form`, timeHint(t.name));
+        where.push(`${q(t.column)} ${t.op} ?`);
+        params.push(point);
       }
       for (const f of filters) {
         if (args[f.name] === undefined) continue;
@@ -390,12 +474,25 @@ export function listCommand(spec: EntitySpec): CommandDef {
         const clause = extra.clause(ctx, args[name]);
         if (clause) { where.push(clause.sql); params.push(...clause.params); }
       }
+      const limit: number = args.limit ?? DEFAULT_LIMIT;
+      const whereSql = where.length ? ` WHERE ${where.join(' AND ')}` : '';
+      if (args.sort !== undefined || args.order !== undefined) {
+        // A sorted list pages by position: the cursor holds the sort, the order and where the next page starts.
+        const column = columns.find((c) => c.name === (args.sort ?? 'created_at'))!;
+        const order: 'asc' | 'desc' = args.order ?? 'asc';
+        const offset = args.cursor === undefined ? 0 : decodeSortCursor(args.cursor, column.name, order);
+        const dir = order === 'asc' ? 'ASC' : 'DESC';
+        const rows = ctx.db.prepare(`SELECT * FROM ${q(spec.table)}${whereSql} ORDER BY (${q(column.name)} IS NULL), ${q(column.name)}${column.text ? ' COLLATE NOCASE' : ''} ${dir}, id ${dir} LIMIT ? OFFSET ?`)
+          .all(...params, limit + 1, offset).map((r) => ({ ...r })) as Row[];
+        const page = rows.slice(0, limit);
+        const next = rows.length > limit ? Buffer.from(JSON.stringify({ s: column.name, o: order, n: offset + limit })).toString('base64url') : null;
+        return { items: page.map((r) => shown(ctx.db, spec, present(r))), next_cursor: next };
+      }
       if (args.cursor !== undefined) {
         const [at, id] = decodeCursor(args.cursor);
         where.push('(created_at < ? OR (created_at = ? AND id < ?))');
         params.push(at, at, id);
       }
-      const limit: number = args.limit ?? DEFAULT_LIMIT;
       const rows = ctx.db.prepare(`SELECT * FROM ${q(spec.table)}${where.length ? ` WHERE ${where.join(' AND ')}` : ''} ORDER BY created_at DESC, id DESC LIMIT ?`)
         .all(...params, limit + 1).map((r) => ({ ...r })) as Row[];
       const page = rows.slice(0, limit);
