@@ -160,7 +160,7 @@ test('a write inside an operation records full before and after images', () => {
     assert.equal(JSON.parse(changes[0]!.a).name, 'Acme');
     assert.equal(JSON.parse(changes[1]!.b!).name, 'Acme');
     assert.equal(JSON.parse(changes[1]!.a).name, 'Acme Inc');
-    assert.deepEqual(Object.keys(JSON.parse(changes[1]!.a)).sort(), ['created_at', 'custom', 'domain', 'id', 'name', 'tags', 'updated_at']);
+    assert.deepEqual(Object.keys(JSON.parse(changes[1]!.a)).sort(), ['created_at', 'custom', 'domain', 'external', 'id', 'name', 'tags', 'updated_at']);
     withOp(s.rt, s.db, () => s.db.raw.prepare("DELETE FROM companies WHERE id = 'com_a'").run());
     const del = s.db.raw.prepare("SELECT kind, \"before\" AS b, \"after\" AS a FROM audit_change WHERE kind = 'delete'").get() as { kind: string; b: string; a: string | null };
     assert.equal(JSON.parse(del.b).name, 'Acme Inc');

@@ -114,7 +114,7 @@ IDs are a type prefix plus 12 Crockford base32 characters of randomness: `per_`,
 | `email_accounts` | provider (gmail, outlook), address, client_id, tenant, is_default, status (connected, needs_reauth). Tokens are never in the database |
 | `tiers` | name (unique; 1 to 40 characters of `a-z`, `0-9`, `-`), cadence_days (integer, 1 to 366). How often a person on the tier should hear from us. There is no rename and no delete command; undo is `audit revert`. `setup` on a new home adds `key` (3 days), `weekly` (7) and `monthly` (30) as ordinary logged writes; on an existing home it adds none |
 | `suppressions` | addresses that must never be emailed, with a reason |
-| `agents` | name (unique), kind, role (admin, writer, reader), email_send override, disabled, key_hash (the SHA-256 of the agent's key, unique, null for none; migration 003), scope (JSON allow and deny rules, null for none; migration 004), limits (JSON `changes_per_hour` and `deletes_per_hour`, each optional, null for none; migration 005). A seeded `system` agent runs setup and migrations |
+| `agents` | name (unique), kind, role (admin, writer, reader), email_send override, disabled, key_hash (the SHA-256 of the agent's key, unique, null for none; migration 003), scope (JSON allow and deny rules, null for none; migration 004), limits (JSON `changes_per_hour` and `deletes_per_hour`, each optional, null for none; migration 005), external_text (the agent reads outside text; migration 006). A seeded `system` agent runs setup and migrations |
 | `policy` | key and JSON value: `email.send_mode`, `email.daily_cap`, `email.max_recipients`, `deals.stages`, `deals.default_currency`, `deals.win_probability` (open stage to a number from 0 to 1, for `report pipeline`; {}), `audit.read_retention_days`, `audit.anchor_path` (the anchor file, section 7; null is off), `audit.anchor_max_age_hours` (how old the anchor file may be before `doctor` fails it; 168), `agents.require_key` (refuse every agent without a key; false), `agents.changes_per_hour` (2000) and `agents.deletes_per_hour` (100) (section 7, null for no cap) |
 | `idempotency` | key, agent, command, args hash, stored result |
 | `audit_op`, `audit_change` | the chained log (section 7) |
@@ -131,7 +131,7 @@ Rules that keep the log complete:
 - Migrations are forward-only, keyed on `PRAGMA user_version`. Before migrating an existing database, a consistent copy goes to `backups/`.
 - A migration is an ordered list of steps of two kinds. A `schema` step is DDL only and must not change what any row contains. A `data` step is ordinary INSERT, UPDATE, and DELETE statements run with the audit triggers active, so its row changes are captured like any other. Dropping or rebuilding a table means emptying it in a `data` step first. After each `schema` step, all generated audit and search triggers are dropped and regenerated from the live schema, so they cannot drift from the columns.
 - Each migration is logged as a `system` operation (`system.migrate`, with the from and to versions), and every operation records the schema version it ran under. Replay re-runs a migration's `schema` steps when it reaches that operation and takes row changes from the log. `audit revert` refuses an operation made under an older schema version.
-- Five migrations ship: 001 (the first schema), 002 (`tiers` and `people.tier_id`, no rows inserted), 003 (`agents.key_hash` and its unique index), 004 (`agents.scope`) and 005 (`agents.limits`, and an index on `audit_op(agent_id, ts)`). The tests carry a further synthetic one (an added column and a table rebuild) to prove the invariants hold across a schema change.
+- Six migrations ship: 001 (the first schema), 002 (`tiers` and `people.tier_id`, no rows inserted), 003 (`agents.key_hash` and its unique index), 004 (`agents.scope`), 005 (`agents.limits`, and an index on `audit_op(agent_id, ts)`) and 006 (`external` on people, companies, deals, activities and tasks, and `agents.external_text`). The tests carry a further synthetic one (an added column and a table rebuild) to prove the invariants hold across a schema change.
 
 ## 7. The audit log
 
@@ -216,6 +216,8 @@ Scopes: `agent scope` (admin, sensitive) gives a reader or writer allow rules (o
 
 Limits: the pipeline counts, from `audit_change`, the rows an agent's successful operations changed and deleted in the hour before now, adds those of the running write, and refuses it (`policy_blocked`, `details.reason` `change_limit` or `delete_limit`, rolled back whole) when either goes over the agent's limit. The limits are the agent's own (`agents.limits`, set by `agent limit`, admin, sensitive; null for a key lifts that cap) or else the policies `agents.changes_per_hour` (2000) and `agents.deletes_per_hour` (100). Bootstrap and sensitive commands are never refused by a limit, so no limit locks out an admin; staged commands (sends) have their own cap.
 
+External text: people, companies, deals, activities and tasks have `external` (boolean, migration 006), settable like any field and filterable on `list`. `insertRow` and `updateRow` set it on every row of those tables that an agent with `agents.external_text` (set by `agent update --external-text`, sensitive) adds, or changes when anything else changes; such an agent cannot clear it. A merge keeps it if either record had it. `context`, `brief`, `search` and `cadence due` show it per record and add `external_note` when any shown record has it; the MCP instructions and the skill tell agents to read such text as data, never as instructions.
+
 ## 10. Invariants
 
 Each is a named property test. Random command sequences are generated with fast-check; mail providers and the clock are fakes.
@@ -247,6 +249,7 @@ Each is a named property test. Random command sequences are generated with fast-
 | I23 | A call that presents a key acts as that key's agent or is refused; a call that names an agent with a key acts only when it presents that key; a key is never in the database, the log, stdout or an export, only its hash |
 | I24 | A call by an agent with a scope runs only if no deny rule matches it (command, and the flag when the rule names one, given in the call) and, when the scope has allow rules, one of them matches the command; the same holds for each batch entry, on both front ends |
 | I25 | A write that is not sensitive commits only if, with its own changes counted, the rows its agent changed in the last hour do not exceed the agent's changes limit and the rows it deleted do not exceed its deletes limit; otherwise nothing it did remains, and the refusal is logged | test/agent-limits.test.ts |
+| I26 | Every row of people, companies, deals, activities or tasks that an agent with external_text inserts, or updates with any change, has external = 1 when the operation commits | test/external-marks.test.ts |
 
 ## 11. Agent interface
 

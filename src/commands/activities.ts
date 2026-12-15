@@ -2,7 +2,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
 import { UTC_POINT_FORMS, UTC_POINT_MAX_CHARS, utcPoint } from '../core/clock.ts';
 import { cutText } from '../core/validate.ts';
-import { crudCommands, encodeCursor, getRow } from './entities.ts';
+import { crudCommands, encodeCursor, EXTERNAL_FIELD, getRow } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 
 export const KINDS = ['note', 'call', 'meeting', 'email', 'other'];
@@ -20,6 +20,7 @@ export const activitySpec: EntitySpec = {
     { name: 'deal_id', type: 'string', ref: 'deals', filter: true, maxLength: 100 },
     { name: 'email_id', type: 'string', settable: false },
     { name: 'created_by_agent', type: 'string', settable: false },
+    EXTERNAL_FIELD,
   ],
   extraFilters: {
     since: {

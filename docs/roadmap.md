@@ -22,7 +22,7 @@ The incident that set this order, 2026-12-15: the agent Hestia reads the owner's
 | T2 | Agent scopes | Per agent, a list of allowed and refused commands and arguments, enforced by acrm for the CLI, MCP and every batch entry, on reads and writes. `* delete`, `email *`, `deal *`, `policy *` and `person update --do-not-email` are each one rule. This replaces wrapper scripts like Hestia's. | Shipped (#36) |
 | T3 | Write limits per agent | A cap on writes and deletes per agent per hour, so an agent that runs away (or was told to "clean up the CRM") stops early. Counted from the log, like the email daily cap. | Shipped (#39) |
 | T4 | Key recovery from a terminal | A way for the person to replace a lost admin key that an agent without a terminal cannot use. Until then the security page says how to avoid losing one. | Shipped (#40) |
-| T5 | Untrusted text marks | Records created from outside text (an email, a form) carry a `source` mark, and `context` and `brief` show it, so an agent reading a note knows a stranger wrote it. | Planned |
+| T5 | Untrusted text marks | Records created from outside text (an email, a form) carry an `external` mark (set with `--external`, and on everything an agent marked `--external-text` writes), and `context`, `brief` and `search` show it, so an agent reading a note knows a stranger wrote it. | Shipped (#41) |
 
 ## Next: what other CRMs have
 

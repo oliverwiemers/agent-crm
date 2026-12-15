@@ -12,10 +12,10 @@ import { cutText } from '../core/validate.ts';
 export const AGENT_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]{0,62}$';
 export const SYSTEM_AGENT_ID = 'agt_system';
 
-interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; key_hash: string | null; scope: string | null; limits: string | null; created_at: string; updated_at: string }
+interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; key_hash: string | null; scope: string | null; limits: string | null; external_text: number; created_at: string; updated_at: string }
 
 const view = (row: AgentRow) => ({
-  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1, has_key: row.key_hash !== null, scope: readScope(row.scope), limits: readLimits(row.limits),
+  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1, has_key: row.key_hash !== null, scope: readScope(row.scope), limits: readLimits(row.limits), external_text: row.external_text === 1,
   created_at: row.created_at, updated_at: row.updated_at,
 });
 
@@ -80,7 +80,7 @@ const whoami: CommandDef = {
 };
 
 const update: CommandDef = {
-  name: 'agent update', summary: 'Change an agent\'s role, email send mode, or disabled state', kind: 'write', role: 'admin', sensitive: true, positional: ['name'],
+  name: 'agent update', summary: 'Change an agent\'s role, email send mode, disabled state, or external_text (true: it reads text from outside, such as an inbox or the web, so every record it adds or changes is marked external)', kind: 'write', role: 'admin', sensitive: true, positional: ['name'],
   args: {
     type: 'object', required: ['name'], additionalProperties: false,
     properties: {
@@ -88,19 +88,21 @@ const update: CommandDef = {
       role: { type: 'string', enum: ['reader', 'writer', 'admin'] },
       email_send: { type: 'string', enum: ['off', 'ask', 'auto', 'inherit'], description: 'inherit follows the email.send_mode policy' },
       disabled: { type: 'boolean' },
+      external_text: { type: 'boolean', description: 'true: the agent reads text from outside (an inbox, the web, a form), so every record it adds or changes is marked external' },
     },
   },
-  examples: ['acrm agent update wendy --role reader --as me --attest-human "<the person\'s words>"', 'acrm agent update wendy --disabled --as me --attest-human "<the person\'s words>"'],
+  examples: ['acrm agent update hestia --external-text --as me --attest-human "<the person\'s words>"', 'acrm agent update wendy --role reader --as me --attest-human "<the person\'s words>"', 'acrm agent update wendy --disabled --as me --attest-human "<the person\'s words>"'],
   handler(ctx, args) {
     const row = findAgent(ctx.db, args.name);
     if (row.id === SYSTEM_AGENT_ID) throw new AcrmError('permission_denied', 'the system agent cannot be changed', 'change a registered agent instead; `acrm agent list` shows them');
-    if (args.role === undefined && args.email_send === undefined && args.disabled === undefined) {
-      throw new AcrmError('validation', 'nothing to change', 'pass at least one of --role, --email-send, --disabled');
+    if (args.role === undefined && args.email_send === undefined && args.disabled === undefined && args.external_text === undefined) {
+      throw new AcrmError('validation', 'nothing to change', 'pass at least one of --role, --email-send, --disabled, --external-text');
     }
     const next = {
       role: args.role ?? row.role,
       email_send: args.email_send === undefined ? row.email_send : args.email_send === 'inherit' ? null : args.email_send,
       disabled: args.disabled === undefined ? row.disabled : args.disabled ? 1 : 0,
+      external_text: args.external_text === undefined ? row.external_text : args.external_text ? 1 : 0,
     };
     if (next.role === 'admin' && row.role !== 'admin' && row.scope !== null) {
       throw new AcrmError('conflict', `"${row.name}" has a scope, and an admin has none`, `clear its scope first with \`${line('agent scope', `${row.name} --clear`)}\`, then make it an admin`);
@@ -111,8 +113,8 @@ const update: CommandDef = {
       if (others === 0) throw new AcrmError('conflict', `"${row.name}" is the last enabled admin`, `make another agent admin first with \`${line('agent update', '<name> --role admin')}\` (the person approves it), then retry`);
     }
     if (wasEnabledAdmin && row.key_hash !== null && (next.role !== 'admin' || next.disabled === 1)) assertKeyedAdminRemains(ctx.db, row.id);
-    if (next.role !== row.role || next.email_send !== row.email_send || next.disabled !== row.disabled) {
-      ctx.db.prepare('UPDATE agents SET role = ?, email_send = ?, disabled = ?, updated_at = ? WHERE id = ?').run(next.role, next.email_send, next.disabled, ctx.now, row.id);
+    if (next.role !== row.role || next.email_send !== row.email_send || next.disabled !== row.disabled || next.external_text !== row.external_text) {
+      ctx.db.prepare('UPDATE agents SET role = ?, email_send = ?, disabled = ?, external_text = ?, updated_at = ? WHERE id = ?').run(next.role, next.email_send, next.disabled, next.external_text, ctx.now, row.id);
     }
     return view(findAgent(ctx.db, args.name));
   },

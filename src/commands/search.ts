@@ -5,7 +5,7 @@ import { effectiveStatus } from '../email/status.ts';
 import { dealSpec } from './deals.ts';
 import { getPolicy } from './policy.ts';
 import { presentPerson } from './people.ts';
-import { ensureLowerFunction, present, requireRow, tableForId } from './entities.ts';
+import { ensureLowerFunction, MARKED_TABLES, present, requireRow, tableForId, withExternalNote } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
 import { cutText } from '../core/validate.ts';
 import { cadenceDue } from './cadence.ts';
@@ -86,11 +86,12 @@ const search: CommandDef = {
     const items: Row[] = [];
     for (const r of rows) {
       const kind = TYPES.find((t) => t.table === r.entity_type)!;
-      const record = ctx.db.prepare(`SELECT "${kind.title}" AS title FROM ${kind.table} WHERE id = ?`).get(r.entity_id) as { title: string } | undefined;
+      const marked = MARKED_TABLES.has(kind.table);
+      const record = ctx.db.prepare(`SELECT "${kind.title}" AS title${marked ? ', external' : ''} FROM ${kind.table} WHERE id = ?`).get(r.entity_id) as { title: string; external?: number } | undefined;
       if (!record) continue;
-      items.push({ type: kind.type, id: r.entity_id, title: clip(record.title, TITLE_CHARS), snippet: snippet(r.text, words) });
+      items.push({ type: kind.type, id: r.entity_id, title: clip(record.title, TITLE_CHARS), snippet: snippet(r.text, words), ...(marked ? { external: record.external === 1 } : {}) });
     }
-    return { items, total, truncated: total > rows.length, mode: ctx.fts ? 'fts' : 'like' };
+    return withExternalNote({ items, total, truncated: total > rows.length, mode: ctx.fts ? 'fts' : 'like' });
   },
 };
 
@@ -139,15 +140,16 @@ const contextCommand: CommandDef = {
     const emails = byLink ? cappedRows(ctx, `emails WHERE ${column} = ?`, 'created_at DESC, id DESC', CONTEXT_EMAILS, id) : none;
     for (const e of emails.items) delete e.body_html;
     const tasks = byLink ? cappedRows(ctx, `tasks WHERE ${column} = ? AND status = 'open'`, 'due_at IS NULL, due_at, created_at, id', MAX_LISTED, id) : none;
-    return {
+    return withExternalNote({
       record: shownRow(ctx, table, record), company,
       people: mapItems(people, (r) => shownRow(ctx, 'people', r)), deals: mapItems(deals, present),
       activities: mapItems(activities, present), emails: mapItems(emails, present), tasks: mapItems(tasks, present),
-    };
+    });
   },
 };
 
-const taskBrief = (r: Row): Row => ({ id: r.id, title: r.title, due_at: r.due_at, person_id: r.person_id, company_id: r.company_id, deal_id: r.deal_id, assigned_agent: r.assigned_agent });
+const isMarked = (r: Row): boolean => r.external === 1 || r.external === true;
+const taskBrief = (r: Row): Row => ({ id: r.id, title: r.title, due_at: r.due_at, person_id: r.person_id, company_id: r.company_id, deal_id: r.deal_id, assigned_agent: r.assigned_agent, external: isMarked(r) });
 
 const brief: CommandDef = {
   name: 'brief', kind: 'read', role: 'reader',
@@ -169,7 +171,7 @@ const brief: CommandDef = {
         || (a.currency === null ? 1 : 0) - (b.currency === null ? 1 : 0) || String(a.currency).localeCompare(String(b.currency)));
     const stale = dealSpec.extraFilters!.stale_days!.clause(ctx, STALE_DEAL_DAYS)!;
     const staleDeals = mapItems(cappedRows(ctx, `deals WHERE stage NOT IN ('won', 'lost') AND ${stale.sql}`, 'updated_at, id', MAX_LISTED, ...stale.params),
-      (d) => ({ id: d.id, title: d.title, stage: d.stage, amount: d.amount, currency: d.currency, company_id: d.company_id, person_id: d.person_id, updated_at: d.updated_at }));
+      (d) => ({ id: d.id, title: d.title, stage: d.stage, amount: d.amount, currency: d.currency, company_id: d.company_id, person_id: d.person_id, updated_at: d.updated_at, external: isMarked(d) }));
 
     const emails = { draft: 0, failed: 0, unknown: 0 };
     for (const e of rowsOf(ctx, "SELECT status, claimed_at FROM emails WHERE status IN ('draft', 'failed', 'sending', 'unknown')")) {
@@ -181,13 +183,13 @@ const brief: CommandDef = {
     const agents = rowsOf(ctx, `SELECT agent_name AS agent, SUM(ok = 1 AND change_count > 0) AS writes, SUM(ok = 0) AS failures FROM audit_op
       WHERE ts >= ? AND agent_name IS NOT NULL GROUP BY agent_name HAVING writes > 0 OR failures > 0 ORDER BY writes DESC, agent_name`, since);
     const { due, total, truncated } = cadenceDue(ctx, { asOf: now, limit: DEFAULT_LIMIT });
-    return {
+    return withExternalNote({
       cadence: { items: due, total, truncated },
       tasks: { overdue: mapItems(overdue, taskBrief), due_today: mapItems(dueToday, taskBrief) },
       deals: { by_stage: byStage, stale: staleDeals },
       emails,
       agents_last_24h: agents,
-    };
+    });
   },
 };
 

@@ -137,7 +137,7 @@ function finish(env: Envelope, fields: string[] | undefined): Envelope {
   return env.ok ? { ...env, data: project(env.data, fields) } : env;
 }
 
-interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null; scope: string | null; limits: string | null }
+interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null; scope: string | null; limits: string | null; external_text: number }
 
 /**
  * A call that was refused before it reached a command (a command line that did not parse, an MCP call that did not fit its tool).
@@ -216,7 +216,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
           `the key was replaced or revoked; ask the person, then an admin gives this agent a new key with \`${line('key issue', '<name> --out <new file>')}\` and you set ${KEY_FILE_ENV} to that file in ${where}`, { reason: 'unknown_key' });
       }
       if (claimedName !== null && claimedName !== owner.name) {
-        actor = { id: owner.id, name: owner.name, kind: owner.kind, role: owner.role, emailSend: owner.email_send, auth: 'key', scope: readScope(owner.scope) };
+        actor = { id: owner.id, name: owner.name, kind: owner.kind, role: owner.role, emailSend: owner.email_send, auth: 'key', scope: readScope(owner.scope), externalText: owner.external_text === 1 };
         throw new AcrmError('permission_denied', `the key in ${presented.source} belongs to "${owner.name}", not "${cut(claimedName)}"`,
           `act as "${owner.name}": pass --as ${owner.name}, or leave --as and ACRM_AGENT out. One agent cannot use another agent's name`, { reason: 'key_mismatch', claimed: cut(claimedName) });
       }
@@ -286,7 +286,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     // Only bootstrap commands run as the system agent, and they claim no identity.
     if (!asSystem && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
-    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: asSystem ? 'system' : row.key_hash === null ? 'name' : 'key', scope: asSystem ? null : readScope(row.scope) };
+    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: asSystem ? 'system' : row.key_hash === null ? 'name' : 'key', scope: asSystem ? null : readScope(row.scope), externalText: !asSystem && row.external_text === 1 };
     evidence.auth = actor.auth;
     if (def.terminalConfirm !== undefined) {
       evidence.terminal = inv.terminal ?? 'absent';
