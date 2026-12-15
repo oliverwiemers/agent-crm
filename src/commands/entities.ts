@@ -7,6 +7,7 @@ import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
 import { q } from '../core/triggers.ts';
 import { UTC_POINT_MAX_CHARS, UTC_POINT_FORMS, utcPoint } from '../core/clock.ts';
+import { checkDeclared } from '../core/custom-fields.ts';
 
 type Row = Record<string, unknown>;
 
@@ -60,6 +61,7 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'agents', prefix: 'agt', group: 'agent' },
   { table: 'tiers', prefix: 'tier', group: 'tier' },
   { table: 'email_templates', prefix: 'tpl', group: 'template' },
+  { table: 'custom_fields', prefix: 'fld', group: 'field' },
 ];
 
 const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text']);
@@ -80,7 +82,7 @@ export function withExternalNote<T extends Row>(result: T): T & { external_note?
 export const MARKED_TABLES = new Set(['people', 'companies', 'deals', 'activities', 'tasks', 'emails']);
 /** An agent that reads outside text marks every record it adds or changes. */
 const marks = (ctx: HandlerCtx, table: string): boolean => ctx.actor.externalText && MARKED_TABLES.has(table);
-const JSON_COLUMNS = new Set(['tags', 'custom', 'to_addrs', 'cc_addrs', 'bcc_addrs']);
+const JSON_COLUMNS = new Set(['tags', 'custom', 'to_addrs', 'cc_addrs', 'bcc_addrs', 'choices']);
 const DEFAULT_LIMIT = 50;
 const MAX_LIMIT = 500;
 const MAX_TAGS = 50;
@@ -293,7 +295,7 @@ function toValues(ctx: HandlerCtx, spec: EntitySpec, args: Row, existing: Row | 
     if (f.type === 'custom') {
       if (args.custom === undefined) continue;
       const merged: Row = existing ? { ...(parseJson(existing.custom) as Row) } : {};
-      for (const [k, v] of Object.entries(args.custom as Row)) {
+      for (const [k, v] of Object.entries(checkDeclared(ctx.db, spec.name, args.custom as Row))) {
         if (v === null) delete merged[k];
         else Object.defineProperty(merged, k, { value: v, enumerable: true, writable: true, configurable: true });
       }
@@ -447,7 +449,7 @@ export function listCommand(spec: EntitySpec): CommandDef {
         params.push(JSON.stringify(wanted));
       }
       if (args.custom !== undefined) {
-        const entries = Object.entries(args.custom as Row);
+        const entries = Object.entries(checkDeclared(ctx.db, spec.name, args.custom as Row));
         if (entries.length > MAX_CUSTOM_FILTERS) throw new AcrmError('validation', `custom filters at most ${MAX_CUSTOM_FILTERS} keys`, 'filter on fewer custom keys');
         for (const [key, v] of entries) {
           if (v === null) { where.push('NOT EXISTS (SELECT 1 FROM json_each(custom) j WHERE j.key = ?)'); params.push(key); continue; }

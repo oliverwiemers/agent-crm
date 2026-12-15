@@ -5,9 +5,9 @@ import { buildRegistry } from '../../src/commands/index.ts';
 import { makeEnv } from '../helpers.ts';
 import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 
-const SEQUENCES = 60;
+const SEQUENCES = 100;
 const SEED = 42;
-// Measured at this seed, 60 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope, limit, merge and template actions and a revert of the newest batch at weight 1): 47 successful batches, 37 of them with 2+ changes, 7 successful reverts of a batch.
+// Measured at this seed, 100 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope, limit, merge, template and field actions and a revert of the newest batch at weight 1): 77 successful batches, 64 of them with 2+ changes, 6 successful reverts of a batch.
 const BATCH_FLOOR = 35;
 const MULTI_BATCH_FLOOR = 20;
 const BATCH_REVERT_FLOOR = 4;
@@ -47,8 +47,8 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
       }
     } finally { db.close(); env.dispose(); }
   }
-  // Measured at this seed (60 sequences, 2026-12-15, with the key, scope, limit, merge and template actions and the forced-delete action at weight 6): 1581 calls, 828 ok (52%), 131 ops with 2+ change rows,
-  // 57 successful reverts, 12 of multi-row ops, 6 force deletes removing more than one row, and every mutating command succeeding at least 4 times (agent update and template delete the fewest).
+  // Measured at this seed (100 sequences, 2026-12-15, with the key, scope, limit, merge, template and field actions and the forced-delete action at weight 6): 2563 calls, 1382 ok (54%), 195 ops with 2+ change rows,
+  // 65 successful reverts, 9 of multi-row ops, 4 force deletes removing more than one row, and every mutating command succeeding at least 5 times. 60 sequences left several of these at their floor.
   const note = JSON.stringify({ stats, okBy });
   assert.ok(stats.ok / stats.calls > 0.5, `ok rate ${stats.ok}/${stats.calls}: ${note}`);
   assert.ok(stats.multiRowOps >= 40, `ops with 2+ change rows: ${note}`);
