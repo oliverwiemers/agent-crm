@@ -316,16 +316,19 @@ function toValues(ctx: HandlerCtx, spec: EntitySpec, args: Row, existing: Row | 
 export function createEntity(ctx: HandlerCtx, spec: EntitySpec, args: Row): Row {
   const values = spec.beforeWrite ? spec.beforeWrite(ctx, undefined, toValues(ctx, spec, args, undefined)) : toValues(ctx, spec, args, undefined);
   const row = insertRow(ctx, spec.table, values);
-  spec.afterWrite?.(ctx, row, undefined);
-  return shown(ctx.db, spec, row);
+  if (!spec.afterWrite) return shown(ctx.db, spec, row);
+  spec.afterWrite(ctx, row, undefined);
+  // What afterWrite changed on the row itself is shown too.
+  return shown(ctx.db, spec, present(requireRow(ctx.db, spec.table, row.id as string)));
 }
 
 export function updateEntity(ctx: HandlerCtx, spec: EntitySpec, id: string, args: Row): Row {
   const existing = requireRow(ctx.db, spec.table, id);
   const values = toValues(ctx, spec, args, existing);
   const row = updateRow(ctx, spec.table, id, spec.beforeWrite ? spec.beforeWrite(ctx, existing, values) : values);
-  spec.afterWrite?.(ctx, row, existing);
-  return shown(ctx.db, spec, row);
+  if (!spec.afterWrite) return shown(ctx.db, spec, row);
+  spec.afterWrite(ctx, row, existing);
+  return shown(ctx.db, spec, present(requireRow(ctx.db, spec.table, id)));
 }
 
 const shown = (db: DatabaseSync, spec: EntitySpec, row: Row): Row => (spec.show ? spec.show(db, row) : row);
