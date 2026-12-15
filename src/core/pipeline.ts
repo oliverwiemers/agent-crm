@@ -1,4 +1,5 @@
 import { keyHash, KEY_FILE_ENV, presentedKey } from './agent-key.ts';
+import { checkLimits } from './limits.ts';
 import { readScope, scopeError, scopeRefusal } from './scope.ts';
 import { appendOp } from './audit.ts';
 import type { OpInput } from './audit.ts';
@@ -136,7 +137,7 @@ function finish(env: Envelope, fields: string[] | undefined): Envelope {
   return env.ok ? { ...env, data: project(env.data, fields) } : env;
 }
 
-interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null; scope: string | null }
+interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null; scope: string | null; limits: string | null }
 
 /**
  * A call that was refused before it reached a command (a command line that did not parse, an MCP call that did not fit its tool).
@@ -160,6 +161,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   let db: Db | null = null;
   let actor: Actor | null = null;
   let identified = false;
+  let limited: { id: string; name: string; limits: string | null } | null = null;
   let parentOp: string | null = null;
 
   const newOpId = (): string => rt.deps.ids.next('op');
@@ -284,6 +286,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
     actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: def.bootstrap ? 'system' : row.key_hash === null ? 'name' : 'key', scope: def.bootstrap ? null : readScope(row.scope) };
     evidence.auth = actor.auth;
+    limited = { id: row.id, name: row.name, limits: row.limits };
     if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, `ask an admin to enable it with \`${line('agent update', `${row.name} --no-disabled`)}\` once the person approves`);
 
     identified = true;
@@ -367,7 +370,10 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       const done = inTx(opId, (): Envelope => {
         const replay = claimKey();
         if (replay) { replayOp(opId); return replay; }
-        const result = def.handler!(ctxFor(opId), args);
+        const ctx = ctxFor(opId);
+        const result = def.handler!(ctx, args);
+        // A command that needs the person's words is never stopped by a limit, so an admin can always change one.
+        if (!def.bootstrap && !def.sensitive) checkLimits(conn.raw, limited!, ctx.now, opId);
         appendOp(conn.raw, opInput(opId, { resultSummary: summarize(result) }));
         const envelope: Envelope = { ok: true, data: result, op: opId };
         remember(envelope);
@@ -450,15 +456,16 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 }
 
 /** Refusals about who is calling or what its scope allows are logged with their reason (the name claimed, the rule that refused), so `audit log` shows an agent trying another's name or a refused command. */
-const LOGGED_REASONS = new Set(['key_required', 'key_mismatch', 'unknown_key', 'key_file_open', 'scope']);
+const LOGGED_REASONS = new Set(['key_required', 'key_mismatch', 'unknown_key', 'key_file_open', 'scope', 'change_limit', 'delete_limit']);
 function refusalSummary(err: AcrmError): { resultSummary?: unknown } {
-  const details = err.details as { reason?: unknown; claimed?: unknown; rule?: unknown; index?: unknown } | undefined;
+  const details = err.details as { reason?: unknown; claimed?: unknown; rule?: unknown; index?: unknown; limit?: unknown; in_last_hour?: unknown } | undefined;
   if (typeof details?.reason !== 'string' || !LOGGED_REASONS.has(details.reason)) return {};
   return { resultSummary: {
     reason: details.reason,
     ...(typeof details.claimed === 'string' ? { claimed: details.claimed } : {}),
     ...(typeof details.rule === 'string' ? { rule: details.rule } : {}),
     ...(typeof details.index === 'number' ? { index: details.index } : {}),
+    ...(typeof details.limit === 'number' ? { limit: details.limit, in_last_hour: details.in_last_hour } : {}),
   } };
 }
 

@@ -5,15 +5,17 @@ import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
 import { getPolicy } from './policy.ts';
 import { MAX_RULES, normaliseRules, readScope } from '../core/scope.ts';
+import { LIMIT_KEYS, MAX_LIMIT, effectiveLimits, readLimits, recentChanges } from '../core/limits.ts';
+import type { Limits } from '../core/limits.ts';
 import { cutText } from '../core/validate.ts';
 
 export const AGENT_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]{0,62}$';
 export const SYSTEM_AGENT_ID = 'agt_system';
 
-interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; key_hash: string | null; scope: string | null; created_at: string; updated_at: string }
+interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; key_hash: string | null; scope: string | null; limits: string | null; created_at: string; updated_at: string }
 
 const view = (row: AgentRow) => ({
-  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1, has_key: row.key_hash !== null, scope: readScope(row.scope),
+  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1, has_key: row.key_hash !== null, scope: readScope(row.scope), limits: readLimits(row.limits),
   created_at: row.created_at, updated_at: row.updated_at,
 });
 
@@ -63,7 +65,18 @@ const whoami: CommandDef = {
   name: 'agent whoami', summary: 'Show the calling agent', kind: 'read', role: 'reader',
   args: { type: 'object', additionalProperties: false },
   examples: ['acrm agent whoami --as me'],
-  handler: (ctx) => ({ ...view(findAgent(ctx.db, ctx.actor.name)), auth: ctx.actor.auth }),
+  handler(ctx) {
+    const row = findAgent(ctx.db, ctx.actor.name);
+    const limits = effectiveLimits(ctx.db, readLimits(row.limits));
+    const used = recentChanges(ctx.db, row.id, ctx.now, null);
+    return {
+      ...view(row), auth: ctx.actor.auth,
+      limits_in_effect: {
+        changes_per_hour: { ...limits.changes_per_hour, used_in_last_hour: used.changes },
+        deletes_per_hour: { ...limits.deletes_per_hour, used_in_last_hour: used.deletes },
+      },
+    };
+  },
 };
 
 const update: CommandDef = {
@@ -152,4 +165,38 @@ const scope: CommandDef = {
   },
 };
 
-export const agentCommands: CommandDef[] = [register, list, show, whoami, update, scope];
+const limitArg = (what: string): Schema => ({ type: ['integer', 'null'], minimum: 0, maximum: MAX_LIMIT, description: `how many rows this agent may ${what} in any hour; null for no cap` });
+
+const limit: CommandDef = {
+  name: 'agent limit', kind: 'write', role: 'admin', sensitive: true, positional: ['name'],
+  summary: 'Cap how many rows one agent may change (add, update or delete) and delete in any hour, counted from the log; a command that would go over is refused whole and changes nothing. Without its own limit an agent has the policy agents.changes_per_hour and agents.deletes_per_hour. Sets only the limits given; --clear returns to the policy. A command that needs the person\'s words is never refused by a limit, so no limit locks out an admin',
+  args: {
+    type: 'object', required: ['name'], additionalProperties: false,
+    properties: {
+      name: nameArg, changes_per_hour: limitArg('add, update or delete'), deletes_per_hour: limitArg('delete'),
+      clear: { type: 'boolean', description: 'remove the agent\'s own limits: the policy applies' },
+    },
+  },
+  examples: [
+    'acrm agent limit hestia --changes-per-hour 200 --deletes-per-hour 0 --as me --attest-human "<the person\'s words>"',
+    'acrm agent limit importer --changes-per-hour null --as me --attest-human "<the person\'s words>"',
+    'acrm agent limit hestia --clear --as me --attest-human "<the person\'s words>"',
+  ],
+  handler(ctx, args) {
+    const row = findAgent(ctx.db, args.name);
+    if (row.id === SYSTEM_AGENT_ID) throw new AcrmError('permission_denied', 'the system agent cannot be changed', 'change a registered agent instead; `acrm agent list` shows them');
+    const given = LIMIT_KEYS.filter((k) => args[k] !== undefined);
+    if (args.clear === true && given.length > 0) throw new AcrmError('validation', '--clear cannot be combined with a limit', 'clear the limits, or set them, not both');
+    if (args.clear !== true && given.length === 0) throw new AcrmError('validation', 'nothing to change', 'give --changes-per-hour or --deletes-per-hour (a number, or null for no cap), or --clear to return to the policy');
+    let next: string | null = null;
+    if (args.clear !== true) {
+      const own: Limits = { ...(readLimits(row.limits) ?? {}) };
+      for (const k of given) own[k] = args[k];
+      next = JSON.stringify(Object.fromEntries(LIMIT_KEYS.filter((k) => Object.hasOwn(own, k)).map((k) => [k, own[k]])));
+    }
+    if (next !== row.limits) ctx.db.prepare('UPDATE agents SET limits = ?, updated_at = ? WHERE id = ?').run(next, ctx.now, row.id);
+    return view(findAgent(ctx.db, args.name));
+  },
+};
+
+export const agentCommands: CommandDef[] = [register, list, show, whoami, update, scope, limit];

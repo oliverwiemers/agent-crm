@@ -27,6 +27,14 @@ export const POLICY_KEYS: Record<string, { schema: Schema; default: unknown }> =
     schema: { type: ['string', 'null'], maxLength: 4096, description: 'an absolute path to a file outside ~/.agent-crm and the acrm program directory, or null for no anchor file' },
     default: null,
   },
+  'agents.changes_per_hour': {
+    schema: { type: ['integer', 'null'], minimum: 0, maximum: 1000000, description: 'an integer from 0 to 1000000, or null for no cap: how many rows (added, updated or deleted) one agent may change in any hour; an agent\'s own limit (`acrm agent limit`) wins' },
+    default: 2000,
+  },
+  'agents.deletes_per_hour': {
+    schema: { type: ['integer', 'null'], minimum: 0, maximum: 1000000, description: 'an integer from 0 to 1000000, or null for no cap: how many rows one agent may delete in any hour; an agent\'s own limit (`acrm agent limit`) wins' },
+    default: 100,
+  },
   'agents.require_key': { schema: { type: 'boolean', description: 'true or false; true refuses every agent that has no key (see `acrm key issue`)' }, default: false },
   'audit.anchor_max_age_hours': { schema: { type: 'integer', minimum: 1, maximum: 87600, description: 'an integer number of hours from 1 to 87600' }, default: 168 },
 };

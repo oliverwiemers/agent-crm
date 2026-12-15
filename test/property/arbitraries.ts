@@ -6,9 +6,9 @@ import type { Envelope, Globals } from '../../src/core/types.ts';
 import type { TestEnv } from '../helpers.ts';
 
 /** The ids that exist right now (`tiers` holds names, the way a command names a tier) (re-read from the database after every action, so it cannot drift) and the successful ops that changed rows. */
-export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; tiers: string[]; ops: string[]; keyDir: string; keysIssued: number }
+export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; tiers: string[]; ops: string[]; batchOps: string[]; keyDir: string; keysIssued: number }
 /** The model's lists of ids (or names), the things an action can point at. */
-type IdKind = Exclude<keyof Model, 'keyDir' | 'keysIssued'>;
+type IdKind = Exclude<keyof Model, 'keyDir' | 'keysIssued' | 'batchOps'>;
 export type Action = { command: string; args: (m: Model) => Record<string, unknown>; globals?: Globals };
 
 /** One executed action: what was actually sent and what came back. */
@@ -166,6 +166,14 @@ const SCOPES: Record<string, unknown>[] = [
 const agentScope = fc.record({ name: fc.constantFrom(...KEYED), scope: fc.constantFrom(...SCOPES) })
   .map((r) => action('agent scope', () => ({ name: r.name, ...r.scope }), ATTESTED));
 
+// Limits small enough that a sequence runs into them, so a refused write (rolled back whole, logged) is part of what the properties see.
+const LIMITS: Record<string, unknown>[] = [{ deletes_per_hour: 0 }, { changes_per_hour: 4 }, { changes_per_hour: null }, { deletes_per_hour: 1, changes_per_hour: 50 }, { clear: true }];
+const agentLimit = fc.record({ name: fc.constantFrom('wrt', 'wrt', 'w1', 'rdr'), limits: fc.constantFrom(...LIMITS) })
+  .map((r) => action('agent limit', () => ({ name: r.name, ...r.limits }), ATTESTED));
+
+// The newest batch, so reverts of a batch are reached however the other draws fall.
+const revertBatch = fc.constant(action('audit revert', (m) => ({ op: m.batchOps.at(-1) ?? 'op_unknown' }), { reason: 'undo that batch' }));
+
 const revert = index.map((i) => action('audit revert', (m) => ({ op: m.ops.length === 0 || i % 10 === 0 ? 'op_unknown' : m.ops[m.ops.length - 1 - (Math.floor(i / 10) % Math.min(m.ops.length, 3))]! }), { reason: 'undo that' }));
 
 const reads = fc.oneof(
@@ -239,9 +247,9 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
-  { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 1, arbitrary: agentScope }, { weight: 3, arbitrary: mergeAction },
+  { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 2, arbitrary: agentScope }, { weight: 1, arbitrary: agentLimit }, { weight: 3, arbitrary: mergeAction },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
-  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
+  { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
 
 const ADMIN_ONLY = /^(policy set|agent |key |audit revert)/;
@@ -256,7 +264,7 @@ export const actionArb: fc.Arbitrary<Action> = fc.tuple(
   globals: { ...(n === 0 && !ADMIN_ONLY.test(a.command) ? { as: 'wrt' } : {}), ...(key ? { idempotencyKey: key } : {}), ...a.globals },
 }));
 
-const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], tiers: [], ops: [], keyDir: '', keysIssued: 0 });
+const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], tiers: [], ops: [], batchOps: [], keyDir: '', keysIssued: 0 });
 
 /** Re-reads the live ids and the ops that changed rows (setup and migrations excluded) from the database. */
 function refresh(db: DatabaseSync, m: Model): void {
@@ -264,6 +272,7 @@ function refresh(db: DatabaseSync, m: Model): void {
   m.people = ids('people'); m.companies = ids('companies'); m.deals = ids('deals'); m.activities = ids('activities'); m.tasks = ids('tasks');
   m.tiers = (db.prepare('SELECT name FROM tiers ORDER BY name').all() as { name: string }[]).map((r) => r.name);
   m.ops = (db.prepare("SELECT id FROM audit_op WHERE ok = 1 AND change_count > 0 AND command NOT LIKE 'system.%' AND command != 'setup' ORDER BY seq").all() as { id: string }[]).map((r) => r.id);
+  m.batchOps = (db.prepare("SELECT id FROM audit_op WHERE ok = 1 AND change_count > 0 AND command = 'batch' ORDER BY seq").all() as { id: string }[]).map((r) => r.id);
 }
 
 /** Registers the two extra agents every sequence may use: `wrt` (writer) and `rdr` (reader). Not part of the generated sequence. */

@@ -118,21 +118,22 @@ test('report activity: counts per agent, person, company or kind in a time range
   await env.ok('activity add', { kind: 'note', person_id: bob, body: 'note' }, { as: 'hestia' });
   await env.ok('activity add', { kind: 'call', person_id: bob, body: 'call' }, { as: 'hestia' });
   await env.ok('activity add', { kind: 'call', company_id: company, body: 'old call', occurred_at: '2025-12-01T10:00:00Z' });
+  await env.ok('activity add', { kind: 'email', person_id: ada, body: 'old email', occurred_at: '2025-06-01T10:00:00Z' });
 
   const byAgent = await env.ok('report activity');
   assert.equal(byAgent.since, '2026-01-30T00:00:00.000Z');
-  assert.equal(byAgent.activities, 4, 'the December call is outside the last 30 days');
+  assert.equal(byAgent.activities, 4, 'the December call and the June email are outside the last 30 days');
   assert.deepEqual(byAgent.items, [
     { agent: 'hestia', total: 2, by_kind: { note: 1, call: 1, meeting: 0, email: 0, other: 0 } },
     { agent: 'tester', total: 2, by_kind: { note: 0, call: 1, meeting: 1, email: 0, other: 0 } },
   ]);
 
   const byPerson = await env.ok('report activity', { by: 'person', since: '2025-01-01', limit: 1 });
-  assert.deepEqual(byPerson.items, [{ person: { id: ada, name: 'Ada' }, total: 2, by_kind: { note: 0, call: 1, meeting: 1, email: 0, other: 0 } }]);
-  assert.deepEqual([byPerson.activities, byPerson.total, byPerson.truncated], [5, 3, true], 'Ada, Bob, and the activity with no person');
+  assert.deepEqual(byPerson.items, [{ person: { id: ada, name: 'Ada' }, total: 3, by_kind: { note: 0, call: 1, meeting: 1, email: 1, other: 0 } }]);
+  assert.deepEqual([byPerson.activities, byPerson.total, byPerson.truncated], [6, 3, true], 'Ada, Bob, and the activity with no person');
 
   const byCompany = await env.ok('report activity', { by: 'company', since: '2025-01-01' });
-  assert.deepEqual(byCompany.items.map((i: { company: unknown; total: number }) => [i.company, i.total]), [[null, 3], [{ id: company, name: 'Engines' }, 2]]);
+  assert.deepEqual(byCompany.items.map((i: { company: unknown; total: number }) => [i.company, i.total]), [[null, 4], [{ id: company, name: 'Engines' }, 2]]);
 
   const byKind = await env.ok('report activity', { by: 'kind', until: '2026-02-28' });
   assert.deepEqual(byKind.items, [{ kind: 'call', total: 1 }]);
