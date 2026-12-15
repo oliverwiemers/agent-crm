@@ -3,7 +3,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { effectiveStatus } from '../email/status.ts';
 import { dealSpec } from './deals.ts';
-import { getPolicy } from './policy.ts';
+import { pipelineOf } from './pipelines.ts';
 import { presentPerson } from './people.ts';
 import { ensureLowerFunction, MARKED_TABLES, present, requireRow, tableForId, withExternalNote } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
@@ -165,12 +165,18 @@ const brief: CommandDef = {
     const overdue = cappedRows(ctx, `${taskFrom} < ?`, 'due_at, id', MAX_LISTED, now);
     const dueToday = cappedRows(ctx, `${taskFrom} >= ? AND due_at < ?`, 'due_at, id', MAX_LISTED, now, nextMidnight);
 
-    const stages = getPolicy<string[]>(ctx.db, 'deals.stages');
-    // Amounts in different currencies are never added together: one entry per stage and currency.
-    const stageOrder = (s: unknown): number => stages.indexOf(s as string) + 1 || 1e9;
-    const byStage = rowsOf(ctx, 'SELECT stage, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM deals GROUP BY stage, currency')
-      .sort((a, b) => stageOrder(a.stage) - stageOrder(b.stage) || String(a.stage).localeCompare(String(b.stage))
-        || (a.currency === null ? 1 : 0) - (b.currency === null ? 1 : 0) || String(a.currency).localeCompare(String(b.currency)));
+    // Amounts in different currencies are never added together: one entry per pipeline, stage and currency, the default pipeline first.
+    const pipelines = new Map<unknown, { name: string; stages: string[] }>();
+    const pipelineFor = (id: unknown): { name: string; stages: string[] } => {
+      if (!pipelines.has(id)) pipelines.set(id, pipelineOf(ctx.db, typeof id === 'string' ? id : null));
+      return pipelines.get(id)!;
+    };
+    const stageOrder = (r: Row): number => pipelineFor(r.pipeline_id).stages.indexOf(r.stage as string) + 1 || 1e9;
+    const byStage = rowsOf(ctx, 'SELECT pipeline_id, stage, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS total FROM deals GROUP BY pipeline_id, stage, currency')
+      .sort((a, b) => (a.pipeline_id === null ? 0 : 1) - (b.pipeline_id === null ? 0 : 1) || pipelineFor(a.pipeline_id).name.localeCompare(pipelineFor(b.pipeline_id).name)
+        || stageOrder(a) - stageOrder(b) || String(a.stage).localeCompare(String(b.stage))
+        || (a.currency === null ? 1 : 0) - (b.currency === null ? 1 : 0) || String(a.currency).localeCompare(String(b.currency)))
+      .map(({ pipeline_id: id, ...r }) => ({ pipeline: pipelineFor(id).name, ...r }));
     const stale = dealSpec.extraFilters!.stale_days!.clause(ctx, STALE_DEAL_DAYS)!;
     const staleDeals = mapItems(cappedRows(ctx, `deals WHERE stage NOT IN ('won', 'lost') AND ${stale.sql}`, 'updated_at, id', MAX_LISTED, ...stale.params),
       (d) => ({ id: d.id, title: d.title, stage: d.stage, amount: d.amount, currency: d.currency, company_id: d.company_id, person_id: d.person_id, updated_at: d.updated_at, external: isMarked(d) }));

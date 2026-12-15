@@ -1,20 +1,30 @@
+import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { getPolicy } from './policy.ts';
+import { pipelineByName, pipelineName, pipelineOf, stagesHint } from './pipelines.ts';
 import { crudCommands, EXTERNAL_FIELD, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
-import { line } from '../core/hint.ts';
 import { DAY_MS } from '../core/clock.ts';
 import { cutText } from '../core/validate.ts';
 
 const CLOSED = ['won', 'lost'];
 
-function checkStage(ctx: HandlerCtx, stage: unknown): string {
-  const stages = getPolicy<string[]>(ctx.db, 'deals.stages');
-  if (typeof stage !== 'string' || !stages.includes(stage)) {
-    throw new AcrmError('validation', `"${cutText(String(stage), 100)}" is not a deal stage`, `use one of: ${stages.join(', ')}; with the person's approval an admin can change them with \`${line('policy set', `deals.stages '${JSON.stringify([...stages, '<new stage>'])}'`)}\``, { stages });
+function checkStage(pipeline: { name: string; stages: string[] }, stage: unknown): string {
+  if (typeof stage !== 'string' || !pipeline.stages.includes(stage)) {
+    throw new AcrmError('validation', `"${cutText(String(stage), 100)}" is not a stage of the ${pipeline.name} pipeline`, stagesHint(pipeline, typeof stage === 'string' ? stage : 'new-stage'));
   }
   return stage;
+}
+
+/** A deal as an agent sees it: `pipeline` (its name, "default" for none) in place of `pipeline_id`. */
+function showDeal(db: DatabaseSync, row: Record<string, unknown>): Record<string, unknown> {
+  const out: Record<string, unknown> = {};
+  for (const [key, value] of Object.entries(row)) {
+    if (key === 'pipeline_id') out.pipeline = pipelineName(db, value);
+    else out[key] = value;
+  }
+  return out;
 }
 
 export const dealSpec: EntitySpec = {
@@ -24,7 +34,8 @@ export const dealSpec: EntitySpec = {
     { name: 'title', type: 'string', required: true },
     { name: 'company_id', type: 'string', ref: 'companies', filter: true, maxLength: 100 },
     { name: 'person_id', type: 'string', ref: 'people', filter: true, maxLength: 100 },
-    { name: 'stage', type: 'string', filter: true, maxLength: 40, description: 'one of the deals.stages policy; the first stage by default. Entering won or lost sets closed_at' },
+    { name: 'pipeline', type: 'string', maxLength: 40, pattern: '^[a-z0-9][a-z0-9-]{0,39}$', nullable: true, filter: true, byName: { column: 'pipeline_id', find: pipelineByName }, description: 'the pipeline the deal is on (see `pipeline list`); "default" (or null) for the default one, which is the deals.stages policy' },
+    { name: 'stage', type: 'string', filter: true, maxLength: 40, description: 'one of its pipeline\'s stages (`pipeline list`); the first stage by default. Entering won or lost sets closed_at' },
     { name: 'amount', type: 'number', minimum: 0 },
     { name: 'currency', type: 'string', pattern: '^[A-Z]{3}$', description: 'three upper-case letters; the deals.default_currency policy by default' },
     { name: 'expected_close', type: 'string', format: 'date' },
@@ -35,10 +46,15 @@ export const dealSpec: EntitySpec = {
   ],
   beforeWrite(ctx, existing, values) {
     const out = { ...values };
+    const moved = Object.hasOwn(out, 'pipeline_id') && (existing === undefined || out.pipeline_id !== existing.pipeline_id);
+    const pipeline = pipelineOf(ctx.db, (Object.hasOwn(out, 'pipeline_id') ? out.pipeline_id : existing?.pipeline_id ?? null) as string | null);
     if (!existing) {
-      out.stage = out.stage === undefined ? getPolicy<string[]>(ctx.db, 'deals.stages')[0]! : checkStage(ctx, out.stage);
+      out.stage = out.stage === undefined ? pipeline.stages[0]! : checkStage(pipeline, out.stage);
       if (out.currency === undefined) out.currency = getPolicy<string>(ctx.db, 'deals.default_currency');
-    } else if (out.stage !== undefined) checkStage(ctx, out.stage);
+    } else if (out.stage !== undefined) checkStage(pipeline, out.stage);
+    else if (moved && !pipeline.stages.includes(existing.stage as string)) {
+      throw new AcrmError('validation', `the deal is at stage "${cutText(String(existing.stage), 40)}", which the ${pipeline.name} pipeline does not have`, `give --stage too: one of ${pipeline.stages.join(', ')}`);
+    }
     if (out.stage !== undefined) {
       const wasClosed = existing !== undefined && CLOSED.includes(existing.stage as string);
       const isClosed = CLOSED.includes(out.stage as string);
@@ -47,6 +63,7 @@ export const dealSpec: EntitySpec = {
     }
     return out;
   },
+  show: showDeal,
   extraFilters: {
     open: {
       schema: { type: 'boolean', description: 'true: only deals not won or lost; false: only won or lost' },
@@ -64,7 +81,7 @@ export const dealSpec: EntitySpec = {
 
 const move: CommandDef = {
   name: 'deal move', kind: 'write', role: 'writer', positional: ['id'],
-  summary: 'Move a deal to another stage; entering won or lost sets closed_at, leaving them clears it',
+  summary: 'Move a deal to another stage of its pipeline; entering won or lost sets closed_at, leaving them clears it',
   args: { type: 'object', additionalProperties: false, required: ['id', 'stage'], properties: { id: { type: 'string', minLength: 1, maxLength: 100 }, stage: { type: 'string', maxLength: 40 } } },
   examples: ['acrm deal move deal_<id> --stage negotiation --as me', 'acrm deal move deal_<id> --stage won --as me --reason "<why>"'],
   handler: (ctx, args) => updateEntity(ctx, dealSpec, args.id, { stage: args.stage }),

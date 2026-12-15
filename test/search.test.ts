@@ -240,9 +240,9 @@ test('brief: overdue vs due today by the fake clock; stale deals; by_stage total
   const b1 = await env.ok('brief');
   assert.deepEqual(b1.emails, { draft: 2, failed: 1, unknown: 1 });
   assert.deepEqual(b1.deals.by_stage, [
-    { stage: 'lead', currency: 'USD', count: 2, total: 150 },
-    { stage: 'proposal', currency: 'USD', count: 1, total: 25.5 },
-    { stage: 'won', currency: 'USD', count: 1, total: 7 },
+    { pipeline: 'default', stage: 'lead', currency: 'USD', count: 2, total: 150 },
+    { pipeline: 'default', stage: 'proposal', currency: 'USD', count: 1, total: 25.5 },
+    { pipeline: 'default', stage: 'won', currency: 'USD', count: 1, total: 7 },
   ]);
   assert.deepEqual(b1.deals.stale.items.map((d: any) => d.id), [stale.id]);
   assert.deepEqual(b1.tasks.due_today, { items: [], total: 0, truncated: false });
@@ -282,10 +282,10 @@ test('brief: by_stage is per stage and currency, never adding one currency to an
   await env.ok('deal add', { title: 'no amount', stage: 'lead' });
   const b = await env.ok('brief');
   assert.deepEqual(b.deals.by_stage, [
-    { stage: 'lead', currency: 'USD', count: 1, total: 0 },
-    { stage: 'proposal', currency: 'EUR', count: 2, total: 7.5 },
-    { stage: 'proposal', currency: 'JPY', count: 1, total: 100 },
-    { stage: 'proposal', currency: 'USD', count: 1, total: 100 },
+    { pipeline: 'default', stage: 'lead', currency: 'USD', count: 1, total: 0 },
+    { pipeline: 'default', stage: 'proposal', currency: 'EUR', count: 2, total: 7.5 },
+    { pipeline: 'default', stage: 'proposal', currency: 'JPY', count: 1, total: 100 },
+    { pipeline: 'default', stage: 'proposal', currency: 'USD', count: 1, total: 100 },
   ]);
 });
 

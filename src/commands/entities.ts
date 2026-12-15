@@ -18,7 +18,7 @@ export interface FieldSpec {
   format?: 'email' | 'date' | 'date-time';
   enum?: string[];
   ref?: string; // table the value points at; `agents` is looked up by name
-  byName?: { column: string; find(db: DatabaseSync, name: string): { id: string } }; // given by another table's unique name, stored as that row's id in `column`; null clears; an unknown name is whatever `find` throws
+  byName?: { column: string; find(db: DatabaseSync, name: string): { id: string | null } }; // given by another table's unique name, stored as that row's id in `column` (a name `find` maps to null is stored as null); null clears; an unknown name is whatever `find` throws
   nullable?: boolean; // the argument accepts null on add and upsert as well as on update
   lower?: boolean; // an address or domain: refused with hidden characters, stored NFC and lower case (addressForm)
   unique?: boolean; // a duplicate is a conflict; the matching `upsert` command is named in the hint
@@ -66,6 +66,7 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'relations', prefix: 'rel', group: 'relation' },
   { table: 'erasures', prefix: 'era', group: 'person' },
   { table: 'views', prefix: 'view', group: 'view' },
+  { table: 'pipelines', prefix: 'pip', group: 'pipeline' },
 ];
 
 const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text']);
@@ -480,8 +481,9 @@ export function listCommand(spec: EntitySpec): CommandDef {
       for (const f of filters) {
         if (args[f.name] === undefined) continue;
         if (f.byName) {
-          where.push(`${q(f.byName.column)} = ?`);
-          params.push(f.byName.find(ctx.db, args[f.name]).id);
+          const id = f.byName.find(ctx.db, args[f.name]).id;
+          if (id === null) where.push(`${q(f.byName.column)} IS NULL`);
+          else { where.push(`${q(f.byName.column)} = ?`); params.push(id); }
           continue;
         }
         where.push(`${q(f.name)} = ?`);

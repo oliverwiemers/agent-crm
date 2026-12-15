@@ -184,7 +184,7 @@ test('end to end: two agents and an MCP agent through the real launcher, a fake 
     assert.ok(brief.tasks.overdue.items.some((x: any) => x.id === ids.task), 'the brief lists the overdue task the context shows');
     const deals = (await ok('beta', 'deal list')).items as { stage: string; currency: string; amount: number }[];
     // The values the scenario created, stated outright; then the brief is compared with the deal list, stage by stage, over the same set of stages.
-    assert.deepEqual(brief.deals.by_stage, [{ stage: 'proposal', currency: 'USD', count: 1, total: 12000 }, { stage: 'won', currency: 'USD', count: 1, total: 5000 }]);
+    assert.deepEqual(brief.deals.by_stage, [{ pipeline: 'default', stage: 'proposal', currency: 'USD', count: 1, total: 12000 }, { pipeline: 'default', stage: 'won', currency: 'USD', count: 1, total: 5000 }]);
     const byStage = brief.deals.by_stage as { stage: string; currency: string; count: number; total: number }[];
     assert.deepEqual(byStage.map((g) => `${g.stage} ${g.currency}`).sort(), [...new Set(deals.map((d) => `${d.stage} ${d.currency}`))].sort(), 'the brief covers every stage and currency the deal list has');
     for (const group of byStage) {

@@ -6,7 +6,7 @@ import { line } from '../core/hint.ts';
 import { cutText, validate } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 
-const STAGE = '^[a-z0-9][a-z0-9_-]{0,39}$';
+export const STAGE = '^[a-z0-9][a-z0-9_-]{0,39}$';
 
 /** Every policy key, with the schema its value must satisfy and the value used when the stored one is missing or unusable. */
 export const POLICY_KEYS: Record<string, { schema: Schema; default: unknown }> = {
@@ -63,7 +63,7 @@ export function getPolicy<T>(db: DatabaseSync, key: string): T {
 const MAX_PROBABILITIES = 100;
 
 /** Checks the schema cannot express: deals.stages has won and lost and no repeat; deals.win_probability maps open stage names to numbers from 0 to 1. */
-function soundness(key: string, value: unknown): string | null {
+export function soundness(key: string, value: unknown): string | null {
   if (key === 'deals.stages') {
     const stages = value as string[];
     if (!stages.includes('won') || !stages.includes('lost')) return 'deals.stages must include "won" and "lost"';

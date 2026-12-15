@@ -25,10 +25,11 @@ import { fieldCommands } from './fields.ts';
 import { csvCommands } from './csv.ts';
 import { privacyCommands } from './privacy.ts';
 import { viewCommands } from './views.ts';
+import { pipelineCommands } from './pipelines.ts';
 import { relationCommands, stakeholderCommands } from './stakeholders.ts';
 import { tierCommands } from './tiers.ts';
 
 /** Every command the CLI and MCP front ends expose. Each later task adds its definitions here. */
 export function buildRegistry(): Registry {
-  return new Registry([...systemCommands, ...agentCommands, ...keyCommands, ...policyCommands, ...personCommands, ...duplicateCommands, ...mergeCommands, ...privacyCommands, ...companyCommands, ...dealCommands, ...stakeholderCommands, ...relationCommands, ...activityCommands, ...taskCommands, ...tierCommands, ...cadenceCommands, ...reportCommands, ...emailCommands, ...templateCommands, ...fieldCommands, ...accountCommands, ...suppressionCommands, ...searchCommands, ...viewCommands, ...auditCommands, ...backupCommands, ...batchCommands, ...csvCommands, ...installCommands]);
+  return new Registry([...systemCommands, ...agentCommands, ...keyCommands, ...policyCommands, ...personCommands, ...duplicateCommands, ...mergeCommands, ...privacyCommands, ...companyCommands, ...dealCommands, ...pipelineCommands, ...stakeholderCommands, ...relationCommands, ...activityCommands, ...taskCommands, ...tierCommands, ...cadenceCommands, ...reportCommands, ...emailCommands, ...templateCommands, ...fieldCommands, ...accountCommands, ...suppressionCommands, ...searchCommands, ...viewCommands, ...auditCommands, ...backupCommands, ...batchCommands, ...csvCommands, ...installCommands]);
 }
