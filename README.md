@@ -18,7 +18,7 @@ The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-cr
 - Start each session with a short brief: which people are due a call, email or meeting (you give each person a tier, such as every 3, 7 or 30 days), what is overdue, which deals have gone quiet, which emails need attention, what the other agents did.
 - Import a list of contacts in one step, all or nothing (the agent first turns your spreadsheet into one JSON object per line).
 - Report on the pipeline (open value per stage, weighted by the win odds you set), on deals won and lost per month, and on calls, emails and meetings per agent or person.
-- Draft emails for you, and send them from your own Gmail or Outlook address once you have connected it (see below).
+- Draft emails for you, from your own templates with names and companies filled in if you like, and send them from your own Gmail or Outlook address once you have connected it (see below).
 - Report people who look like duplicates, merge two records into one (a merge can be undone), and make a checked copy of the database when you ask.
 - Tell you what happened: who changed what, when and why.
 - Undo most changes they made (not a sent email, a policy or permission change, or an address added to the never-email list).

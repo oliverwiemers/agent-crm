@@ -70,7 +70,7 @@ For an import of many rows use `batch`: JSON lines on stdin or from a file, one 
 
 Sending needs the person's approval. Never invent their words.
 
-1. Draft: `email draft` (above). It returns the email id.
+1. Draft: `email draft` (above), or `email draft --to <address> --template <name>` to fill a template (`template list`) from the person, company and deal. It returns the email id.
 2. Ask to send. In `ask` mode (the default) this does not send: it returns `approval_required` with a preview and a code. In `auto` mode the first call sends, so show the person the draft and get their agreement before you call it:
 
 ```

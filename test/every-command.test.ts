@@ -15,7 +15,7 @@ import { addAccount, makeEnv } from './helpers.ts';
  * flags in several forms and notes after the command, which cannot be run as they stand.
  */
 
-interface Fixture { person: string; person2: string; company: string; company2: string; deal: string; activity: string; task: string; draft: string; draft2: string; revertible: string; dir: string }
+interface Fixture { person: string; person2: string; company: string; company2: string; deal: string; activity: string; task: string; draft: string; draft2: string; template: string; revertible: string; dir: string }
 /**
  * Every argument with an `enum` (or an array whose items have one) is swept: the command runs once more for each allowed value, so a handler
  * that behaves differently for one value cannot hide behind the base arguments. `unique` names an argument made different on each run (a name
@@ -49,6 +49,8 @@ const TABLE: Table = {
   'task list': () => ({ args: {} }),
   'email get': (f) => ({ args: { id: f.draft } }),
   'email list': () => ({ args: {} }),
+  'template get': (f) => ({ args: { id: f.template } }),
+  'template list': () => ({ args: {} }),
   'account list': () => ({ args: {} }),
   'suppression list': () => ({ args: {} }),
   search: () => ({ args: { query: 'ada' } }),
@@ -87,6 +89,9 @@ const TABLE: Table = {
   'task done': (f) => ({ args: { id: f.task } }),
   'email draft': () => ({ args: { to: ['ada@example.com'], subject: 'Hello', body_text: 'Hi Ada' } }),
   'email update': (f) => ({ args: { id: f.draft, subject: 'Hello again' } }),
+  'template add': () => ({ args: { name: 'welcome', subject: 'Welcome, {{first_name|friend}}', body_text: 'Hi {{first_name|there}}' } }),
+  'template update': (f) => ({ args: { id: f.template, subject: 'Hi again {{first_name}}' } }),
+  'template upsert': () => ({ args: { name: 'welcome', subject: 'Welcome back', body_text: 'Hi' } }),
   'email record': () => ({ args: { to: ['ada@example.com'], subject: 'Earlier', body_text: 'Sent by hand', sent_at: '2026-01-01T00:00:00Z' } }),
   'suppression add': () => ({ args: { address: 'stop@example.com' }, globals: { reason: 'asked to stop' } }),
   batch: () => ({ args: { commands: [{ command: 'person upsert', args: { name: 'Bo', email: 'bo@example.com' } }] }, globals: { reason: 'import' } }),
@@ -94,6 +99,7 @@ const TABLE: Table = {
   'person merge': (f) => ({ args: { id: f.person, from: f.person2 } }),
   'company merge': (f) => ({ args: { id: f.company, from: f.company2 } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
+  'template delete': (f) => ({ args: { id: f.template } }),
   'activity delete': (f) => ({ args: { id: f.activity } }),
   'task delete': (f) => ({ args: { id: f.task } }),
   'deal delete': (f) => ({ args: { id: f.deal } }),
@@ -124,6 +130,7 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
     task: (await env.ok('task add', { title: 'Send the quote', person_id: person })).id,
     draft: (await env.ok('email draft', { to: ['ada.l@example.com'], subject: 'Quote', body_text: 'Hi' })).id,
     draft2: (await env.ok('email draft', { to: ['ada.l@example.com'], subject: 'Spare', body_text: 'Hi' })).id,
+    template: (await env.ok('template add', { name: 'intro', subject: 'Hi {{first_name}}', body_text: 'Hello {{first_name|there}}' })).id,
     revertible: '',
     dir: join(env.home, 'exports'), // files may not be written directly in the home
   };
