@@ -240,7 +240,8 @@ test('every command or file named in a hint, next step or summary in src/ exists
 });
 
 /** The commands whose use needs the person: every sensitive command, and the send. */
-const GATED = registry.list().filter((d) => d.sensitive === true || d.sends === true).map((d) => d.name).sort();
+// A command a person confirms at a terminal goes on ask too: some harnesses can type into a running command.
+const GATED = registry.list().filter((d) => d.sensitive === true || d.sends === true || d.terminalConfirm !== undefined).map((d) => d.name).sort();
 const SPELLINGS = ['acrm', '~/.agent-crm/app/bin/acrm', '/home/you/.agent-crm/app/bin/acrm', '~/.local/bin/acrm', '/home/you/.local/bin/acrm'];
 
 test('docs/security.md gives permission rules that parse and keep exactly the sensitive commands and the send on ask, in every spelling', () => {

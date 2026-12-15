@@ -52,7 +52,19 @@ From then on:
 
 The policy `agents.require_key` (`policy set agents.require_key true`) refuses every agent that has no key, including any agent that registers itself with `setup` later. acrm refuses to turn it on for an admin that has no key itself, and refuses to remove the last key or role of the last enabled admin with a key while it is on, so it cannot lock everyone out.
 
-What a key does not stop. It stops an agent from typing another agent's name. It does not stop an agent that can read another agent's key file, because every agent runs as you. Keep each key file in a folder only its own harness reads, and deny the other agents' harnesses that path (for example with a deny rule on the folder). Keep a copy of an admin key in your password manager. An admin with a key that has lost it cannot act any more; if no other admin can act either, acrm has no way back in today except restoring a backup made before (a recovery step that needs a terminal is on the [roadmap](roadmap.md)).
+What a key does not stop. It stops an agent from typing another agent's name. It does not stop an agent that can read another agent's key file, because every agent runs as you. Keep each key file in a folder only its own harness reads, and deny the other agents' harnesses that path (for example with a deny rule on the folder). Keep a copy of an admin key in your password manager. An admin that has lost its key cannot act any more until it has a new one.
+
+#### A lost key
+
+If an admin can still act, it gives the agent a new key with `key issue`. If none can, for example because the only admin's key file is gone, you do it yourself, in a terminal window of your own:
+
+```
+~/.agent-crm/app/bin/acrm key recover <name> --out /home/you/.claude/acrm-<name>.key
+```
+
+acrm says what it is about to do and shows a code such as `K7QM-2XPA`; type it back and press Enter. The new key is written like `key issue` writes one, the old key stops working, and the log records the step under the system agent with `evidence.terminal` `confirmed`. It cannot be undone; run it again for another key.
+
+`key recover` runs only when acrm's input and error output are a terminal and the code typed back is the one shown. An agent's harness runs commands without a terminal, so it is refused there (`permission_denied`, `details.reason` `terminal`), and no MCP tool runs it. Some harnesses can type into a running command, so the permission rules below put `key recover` on ask as well. A program built to drive a terminal can still answer the code: like everything on this page, the step stops agents talked into something, not hostile software running as you.
 
 Give an agent that reads outside text a key and the writer or reader role, and keep its key file out of reach of the others. That is what replaces a wrapper script that pins an agent's name.
 
@@ -226,7 +238,7 @@ The never-email list. When someone asks not to be emailed, an agent adds the add
 
 ## What "attested by a human" means
 
-Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), giving an agent a key or taking it away (`key issue`, `key revoke`), limiting what an agent may run (`agent scope`) and how much it may change (`agent limit`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log.
+Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), giving an agent a key or taking it away (`key issue`, `key revoke`), limiting what an agent may run (`agent scope`) and how much it may change (`agent limit`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log. `key recover` needs no attestation: you type a code at a terminal instead (see "A lost key").
 
 That is a record, not proof. It is whatever text the agent typed, and acrm cannot know whether a person said it. An agent that invents approval is not stopped by the software; it is caught by you reading the log, where the claimed words are next to the command. This is why the permission prompt of your agent matters: it is the only place where a person really has to click.
 
@@ -330,6 +342,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(acrm email resolve *)",
       "Bash(acrm email send *)",
       "Bash(acrm key issue *)",
+      "Bash(acrm key recover *)",
       "Bash(acrm key revoke *)",
       "Bash(acrm policy set *)",
       "Bash(acrm suppression remove *)",
@@ -343,6 +356,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.agent-crm/app/bin/acrm email resolve *)",
       "Bash(~/.agent-crm/app/bin/acrm email send *)",
       "Bash(~/.agent-crm/app/bin/acrm key issue *)",
+      "Bash(~/.agent-crm/app/bin/acrm key recover *)",
       "Bash(~/.agent-crm/app/bin/acrm key revoke *)",
       "Bash(~/.agent-crm/app/bin/acrm policy set *)",
       "Bash(~/.agent-crm/app/bin/acrm suppression remove *)",
@@ -356,6 +370,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.agent-crm/app/bin/acrm email resolve *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm email send *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm key issue *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm key recover *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm key revoke *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm policy set *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm suppression remove *)",
@@ -369,6 +384,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.local/bin/acrm email resolve *)",
       "Bash(~/.local/bin/acrm email send *)",
       "Bash(~/.local/bin/acrm key issue *)",
+      "Bash(~/.local/bin/acrm key recover *)",
       "Bash(~/.local/bin/acrm key revoke *)",
       "Bash(~/.local/bin/acrm policy set *)",
       "Bash(~/.local/bin/acrm suppression remove *)",
@@ -382,6 +398,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.local/bin/acrm email resolve *)",
       "Bash(/home/you/.local/bin/acrm email send *)",
       "Bash(/home/you/.local/bin/acrm key issue *)",
+      "Bash(/home/you/.local/bin/acrm key recover *)",
       "Bash(/home/you/.local/bin/acrm key revoke *)",
       "Bash(/home/you/.local/bin/acrm policy set *)",
       "Bash(/home/you/.local/bin/acrm suppression remove *)",

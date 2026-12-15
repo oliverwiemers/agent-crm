@@ -66,6 +66,7 @@ const TABLE: Table = {
   'audit head': () => ({ args: {} }),
   backup: (f) => ({ args: { out: join(f.dir, 'backup.db') } }),
   export: (f) => ({ args: { out: join(f.dir, 'export.jsonl') } }),
+  'key recover': (f) => ({ args: { name: 'tester', out: join(f.dir, 'recovered.key') }, fails: { code: 'permission_denied', why: 'it runs only when a person types back a code at a terminal, which this table has not; test/key-recover.test.ts runs it confirmed' } }),
   setup: () => ({ args: { agent_name: 'wendy', harness: 'generic', no_link: true, skill: 'skip' }, unique: 'agent_name', per: { '"write"': { harness: 'claude-code' } } }),
   'agent register': () => ({ args: { name: 'rita', kind: 'x' }, unique: 'name' }),
   'tier add': () => ({ args: { name: 'vip', cadence_days: 14 } }),
