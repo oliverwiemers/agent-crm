@@ -7,7 +7,7 @@ import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 
 const SEQUENCES = 150;
 const SEED = 42;
-// Measured at this seed, 150 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope, limit, merge, template, field, stakeholder, relation, erase, view, pipeline, product and line item actions, company parents, deals on a second pipeline, a revert of the newest batch at weight 1, and a field, a stakeholder, a relation, a template, a view, a pipeline, a product and a line item seeded in each sequence): 80 successful batches, 59 of them with 2+ changes, 8 successful reverts of a batch.
+// Measured at this seed, 150 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope, limit, merge, template, field, stakeholder, relation, erase, view, pipeline, product, line item and automation actions, company parents, deals on a second pipeline, a revert of the newest batch at weight 2, and a field, a stakeholder, a relation, a template, a view, a pipeline, a product, a line item and an automation seeded in each sequence): 91 successful batches, 73 of them with 2+ changes, 15 successful reverts of a batch.
 const BATCH_FLOOR = 35;
 const MULTI_BATCH_FLOOR = 20;
 const BATCH_REVERT_FLOOR = 4;
@@ -47,8 +47,8 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
       }
     } finally { db.close(); env.dispose(); }
   }
-  // Measured at this seed (150 sequences, 2026-12-15, with the same actions and seeds, and the forced-delete action at weight 6): 3915 calls, 2033 ok (52%), 334 ops with 2+ change rows,
-  // 92 successful reverts, 29 of multi-row ops, 87 force deletes removing more than one row, and every mutating command succeeding at least 7 times (company merge, activity update and tier add the fewest).
+  // Measured at this seed (150 sequences, 2026-12-15, with the same actions and seeds, and the forced-delete action at weight 6): 3915 calls, 2050 ok (52%), 342 ops with 2+ change rows,
+  // 88 successful reverts, 27 of multi-row ops, 88 force deletes removing more than one row, and every mutating command succeeding at least 6 times (agent update the fewest).
   const note = JSON.stringify({ stats, okBy });
   assert.ok(stats.ok / stats.calls > 0.5, `ok rate ${stats.ok}/${stats.calls}: ${note}`);
   assert.ok(stats.multiRowOps >= 40, `ops with 2+ change rows: ${note}`);

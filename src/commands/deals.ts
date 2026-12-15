@@ -4,6 +4,7 @@ import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { getPolicy } from './policy.ts';
 import { pipelineByName, pipelineName, pipelineOf, stagesHint } from './pipelines.ts';
 import { checkDealAgainstItems } from './products.ts';
+import { runAutomations } from './automations.ts';
 import { crudCommands, EXTERNAL_FIELD, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
@@ -66,6 +67,11 @@ export const dealSpec: EntitySpec = {
     return out;
   },
   show: showDeal,
+  /** A new deal, or one that enters a stage (or another pipeline), sets off the automations for it, in the same operation. */
+  afterWrite(ctx, row, existing) {
+    if (existing === undefined) runAutomations(ctx, 'deal_added', 'deals', row);
+    if (existing === undefined || row.stage !== existing.stage || row.pipeline_id !== existing.pipeline_id) runAutomations(ctx, 'deal_stage', 'deals', row);
+  },
   extraFilters: {
     open: {
       schema: { type: 'boolean', description: 'true: only deals not won or lost; false: only won or lost' },
