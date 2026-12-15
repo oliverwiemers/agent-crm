@@ -1,4 +1,5 @@
 import { keyHash, KEY_FILE_ENV, presentedKey } from './agent-key.ts';
+import { readScope, scopeError, scopeRefusal } from './scope.ts';
 import { appendOp } from './audit.ts';
 import type { OpInput } from './audit.ts';
 import { openDb } from './db.ts';
@@ -135,7 +136,7 @@ function finish(env: Envelope, fields: string[] | undefined): Envelope {
   return env.ok ? { ...env, data: project(env.data, fields) } : env;
 }
 
-interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null }
+interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null; scope: string | null }
 
 /**
  * A call that was refused before it reached a command (a command line that did not parse, an MCP call that did not fit its tool).
@@ -204,7 +205,8 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
    */
   const identify = (raw: Db['raw']): AgentRow => {
     const presented = presentedKey(rt.env);
-    const where = inv.interface === 'mcp' ? 'the "env" of the acrm MCP server entry (then restart the MCP server)' : 'the environment that runs acrm';
+    // The same words on both front ends (I12).
+    const where = 'the environment that runs acrm (for an MCP server, the "env" of its acrm entry, then restart it)';
     if (presented !== null) {
       const owner = raw.prepare('SELECT * FROM agents WHERE key_hash = ?').get(keyHash(presented.key)) as AgentRow | undefined;
       if (!owner) {
@@ -212,7 +214,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
           `the key was replaced or revoked; ask the person, then an admin gives this agent a new key with \`${line('key issue', '<name> --out <new file>')}\` and you set ${KEY_FILE_ENV} to that file in ${where}`, { reason: 'unknown_key' });
       }
       if (claimedName !== null && claimedName !== owner.name) {
-        actor = { id: owner.id, name: owner.name, kind: owner.kind, role: owner.role, emailSend: owner.email_send, auth: 'key' };
+        actor = { id: owner.id, name: owner.name, kind: owner.kind, role: owner.role, emailSend: owner.email_send, auth: 'key', scope: readScope(owner.scope) };
         throw new AcrmError('permission_denied', `the key in ${presented.source} belongs to "${owner.name}", not "${cut(claimedName)}"`,
           `act as "${owner.name}": pass --as ${owner.name}, or leave --as and ACRM_AGENT out. One agent cannot use another agent's name`, { reason: 'key_mismatch', claimed: cut(claimedName) });
       }
@@ -280,7 +282,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     // Only bootstrap commands run as the system agent, and they claim no identity.
     if (!def.bootstrap && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
-    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: def.bootstrap ? 'system' : row.key_hash === null ? 'name' : 'key' };
+    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: def.bootstrap ? 'system' : row.key_hash === null ? 'name' : 'key', scope: def.bootstrap ? null : readScope(row.scope) };
     evidence.auth = actor.auth;
     if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, `ask an admin to enable it with \`${line('agent update', `${row.name} --no-disabled`)}\` once the person approves`);
 
@@ -294,6 +296,11 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     }
     if (!def.bootstrap && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
       throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, `ask an admin to change the role with \`${line('agent update', `${actor.name} --role ${def.role}`)}\` once the person approves`);
+    }
+    // The scope is judged on the arguments as sent, so a default the command fills in never counts as given.
+    if (!def.bootstrap && actor.scope !== null) {
+      const refusal = scopeRefusal(actor.scope, def.name, inv.args);
+      if (refusal !== null) throw scopeError(actor.name, def.name, refusal);
     }
 
     const checked = validate(def.args, inv.args);
@@ -442,12 +449,17 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
   }
 }
 
-/** Refusals about who is calling are logged with their reason (and the name that was claimed), so `audit log` shows an agent trying another's name. */
-const LOGGED_REASONS = new Set(['key_required', 'key_mismatch', 'unknown_key', 'key_file_open']);
+/** Refusals about who is calling or what its scope allows are logged with their reason (the name claimed, the rule that refused), so `audit log` shows an agent trying another's name or a refused command. */
+const LOGGED_REASONS = new Set(['key_required', 'key_mismatch', 'unknown_key', 'key_file_open', 'scope']);
 function refusalSummary(err: AcrmError): { resultSummary?: unknown } {
-  const details = err.details as { reason?: unknown; claimed?: unknown } | undefined;
+  const details = err.details as { reason?: unknown; claimed?: unknown; rule?: unknown; index?: unknown } | undefined;
   if (typeof details?.reason !== 'string' || !LOGGED_REASONS.has(details.reason)) return {};
-  return { resultSummary: { reason: details.reason, ...(typeof details.claimed === 'string' ? { claimed: details.claimed } : {}) } };
+  return { resultSummary: {
+    reason: details.reason,
+    ...(typeof details.claimed === 'string' ? { claimed: details.claimed } : {}),
+    ...(typeof details.rule === 'string' ? { rule: details.rule } : {}),
+    ...(typeof details.index === 'number' ? { index: details.index } : {}),
+  } };
 }
 
 function withoutAttestation(globals: Globals): Globals {

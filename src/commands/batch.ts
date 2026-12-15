@@ -3,7 +3,8 @@ import { loggableArgs, toAcrmError, triggerMismatch, validationError } from '../
 import { ROLE_RANK, isBatchable } from '../core/registry.ts';
 import type { CommandDef, Registry } from '../core/registry.ts';
 import { nearest } from '../core/suggest.ts';
-import type { Role } from '../core/types.ts';
+import type { Actor } from '../core/types.ts';
+import { scopeError, scopeRefusal } from '../core/scope.ts';
 import { cutText, validate } from '../core/validate.ts';
 import { commandLine, line } from '../core/hint.ts';
 
@@ -76,7 +77,7 @@ const batch: CommandDef = {
       const mismatch = triggerMismatch(ctx.rt, ctx.db);
       if (mismatch !== null) errors.push({ index: null, code: mismatch.code, message: mismatch.message, hint: mismatch.hint, details: { reason: 'trigger_mismatch' } });
       entries.forEach((entry, index) => {
-        try { checkEntry(ctx.registry, ctx.actor.role, ctx.globals.reason, entry); } catch (e) {
+        try { checkEntry(ctx.registry, ctx.actor, ctx.globals.reason, entry); } catch (e) {
           if (!(e instanceof AcrmError)) throw e;
           errors.push({ index, code: e.code, message: e.message, hint: e.hint, ...(e.details === undefined ? {} : { details: e.details }) });
         }
@@ -89,7 +90,7 @@ const batch: CommandDef = {
 
     // Every entry is checked before any handler runs, so a refused batch has done no work.
     const plan = entries.map((entry, index): { def: CommandDef; args: unknown } => {
-      try { return checkEntry(ctx.registry, ctx.actor.role, ctx.globals.reason, entry); } catch (e) {
+      try { return checkEntry(ctx.registry, ctx.actor, ctx.globals.reason, entry); } catch (e) {
         throw e instanceof AcrmError ? atIndex(e, index) : e;
       }
     });
@@ -104,7 +105,8 @@ const batch: CommandDef = {
   },
 };
 
-function checkEntry(registry: Registry, role: Role, reason: string | undefined, entry: Entry): { def: CommandDef; args: unknown } {
+function checkEntry(registry: Registry, actor: Actor, reason: string | undefined, entry: Entry): { def: CommandDef; args: unknown } {
+  const role = actor.role;
   const def = registry.get(entry.command);
   if (def === undefined) {
     const close = nearest(entry.command, registry.list().filter(isBatchable).map((d) => d.name));
@@ -113,6 +115,11 @@ function checkEntry(registry: Registry, role: Role, reason: string | undefined, 
   if (!isBatchable(def)) throw notBatchable(def);
   if (def.role !== 'none' && ROLE_RANK[role] < ROLE_RANK[def.role]) {
     throw new AcrmError('permission_denied', `"${def.name}" needs the ${def.role} role; you are a ${role}`, `ask an admin to change the role with \`${line('agent update', '<name> --role <role>')}\` once the person approves`);
+  }
+  // Each entry answers to the agent's scope exactly as the command run on its own would.
+  if (actor.scope !== null) {
+    const refusal = scopeRefusal(actor.scope, def.name, entry.args);
+    if (refusal !== null) throw scopeError(actor.name, def.name, refusal);
   }
   const checked = validate(def.args, entry.args);
   if (!checked.ok) throw validationError(def, checked.errors);

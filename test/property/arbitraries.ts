@@ -146,9 +146,17 @@ const agentUpdate = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4', 'w
 
 // Keys go to the agents the sequence registers and to the reader, never to `tester` or `wrt`, whose calls carry no key: a key on them would only turn the rest
 // of the sequence into refusals. Each issue writes a new file, so every call gets its own path, numbered within the sequence (the same sequence names the same files).
-const KEYED = ['w1', 'w2', 'w3', 'w4', 'rdr'];
+// `rdr` always exists, so it is drawn more often; the w agents exist only once the sequence registered them.
+const KEYED = ['rdr', 'rdr', 'rdr', 'w1', 'w2', 'w3', 'w4'];
 const keyIssue = fc.constantFrom(...KEYED).map((name) => action('key issue', (m) => ({ name, out: join(m.keyDir, `${name}-${++m.keysIssued}.key`) }), ATTESTED));
 const keyRevoke = fc.constantFrom(...KEYED).map((name) => action('key revoke', () => ({ name }), ATTESTED));
+
+// Scopes on the same agents as keys: some limit commands, some arguments, some are cleared again.
+const SCOPES: Record<string, unknown>[] = [
+  { deny: ['* delete'] }, { allow: ['person *', 'search'] }, { deny: ['* --force', 'deal *'] }, { allow: ['company *'], deny: ['company delete'] }, { clear: true },
+];
+const agentScope = fc.record({ name: fc.constantFrom(...KEYED), scope: fc.constantFrom(...SCOPES) })
+  .map((r) => action('agent scope', () => ({ name: r.name, ...r.scope }), ATTESTED));
 
 const revert = index.map((i) => action('audit revert', (m) => ({ op: m.ops.length === 0 || i % 10 === 0 ? 'op_unknown' : m.ops[m.ops.length - 1 - (Math.floor(i / 10) % Math.min(m.ops.length, 3))]! }), { reason: 'undo that' }));
 
@@ -223,9 +231,9 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
-  { weight: 1, arbitrary: keyIssue }, { weight: 1, arbitrary: keyRevoke },
+  { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 1, arbitrary: agentScope },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
-  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 4, arbitrary: forceDelete },
+  { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
 
 const ADMIN_ONLY = /^(policy set|agent |key |audit revert)/;

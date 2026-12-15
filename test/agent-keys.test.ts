@@ -233,7 +233,7 @@ test('over MCP the server\'s key decides: a keyed agent\'s server needs its key 
   const call = async (): Promise<any> => JSON.parse((await mcp.request('tools/call', { name: 'acrm_run', arguments: { command: 'agent whoami' } })).result.content[0].text);
   const without = await call();
   assert.equal(without.error.details.reason, 'key_required');
-  assert.match(without.error.hint, /MCP server entry/);
+  assert.match(without.error.hint, /for an MCP server, the "env" of its acrm entry/);
   env.rt.env.ACRM_AGENT_KEY_FILE = key;
   const withIt = await call();
   assert.equal(withIt.data.name, 'hestia');

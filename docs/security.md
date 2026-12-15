@@ -56,6 +56,23 @@ What a key does not stop. It stops an agent from typing another agent's name. It
 
 Give an agent that reads outside text a key and the writer or reader role, and keep its key file out of reach of the others. That is what replaces a wrapper script that pins an agent's name.
 
+### Agent scopes
+
+A role is coarse: a writer may delete any record. A scope narrows one reader or writer to the commands, and the arguments, it needs. An admin sets it, with your words:
+
+```
+~/.agent-crm/app/bin/acrm agent scope hestia --allow search --allow context --allow "person *" --allow "company *" --allow "activity *" --allow "task add" --allow "task list" --deny "* delete" --deny "* --tier" --deny "* --do-not-email" --as <name> --attest-human "<the person's words>"
+```
+
+- A rule is one or two command words, each of which may be `*` (`person *`, `* delete`, `email send`, `search`; `*` alone is every command). A deny rule may end with one flag (`* --force`, `person update --do-not-email`), which refuses the command only when that argument is given.
+- With allow rules, the agent may run only the commands they match. Without any, it may run everything its role permits. A deny rule wins over every allow rule.
+- acrm checks the scope for every call, on the command line, over MCP and for each entry of a `batch`, reads included. An argument counts when the caller gave it, in a flag or in `--json`; a default the command fills in does not. A refusal is `permission_denied` with `details.reason` `scope` and the rule that refused it, and the log keeps both.
+- `agent whoami` always works, and shows the agent its scope.
+- `agent scope` replaces the whole scope; `--clear` removes it. Only readers and writers have scopes: an admin cannot be given one, and a scoped agent cannot be made an admin until its scope is cleared, so no scope can lock out the last admin.
+- A scope limits commands, not records: an agent allowed `search` or `context` sees what those show, which can include every contact.
+
+A scope is the second half of what a wrapper script did. The key makes sure the agent is who it says; the scope limits what it may do even when a stranger's text talks it into trying.
+
 ## The audit log
 
 Every command is logged, whether it worked or not: bad arguments, permission denied, refused sends and calls from unknown names all appear. The only commands not logged are `help`, `version` and `doctor`, because they must work before any database exists.
@@ -194,7 +211,7 @@ The never-email list. When someone asks not to be emailed, an agent adds the add
 
 ## What "attested by a human" means
 
-Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), giving an agent a key or taking it away (`key issue`, `key revoke`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log.
+Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), giving an agent a key or taking it away (`key issue`, `key revoke`), limiting what an agent may run (`agent scope`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log.
 
 That is a record, not proof. It is whatever text the agent typed, and acrm cannot know whether a person said it. An agent that invents approval is not stopped by the software; it is caught by you reading the log, where the claimed words are next to the command. This is why the permission prompt of your agent matters: it is the only place where a person really has to click.
 
@@ -205,7 +222,7 @@ That is a record, not proof. It is whatever text the agent typed, and acrm canno
 It refuses to undo:
 
 - email sends and anything else that had an effect outside acrm;
-- every command that needed the person's words, such as policy changes (`policy set`) and permission changes (`agent update`, `key issue`, `key revoke`), and the account, `email resolve`, `suppression remove` and `update` commands, because the person's attestation cannot be replayed;
+- every command that needed the person's words, such as policy changes (`policy set`) and permission changes (`agent update`, `agent scope`, `key issue`, `key revoke`), and the account, `email resolve`, `suppression remove` and `update` commands, because the person's attestation cannot be replayed;
 - agent registration, because agents are never deleted;
 - any operation that added an address to the never-email list;
 - failed operations, and operations that changed no rows;
@@ -270,7 +287,7 @@ acrm contacts the network only to talk to Google or Microsoft when you connect, 
 
 There are two gates in front of the commands that matter, and they are different in kind.
 
-The product's own gate always holds, whatever your agent's settings are. A sensitive command (sending in `ask` mode, `policy set`, `agent update`, `key issue`, `key revoke`, connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `update`) is refused unless the agent supplies the person's words in `--attest-human`. A send in `ask` mode is refused without the approval code for the exact email. And every attempt, refused or not, is in the log. That gate cannot tell a real person's words from invented ones (see "What attested by a human means"), so it is a record rather than a lock.
+The product's own gate always holds, whatever your agent's settings are. A sensitive command (sending in `ask` mode, `policy set`, `agent update`, `agent scope`, `key issue`, `key revoke`, connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `update`) is refused unless the agent supplies the person's words in `--attest-human`. A send in `ask` mode is refused without the approval code for the exact email. And every attempt, refused or not, is in the log. That gate cannot tell a real person's words from invented ones (see "What attested by a human means"), so it is a record rather than a lock.
 
 The harness's permission prompt is the only gate where a person must actually click. It is a second line of defence, and it is weaker than it looks: permission rules match the text of the command as the agent typed it, they depend on the permission mode your agent runs in, and an agent that writes the command another way, or runs in a mode that skips prompts, is not stopped. Set the rules below, but do not treat them as the thing that makes sending safe.
 
@@ -292,6 +309,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(acrm account connect *)",
       "Bash(acrm account disconnect *)",
       "Bash(acrm account finish *)",
+      "Bash(acrm agent scope *)",
       "Bash(acrm agent update *)",
       "Bash(acrm email resolve *)",
       "Bash(acrm email send *)",
@@ -303,6 +321,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.agent-crm/app/bin/acrm account connect *)",
       "Bash(~/.agent-crm/app/bin/acrm account disconnect *)",
       "Bash(~/.agent-crm/app/bin/acrm account finish *)",
+      "Bash(~/.agent-crm/app/bin/acrm agent scope *)",
       "Bash(~/.agent-crm/app/bin/acrm agent update *)",
       "Bash(~/.agent-crm/app/bin/acrm email resolve *)",
       "Bash(~/.agent-crm/app/bin/acrm email send *)",
@@ -314,6 +333,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.agent-crm/app/bin/acrm account connect *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm account disconnect *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm account finish *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm agent scope *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm agent update *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm email resolve *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm email send *)",
@@ -325,6 +345,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.local/bin/acrm account connect *)",
       "Bash(~/.local/bin/acrm account disconnect *)",
       "Bash(~/.local/bin/acrm account finish *)",
+      "Bash(~/.local/bin/acrm agent scope *)",
       "Bash(~/.local/bin/acrm agent update *)",
       "Bash(~/.local/bin/acrm email resolve *)",
       "Bash(~/.local/bin/acrm email send *)",
@@ -336,6 +357,7 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.local/bin/acrm account connect *)",
       "Bash(/home/you/.local/bin/acrm account disconnect *)",
       "Bash(/home/you/.local/bin/acrm account finish *)",
+      "Bash(/home/you/.local/bin/acrm agent scope *)",
       "Bash(/home/you/.local/bin/acrm agent update *)",
       "Bash(/home/you/.local/bin/acrm email resolve *)",
       "Bash(/home/you/.local/bin/acrm email send *)",
