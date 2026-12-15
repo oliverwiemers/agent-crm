@@ -41,7 +41,7 @@ The incident that set this order, 2026-12-15: the agent Hestia reads the owner's
 | C11 | Several pipelines | Pipedrive, HubSpot | More than one list of deal stages (sales, partnerships, hiring). | Planned |
 | C12 | Products and line items | HubSpot, Pipedrive, Zoho | A price list and line items on a deal; the deal amount is their sum. | Planned |
 | C13 | Privacy requests | All of them (GDPR tools) | Export everything about one person; erase a person in a way the hash chain can still verify. | Shipped (#49) |
-| C14 | Company hierarchy | Salesforce, HubSpot | A parent company, and roll-ups over it. | Planned |
+| C14 | Company hierarchy | Salesforce, HubSpot | A parent company, and roll-ups over it. | Shipped (#50) |
 | C15 | Simple automations | All of them (workflows) | Rules such as "when a deal enters proposal, add a task in 3 days", run inside the same operation and logged like any other write. | Planned |
 
 ## Not planned, and why
