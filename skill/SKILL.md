@@ -44,7 +44,7 @@ The brief also lists overdue tasks, deals by stage and currency, stale deals, em
 
 ## Writing records
 
-Prefer `upsert` over `add`: it matches people by email and companies by domain, so nothing is duplicated. Say why with `--reason` on writes. `person duplicates` lists people who may be one person (same name, or an email at a company's domain with no company link); it only reports.
+Prefer `upsert` over `add`: it matches people by email and companies by domain, so nothing is duplicated. Say why with `--reason` on writes. `person duplicates` lists people who may be one person (same name, or an email at a company's domain with no company link); it only reports. `person merge <keep id> --from <other id>` folds the other record into the kept one (`company merge` likewise); conflicting values are reported, never overwritten.
 
 ```
 {{ACRM_BIN}} person upsert --name "Ada Lovelace" --email ada@example.com --reason "met at the conference" --as {{AGENT_NAME}}

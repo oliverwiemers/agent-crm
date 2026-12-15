@@ -259,7 +259,8 @@ Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":fals
 - `tier list|add|set`: the cadence tiers. A person's tier is set with `--tier <name>` on `person add`, `person update` or `person upsert` (`--tier null` clears it) and listed with `person list --tier`
 - `cadence due [--as-of] [--tier] [--limit]`: the people whose clock has run out at that time, most overdue first. The clock is the newest call, email or meeting at or before `as_of` (the person's creation time when there is none); a note never moves it
 - `person duplicates`: a read-only report of people who share a normalised name and of people with no company whose email domain is a company's domain. It merges and links nothing
-- `person`, `company`, `deal`, `activity`, `task`: `add|get|list|update|delete`, generated from one field spec per entity. Plus `person upsert` (by email), `company upsert` (by domain), `deal move`, `task done`
+- `person merge <id> --from <id>`, `company merge <id> --from <id>`: fold the second record into the first in one operation. Every row of any table that points at the second is moved to the first; empty fields of the first are filled from the second; a differing email, phone or domain is kept in `custom.other_emails`, `other_phones` or `other_domains`; tags are joined, `do_not_email` is kept if either has it (and the address goes on the never-email list), custom keys of the first win; every value that could not be kept is listed in `conflicts`. The second record is deleted. One `audit revert` undoes the merge unless it added a suppression
+- `person`, `company`, `deal`, `activity`, `task`: `add|get|list|update|delete`, generated from one field spec per entity. Plus `person upsert` (by email), `company upsert` (by domain), `person merge`, `company merge`, `deal move`, `task done`
 - `email ...` as in section 8
 - `policy get|set`
 - `audit ...` as in section 7

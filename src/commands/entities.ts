@@ -132,7 +132,7 @@ export function updateRow(ctx: HandlerCtx, table: string, id: string, patch: Row
 }
 
 /** Every row that points at `table.id`, found from the live foreign keys so new tables are covered. */
-function referencesTo(db: DatabaseSync, table: string, id: string): { table: string; id: string; column: string }[] {
+export function referencesTo(db: DatabaseSync, table: string, id: string): { table: string; id: string; column: string }[] {
   const found: { table: string; id: string; column: string }[] = [];
   for (const t of auditedTables(db)) {
     for (const fk of db.prepare(`PRAGMA foreign_key_list(${q(t)})`).all() as unknown as { table: string; from: string }[]) {
@@ -211,7 +211,7 @@ function unsafeNumber(v: unknown): boolean {
   return false;
 }
 
-function checkCustom(custom: Row): void {
+export function checkCustom(custom: Row): void {
   if (unsafeNumber(custom)) throw new AcrmError('validation', 'custom holds a number outside the safe integer range', 'store very large numbers as strings');
   if (JSON.stringify(custom).length > MAX_CUSTOM_CHARS) throw new AcrmError('validation', `custom is larger than ${MAX_CUSTOM_CHARS} characters`, 'keep only the facts worth querying in custom');
 }
