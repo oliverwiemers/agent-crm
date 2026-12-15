@@ -48,7 +48,7 @@ const UNSUPPORTED_VERSION = -32022;
 /** The commands acrm_run_sensitive runs, read from the registry so the texts below cannot fall behind it. */
 const sensitiveList = (registry: Registry): string => registry.list().filter((d) => mcpToolFor(d) === 'acrm_run_sensitive').map((d) => d.name).sort().join(', ');
 
-const instructionsFor = (registry: Registry): string => 'Call acrm_help first: it lists the CRM commands and names the tool that runs each (mcp_tool). Your identity is the server\'s ACRM_AGENT setting; it cannot be passed in a call. '
+const instructionsFor = (registry: Registry): string => 'Call acrm_help first: it lists the CRM commands and names the tool that runs each (mcp_tool). Your identity is the server\'s ACRM_AGENT setting (and its key, ACRM_AGENT_KEY_FILE, when the agent has one); it cannot be passed in a call. '
   + `Commands that need the person's approval run only with acrm_run_sensitive: ${sensitiveList(registry)}. Emails are sent only with acrm_send_email. acrm_run refuses both. acrm_help shows mcp_tool for every command.`;
 
 const helpArgs: Schema = {

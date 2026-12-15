@@ -2,6 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { anchorPathProblem } from '../core/anchor-file.ts';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
+import { line } from '../core/hint.ts';
 import { cutText, validate } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 
@@ -22,6 +23,7 @@ export const POLICY_KEYS: Record<string, { schema: Schema; default: unknown }> =
     schema: { type: ['string', 'null'], maxLength: 4096, description: 'an absolute path to a file outside ~/.agent-crm and the acrm program directory, or null for no anchor file' },
     default: null,
   },
+  'agents.require_key': { schema: { type: 'boolean', description: 'true or false; true refuses every agent that has no key (see `acrm key issue`)' }, default: false },
   'audit.anchor_max_age_hours': { schema: { type: 'integer', minimum: 1, maximum: 87600, description: 'an integer number of hours from 1 to 87600' }, default: 168 },
 };
 
@@ -90,6 +92,13 @@ const setPolicyCommand: CommandDef = {
     if (key === 'audit.anchor_path' && checked.value !== null) {
       const problem = anchorPathProblem(ctx.rt, checked.value as string);
       if (problem !== null) throw new AcrmError('validation', `audit.anchor_path: ${problem}`, 'give an absolute path in a directory the agents do not write to, such as one on another account or a mounted drive; null turns the anchor file off');
+    }
+    if (key === 'agents.require_key' && checked.value === true) {
+      const own = ctx.db.prepare('SELECT key_hash FROM agents WHERE id = ?').get(ctx.actor.id) as { key_hash: string | null } | undefined;
+      if (own?.key_hash == null) {
+        throw new AcrmError('conflict', `"${ctx.actor.name}" has no key, so requiring keys would lock it out`,
+          `first give yourself a key with \`${line('key issue', `${ctx.actor.name} --out <file>`)}\` and set ACRM_AGENT_KEY_FILE to that file, then set agents.require_key again`);
+      }
     }
     const text = JSON.stringify(checked.value);
     const row = ctx.db.prepare('SELECT value FROM policy WHERE id = ?').get(key) as { value: string } | undefined;

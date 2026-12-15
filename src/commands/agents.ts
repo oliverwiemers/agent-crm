@@ -3,19 +3,20 @@ import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
 import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
+import { getPolicy } from './policy.ts';
 import { cutText } from '../core/validate.ts';
 
 export const AGENT_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]{0,62}$';
-const SYSTEM_AGENT_ID = 'agt_system';
+export const SYSTEM_AGENT_ID = 'agt_system';
 
-interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; created_at: string; updated_at: string }
+interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; key_hash: string | null; created_at: string; updated_at: string }
 
 const view = (row: AgentRow) => ({
-  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1,
+  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1, has_key: row.key_hash !== null,
   created_at: row.created_at, updated_at: row.updated_at,
 });
 
-function findAgent(db: DatabaseSync, name: string): AgentRow {
+export function findAgent(db: DatabaseSync, name: string): AgentRow {
   const row = db.prepare('SELECT * FROM agents WHERE name = ?').get(name) as AgentRow | undefined;
   if (!row) throw new AcrmError('not_found', `no agent named "${cutText(name, 100)}"`, 'run `acrm agent list` to see the registered agents');
   return row;
@@ -61,7 +62,7 @@ const whoami: CommandDef = {
   name: 'agent whoami', summary: 'Show the calling agent', kind: 'read', role: 'reader',
   args: { type: 'object', additionalProperties: false },
   examples: ['acrm agent whoami --as me'],
-  handler: (ctx) => view(findAgent(ctx.db, ctx.actor.name)),
+  handler: (ctx) => ({ ...view(findAgent(ctx.db, ctx.actor.name)), auth: ctx.actor.auth }),
 };
 
 const update: CommandDef = {
@@ -92,11 +93,24 @@ const update: CommandDef = {
       const others = (ctx.db.prepare("SELECT COUNT(*) AS n FROM agents WHERE role = 'admin' AND disabled = 0 AND id <> ? AND id <> ?").get(row.id, SYSTEM_AGENT_ID) as { n: number }).n;
       if (others === 0) throw new AcrmError('conflict', `"${row.name}" is the last enabled admin`, `make another agent admin first with \`${line('agent update', '<name> --role admin')}\` (the person approves it), then retry`);
     }
+    if (wasEnabledAdmin && row.key_hash !== null && (next.role !== 'admin' || next.disabled === 1)) assertKeyedAdminRemains(ctx.db, row.id);
     if (next.role !== row.role || next.email_send !== row.email_send || next.disabled !== row.disabled) {
       ctx.db.prepare('UPDATE agents SET role = ?, email_send = ?, disabled = ?, updated_at = ? WHERE id = ?').run(next.role, next.email_send, next.disabled, ctx.now, row.id);
     }
     return view(findAgent(ctx.db, args.name));
   },
 };
+
+/**
+ * While the policy agents.require_key is on, only an enabled admin with a key can act as an admin. Refuses a change that would leave none,
+ * because nothing could then turn the policy off or issue a key.
+ */
+export function assertKeyedAdminRemains(db: DatabaseSync, losing: string): void {
+  if (!getPolicy<boolean>(db, 'agents.require_key')) return;
+  const others = (db.prepare("SELECT COUNT(*) AS n FROM agents WHERE role = 'admin' AND disabled = 0 AND key_hash IS NOT NULL AND id <> ? AND id <> ?").get(losing, SYSTEM_AGENT_ID) as { n: number }).n;
+  if (others === 0) {
+    throw new AcrmError('conflict', 'this would leave no enabled admin with a key while agents.require_key is on', `give another admin a key first with \`${line('key issue', '<name> --out <file>')}\` (the person approves it), or turn the policy off with \`${line('policy set', 'agents.require_key false')}\`, then retry`);
+  }
+}
 
 export const agentCommands: CommandDef[] = [register, list, show, whoami, update];

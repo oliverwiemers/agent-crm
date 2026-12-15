@@ -6,6 +6,7 @@ import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { buildRegistry } from '../src/commands/index.ts';
 import { openDb } from '../src/core/db.ts';
+import { MIGRATIONS } from '../src/core/migrations.ts';
 import { initial } from '../src/core/schema/001_initial.ts';
 import { shellWord } from '../src/core/shell.ts';
 import { Registry } from '../src/core/registry.ts';
@@ -53,7 +54,7 @@ test('a fresh database, one migrated from version 1, and one without FTS5 (ACRM_
     assert.equal(v1.schemaVersion(), 1);
     v1.close();
     const b = openDb(old.rt);
-    assert.equal(b.schemaVersion(), 2);
+    assert.equal(b.schemaVersion(), Math.max(...MIGRATIONS.map((m) => m.version)));
     assert.deepEqual(triggerProblems(b.raw), []);
     b.close();
 
@@ -313,6 +314,7 @@ test('the generated trigger SQL has not changed without a migration', () => {
       assert.equal(hash(migrated.raw), digest, 'a database migrated from version 1 generates the same triggers');
       migrated.close();
     } finally { old.dispose(); }
-    assert.equal(digest, 'f677460c2752879325c37ab6ce7556fb205724e66077aa633647486143d8bf1e');
+    // Migration 003 added agents.key_hash.
+    assert.equal(digest, 'aa4a1f8f9d775c0a433216f1557dc27282bb8adafd2380564d525536331e2c38');
   } finally { t.dispose(); }
 });

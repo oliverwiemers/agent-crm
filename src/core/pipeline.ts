@@ -1,3 +1,4 @@
+import { keyHash, KEY_FILE_ENV, presentedKey } from './agent-key.ts';
 import { appendOp } from './audit.ts';
 import type { OpInput } from './audit.ts';
 import { openDb } from './db.ts';
@@ -134,7 +135,7 @@ function finish(env: Envelope, fields: string[] | undefined): Envelope {
   return env.ok ? { ...env, data: project(env.data, fields) } : env;
 }
 
-interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number }
+interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null }
 
 /**
  * A call that was refused before it reached a command (a command line that did not parse, an MCP call that did not fit its tool).
@@ -196,6 +197,49 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     newId: (prefix) => rt.deps.ids.next(prefix),
   });
 
+  /**
+   * Who is calling. With a key in the environment, the key names the agent, and a name given with it must be that agent's (a refusal for another
+   * name is logged under the key's owner). Without a key, the name is believed only for an agent that has no key, and only while the policy
+   * agents.require_key is off.
+   */
+  const identify = (raw: Db['raw']): AgentRow => {
+    const presented = presentedKey(rt.env);
+    const where = inv.interface === 'mcp' ? 'the "env" of the acrm MCP server entry (then restart the MCP server)' : 'the environment that runs acrm';
+    if (presented !== null) {
+      const owner = raw.prepare('SELECT * FROM agents WHERE key_hash = ?').get(keyHash(presented.key)) as AgentRow | undefined;
+      if (!owner) {
+        throw new AcrmError('permission_denied', `the key in ${presented.source} belongs to no agent`,
+          `the key was replaced or revoked; ask the person, then an admin gives this agent a new key with \`${line('key issue', '<name> --out <new file>')}\` and you set ${KEY_FILE_ENV} to that file in ${where}`, { reason: 'unknown_key' });
+      }
+      if (claimedName !== null && claimedName !== owner.name) {
+        actor = { id: owner.id, name: owner.name, kind: owner.kind, role: owner.role, emailSend: owner.email_send, auth: 'key' };
+        throw new AcrmError('permission_denied', `the key in ${presented.source} belongs to "${owner.name}", not "${cut(claimedName)}"`,
+          `act as "${owner.name}": pass --as ${owner.name}, or leave --as and ACRM_AGENT out. One agent cannot use another agent's name`, { reason: 'key_mismatch', claimed: cut(claimedName) });
+      }
+      return owner;
+    }
+    if (claimedName === null) {
+      throw new AcrmError('agent_required', 'no agent identity was given', inv.interface === 'mcp'
+        ? 'set ACRM_AGENT to a registered agent name in the "env" of the acrm MCP server entry in the agent\'s MCP configuration, then restart the MCP server; `acrm agent list` shows registered names'
+        : 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
+    }
+    const named = raw.prepare('SELECT * FROM agents WHERE name = ?').get(claimedName) as AgentRow | undefined;
+    // The same words on both front ends (I12): setup runs only in a terminal, so the hint never points at a tool.
+    if (!named) {
+      throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`,
+        `use a registered name (\`acrm agent list\` shows them): --as on the command line, ACRM_AGENT in the MCP server entry. To register this agent, ask the person to run \`${SETUP_LINE}\` in a terminal (setup does not run over MCP)`);
+    }
+    if (named.key_hash !== null) {
+      throw new AcrmError('permission_denied', `agent "${named.name}" has a key, and this call presented none`,
+        `set ${KEY_FILE_ENV} to the path of ${named.name}'s key file in ${where}; its name alone no longer identifies it`, { reason: 'key_required' });
+    }
+    if (named.id !== 'agt_system' && getPolicy<boolean>(raw, 'agents.require_key')) {
+      throw new AcrmError('permission_denied', `every agent needs a key (the policy agents.require_key is on), and "${named.name}" has none`,
+        `ask the person; with their approval an admin gives it one with \`${line('key issue', `${named.name} --out <file>`)}\`, then set ${KEY_FILE_ENV} to that file in ${where}`, { reason: 'key_required' });
+    }
+    return named;
+  };
+
   /** Failed ops are written after the work is rolled back, in their own transaction. Without a usable database there is nothing to write to. */
   const fail = (e: unknown): Envelope => {
     let err = toAcrmError(rt, e);
@@ -207,7 +251,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     if (db && !(busy && parentOp === null)) {
       try {
         const id = newOpId();
-        inTx(id, () => appendOp(db!.raw, opInput(id, { ok: false, errorCode: err.code, parentOp })));
+        inTx(id, () => appendOp(db!.raw, opInput(id, { ok: false, errorCode: err.code, parentOp, ...refusalSummary(err) })));
         op = id;
       } catch (logError) {
         if (rt.env.ACRM_DEBUG === '1') process.stderr.write(`could not record failed op: ${String(logError)}\n`);
@@ -232,23 +276,12 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
     const row = def.bootstrap
       ? db.raw.prepare('SELECT * FROM agents WHERE id = ?').get('agt_system') as AgentRow | undefined
-      : claimedName === null ? undefined : db.raw.prepare('SELECT * FROM agents WHERE name = ?').get(claimedName) as AgentRow | undefined;
-    if (!def.bootstrap) {
-      if (claimedName === null) {
-        throw new AcrmError('agent_required', 'no agent identity was given', inv.interface === 'mcp'
-          ? 'set ACRM_AGENT to a registered agent name in the "env" of the acrm MCP server entry in the agent\'s MCP configuration, then restart the MCP server; `acrm agent list` shows registered names'
-          : 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
-      }
-      // The same words on both front ends (I12): setup runs only in a terminal, so the hint never points at a tool.
-      if (!row) {
-        throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`,
-          `use a registered name (\`acrm agent list\` shows them): --as on the command line, ACRM_AGENT in the MCP server entry. To register this agent, ask the person to run \`${SETUP_LINE}\` in a terminal (setup does not run over MCP)`);
-      }
-    }
+      : identify(db.raw);
     // Only bootstrap commands run as the system agent, and they claim no identity.
     if (!def.bootstrap && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
-    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send };
+    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: def.bootstrap ? 'system' : row.key_hash === null ? 'name' : 'key' };
+    evidence.auth = actor.auth;
     if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, `ask an admin to enable it with \`${line('agent update', `${row.name} --no-disabled`)}\` once the person approves`);
 
     identified = true;
@@ -407,6 +440,14 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       conn.exec('PRAGMA synchronous = FULL');
     }
   }
+}
+
+/** Refusals about who is calling are logged with their reason (and the name that was claimed), so `audit log` shows an agent trying another's name. */
+const LOGGED_REASONS = new Set(['key_required', 'key_mismatch', 'unknown_key', 'key_file_open']);
+function refusalSummary(err: AcrmError): { resultSummary?: unknown } {
+  const details = err.details as { reason?: unknown; claimed?: unknown } | undefined;
+  if (typeof details?.reason !== 'string' || !LOGGED_REASONS.has(details.reason)) return {};
+  return { resultSummary: { reason: details.reason, ...(typeof details.claimed === 'string' ? { claimed: details.claimed } : {}) } };
 }
 
 function withoutAttestation(globals: Globals): Globals {

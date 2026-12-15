@@ -336,6 +336,8 @@ test('outlook finish: pending while the person has not approved; a failed /me ke
 test('first account becomes default; disconnect removes the secret file and marks the row', async (t) => {
   const r = rig(t);
   const first = (await connectGmailAccount(r, 'one@example.com')).account;
+  // The list is ordered by creation time, then id: a second later keeps the order from depending on which random id sorts first.
+  r.env.clock.advance(1000);
   const second = (await connectGmailAccount(r, 'two@example.com')).account;
   assert.equal(first.is_default, true);
   assert.equal(second.is_default, false);
