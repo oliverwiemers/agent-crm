@@ -7,7 +7,7 @@ import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 
 const SEQUENCES = 60;
 const SEED = 42;
-// Measured at this seed, 60 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope and merge actions): 55 successful batches, 37 of them with 2+ changes, 7 successful reverts of a batch.
+// Measured at this seed, 60 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope, limit and merge actions and a revert of the newest batch at weight 1): 44 successful batches, 33 of them with 2+ changes, 6 successful reverts of a batch.
 const BATCH_FLOOR = 35;
 const MULTI_BATCH_FLOOR = 20;
 const BATCH_REVERT_FLOOR = 4;
@@ -43,8 +43,8 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
       }
     } finally { db.close(); env.dispose(); }
   }
-  // Measured at this seed (60 sequences, 2026-12-15, with the key, scope and merge actions and the forced-delete action at weight 6): 1581 calls, 853 ok (54%), 138 ops with 2+ change rows,
-  // 52 successful reverts, 10 of multi-row ops, 5 force deletes removing more than one row, and every mutating command succeeding at least 4 times (key issue and person merge the fewest).
+  // Measured at this seed (60 sequences, 2026-12-15, with the key, scope, limit and merge actions and the forced-delete action at weight 6): 1581 calls, 847 ok (54%), 149 ops with 2+ change rows,
+  // 47 successful reverts, 11 of multi-row ops, 7 force deletes removing more than one row, and every mutating command succeeding at least 3 times (agent update the fewest, then the merges with 5).
   const note = JSON.stringify({ stats, okBy });
   assert.ok(stats.ok / stats.calls > 0.5, `ok rate ${stats.ok}/${stats.calls}: ${note}`);
   assert.ok(stats.multiRowOps >= 40, `ops with 2+ change rows: ${note}`);

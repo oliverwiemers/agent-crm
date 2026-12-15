@@ -19,6 +19,7 @@ export const GATED: Record<string, Gated> = Object.fromEntries(([
   { name: 'account connect', sensitive: true },
   { name: 'account finish', sensitive: true },
   { name: 'account disconnect', sensitive: true },
+  { name: 'agent limit', sensitive: true },
   { name: 'agent scope', sensitive: true },
   { name: 'agent update', sensitive: true },
   { name: 'audit revert', requiresReason: true },

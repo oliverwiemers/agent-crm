@@ -114,8 +114,8 @@ IDs are a type prefix plus 12 Crockford base32 characters of randomness: `per_`,
 | `email_accounts` | provider (gmail, outlook), address, client_id, tenant, is_default, status (connected, needs_reauth). Tokens are never in the database |
 | `tiers` | name (unique; 1 to 40 characters of `a-z`, `0-9`, `-`), cadence_days (integer, 1 to 366). How often a person on the tier should hear from us. There is no rename and no delete command; undo is `audit revert`. `setup` on a new home adds `key` (3 days), `weekly` (7) and `monthly` (30) as ordinary logged writes; on an existing home it adds none |
 | `suppressions` | addresses that must never be emailed, with a reason |
-| `agents` | name (unique), kind, role (admin, writer, reader), email_send override, disabled, key_hash (the SHA-256 of the agent's key, unique, null for none; migration 003), scope (JSON allow and deny rules, null for none; migration 004). A seeded `system` agent runs setup and migrations |
-| `policy` | key and JSON value: `email.send_mode`, `email.daily_cap`, `email.max_recipients`, `deals.stages`, `deals.default_currency`, `deals.win_probability` (open stage to a number from 0 to 1, for `report pipeline`; {}), `audit.read_retention_days`, `audit.anchor_path` (the anchor file, section 7; null is off), `audit.anchor_max_age_hours` (how old the anchor file may be before `doctor` fails it; 168), `agents.require_key` (refuse every agent without a key; false) |
+| `agents` | name (unique), kind, role (admin, writer, reader), email_send override, disabled, key_hash (the SHA-256 of the agent's key, unique, null for none; migration 003), scope (JSON allow and deny rules, null for none; migration 004), limits (JSON `changes_per_hour` and `deletes_per_hour`, each optional, null for none; migration 005). A seeded `system` agent runs setup and migrations |
+| `policy` | key and JSON value: `email.send_mode`, `email.daily_cap`, `email.max_recipients`, `deals.stages`, `deals.default_currency`, `deals.win_probability` (open stage to a number from 0 to 1, for `report pipeline`; {}), `audit.read_retention_days`, `audit.anchor_path` (the anchor file, section 7; null is off), `audit.anchor_max_age_hours` (how old the anchor file may be before `doctor` fails it; 168), `agents.require_key` (refuse every agent without a key; false), `agents.changes_per_hour` (2000) and `agents.deletes_per_hour` (100) (section 7, null for no cap) |
 | `idempotency` | key, agent, command, args hash, stored result |
 | `audit_op`, `audit_change` | the chained log (section 7) |
 | `access_log` | successful reads, unchained and pruned (section 7) |
@@ -131,7 +131,7 @@ Rules that keep the log complete:
 - Migrations are forward-only, keyed on `PRAGMA user_version`. Before migrating an existing database, a consistent copy goes to `backups/`.
 - A migration is an ordered list of steps of two kinds. A `schema` step is DDL only and must not change what any row contains. A `data` step is ordinary INSERT, UPDATE, and DELETE statements run with the audit triggers active, so its row changes are captured like any other. Dropping or rebuilding a table means emptying it in a `data` step first. After each `schema` step, all generated audit and search triggers are dropped and regenerated from the live schema, so they cannot drift from the columns.
 - Each migration is logged as a `system` operation (`system.migrate`, with the from and to versions), and every operation records the schema version it ran under. Replay re-runs a migration's `schema` steps when it reaches that operation and takes row changes from the log. `audit revert` refuses an operation made under an older schema version.
-- Four migrations ship: 001 (the first schema), 002 (`tiers` and `people.tier_id`, no rows inserted), 003 (`agents.key_hash` and its unique index) and 004 (`agents.scope`). The tests carry a further synthetic one (an added column and a table rebuild) to prove the invariants hold across a schema change.
+- Five migrations ship: 001 (the first schema), 002 (`tiers` and `people.tier_id`, no rows inserted), 003 (`agents.key_hash` and its unique index), 004 (`agents.scope`) and 005 (`agents.limits`, and an index on `audit_op(agent_id, ts)`). The tests carry a further synthetic one (an added column and a table rebuild) to prove the invariants hold across a schema change.
 
 ## 7. The audit log
 
@@ -214,6 +214,8 @@ Roles: `reader` reads; `writer` also changes CRM data, drafts, and sends subject
 
 Scopes: `agent scope` (admin, sensitive) gives a reader or writer allow rules (one or two command words, each may be `*`) and deny rules (the same, optionally ending in one flag). The pipeline checks the scope after the role, on the arguments as sent (defaults do not count), for every call and every batch entry; a refusal is `permission_denied` with `details` `{reason: scope, rule}`, kept in the op's `result_summary`. Deny wins over allow; no allow rule means every command the role permits; `agent whoami` is always allowed. An admin has no scope (`agent scope` refuses one, `agent update --role admin` refuses a scoped agent), so no scope can lock out the last admin. A stored scope that does not parse refuses every command.
 
+Limits: the pipeline counts, from `audit_change`, the rows an agent's successful operations changed and deleted in the hour before now, adds those of the running write, and refuses it (`policy_blocked`, `details.reason` `change_limit` or `delete_limit`, rolled back whole) when either goes over the agent's limit. The limits are the agent's own (`agents.limits`, set by `agent limit`, admin, sensitive; null for a key lifts that cap) or else the policies `agents.changes_per_hour` (2000) and `agents.deletes_per_hour` (100). Bootstrap and sensitive commands are never refused by a limit, so no limit locks out an admin; staged commands (sends) have their own cap.
+
 ## 10. Invariants
 
 Each is a named property test. Random command sequences are generated with fast-check; mail providers and the clock are fakes.
@@ -244,6 +246,7 @@ Each is a named property test. Random command sequences are generated with fast-
 | I22 | Every line of the anchor file equals the recomputed hash at its `seq`, and `audit verify` never appends to the file after a failed check |
 | I23 | A call that presents a key acts as that key's agent or is refused; a call that names an agent with a key acts only when it presents that key; a key is never in the database, the log, stdout or an export, only its hash |
 | I24 | A call by an agent with a scope runs only if no deny rule matches it (command, and the flag when the rule names one, given in the call) and, when the scope has allow rules, one of them matches the command; the same holds for each batch entry, on both front ends |
+| I25 | A write that is not sensitive commits only if, with its own changes counted, the rows its agent changed in the last hour do not exceed the agent's changes limit and the rows it deleted do not exceed its deletes limit; otherwise nothing it did remains, and the refusal is logged | test/agent-limits.test.ts |
 
 ## 11. Agent interface
 
@@ -254,7 +257,7 @@ Output is one JSON object: `{"ok":true,"data":...,"op":"op_..."}` or `{"ok":fals
 **Commands.**
 
 - System: `setup`, `doctor`, `help`, `version`, `update`, `export` (JSONL of everything except secrets), `backup` (a checked copy of the database, admin only, to `backups/` unless `--out` is given; `export --out` and `backup --out` follow one path rule), `batch` (JSONL of commands on stdin, one transaction, all or nothing; `--dry-run` checks every entry, lists every bad entry by its `index` (from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line, as in a real batch; while the triggers do not match (section 7) it also lists, with `index` null, the refusal the real batch would get), `brief`, `context <id>`, `search <query>`
-- `agent register|list|show|update|whoami|scope`
+- `agent register|list|show|update|whoami|scope|limit`
 - `key issue|revoke`: an agent's key (section 7)
 - `tier list|add|set`: the cadence tiers. A person's tier is set with `--tier <name>` on `person add`, `person update` or `person upsert` (`--tier null` clears it) and listed with `person list --tier`
 - `cadence due [--as-of] [--tier] [--limit]`: the people whose clock has run out at that time, most overdue first. The clock is the newest call, email or meeting at or before `as_of` (the person's creation time when there is none); a note never moves it
@@ -280,7 +283,7 @@ Every list with a cap (`search`, each list in `brief` and in `context`) says how
 
 - `acrm_help`: the command list, or one command's schema
 - `acrm_run`: any command except a send, the sensitive commands and `setup` (which runs only in a terminal)
-- `acrm_run_sensitive`: only the sensitive commands (`policy set`, `agent update`, `agent scope`, `key issue`, `key revoke`, `suppression remove`, `email resolve`, `account connect|finish|disconnect`, `update`); it takes `attest_human`, the person's own words, and is annotated as having outside effects
+- `acrm_run_sensitive`: only the sensitive commands (`policy set`, `agent update`, `agent scope`, `agent limit`, `key issue`, `key revoke`, `suppression remove`, `email resolve`, `account connect|finish|disconnect`, `update`); it takes `attest_human`, the person's own words, and is annotated as having outside effects
 - `acrm_send_email`: the only tool that can send, annotated as having outside effects
 
 The MCP snippet `setup` prints starts the Node.js that ran setup by its full path, so an app with a minimal PATH can start the server. Identity comes from `ACRM_AGENT` in the server's env; the client name and version from `initialize` go into the evidence.
