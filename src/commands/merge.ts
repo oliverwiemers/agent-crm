@@ -24,9 +24,9 @@ const PEOPLE: MergeRules = {
   spec: personSpec,
   fill: ['email', 'phone', 'title', 'company_id', 'tier_id'],
   keepAlso: { email: 'other_emails', phone: 'other_phones' },
-  either: ['do_not_email'],
+  either: ['do_not_email', 'external'],
 };
-const COMPANIES: MergeRules = { spec: companySpec, fill: ['domain'], keepAlso: { domain: 'other_domains' }, either: [] };
+const COMPANIES: MergeRules = { spec: companySpec, fill: ['domain'], keepAlso: { domain: 'other_domains' }, either: ['external'] };
 
 const empty = (v: unknown): boolean => v === null || v === undefined || v === '';
 const parse = <T>(text: unknown, fallback: T): T => { try { return JSON.parse(String(text)) as T; } catch { return fallback; } };
@@ -83,7 +83,7 @@ function mergeCommand(rules: MergeRules): CommandDef {
   const kept = rules.fill.filter((c) => !c.endsWith('_id')).join(', ');
   return {
     name: `${spec.name} merge`, kind: 'write', role: 'writer', positional: ['id'],
-    summary: `Merge a duplicate ${spec.name} (--from) into the one kept (id): every record that points at the duplicate moves to the kept one, the kept one takes the duplicate's ${kept} and links where its own are empty, gains its tags and custom keys, keeps a second ${Object.keys(rules.keepAlso).join(' or ')} in custom (${Object.values(rules.keepAlso).join(', ')})${rules.either.length ? ', and stays do_not_email if either was' : ''}; then the duplicate is deleted. One operation: \`audit revert\` undoes it all`,
+    summary: `Merge a duplicate ${spec.name} (--from) into the one kept (id): every record that points at the duplicate moves to the kept one, the kept one takes the duplicate's ${kept} and links where its own are empty, gains its tags and custom keys, keeps a second ${Object.keys(rules.keepAlso).join(' or ')} in custom (${Object.values(rules.keepAlso).join(', ')})${rules.either.length ? `, and stays ${rules.either.join(' or ')} if either was` : ''}; then the duplicate is deleted. One operation: \`audit revert\` undoes it all`,
     args: {
       type: 'object', additionalProperties: false, required: ['id', 'from'],
       properties: { id: { ...idArg, description: `the ${spec.name} to keep` }, from: { ...idArg, description: `the duplicate ${spec.name}, which is deleted` } },

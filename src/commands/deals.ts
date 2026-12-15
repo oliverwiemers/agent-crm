@@ -1,7 +1,7 @@
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { getPolicy } from './policy.ts';
-import { crudCommands, updateEntity } from './entities.ts';
+import { crudCommands, EXTERNAL_FIELD, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { line } from '../core/hint.ts';
 import { DAY_MS } from '../core/clock.ts';
@@ -31,6 +31,7 @@ export const dealSpec: EntitySpec = {
     { name: 'closed_at', type: 'string', settable: false },
     { name: 'tags', type: 'tags' },
     { name: 'custom', type: 'custom' },
+    EXTERNAL_FIELD,
   ],
   beforeWrite(ctx, existing, values) {
     const out = { ...values };

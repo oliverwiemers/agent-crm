@@ -1,6 +1,6 @@
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
-import { crudCommands, updateEntity } from './entities.ts';
+import { crudCommands, EXTERNAL_FIELD, updateEntity } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { cutText } from '../core/validate.ts';
 
@@ -19,6 +19,7 @@ export const taskSpec: EntitySpec = {
     { name: 'deal_id', type: 'string', ref: 'deals', filter: true, maxLength: 100 },
     { name: 'assigned_agent', type: 'string', ref: 'agents', filter: true, maxLength: 63, description: 'the name of a registered agent' },
     { name: 'completed_at', type: 'string', settable: false },
+    EXTERNAL_FIELD,
   ],
   beforeWrite(ctx, existing, values) {
     const out = { ...values };

@@ -4,6 +4,7 @@ import { DAY_MS, UTC_POINT_FORMS, UTC_POINT_MAX_CHARS, dayIndex, utcPoint } from
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { cutText } from '../core/validate.ts';
 import { tierByName } from './tiers.ts';
+import { withExternalNote } from './entities.ts';
 
 type Row = Record<string, unknown>;
 
@@ -22,9 +23,9 @@ interface Candidate { person: Row; tier: Row; lastInteraction: string | null; du
 export function cadenceDue(ctx: HandlerCtx, opts: { asOf: string; tierId?: string; limit: number }): { due: Row[]; total: number; truncated: boolean } {
   const params: SQLInputValue[] = [];
   if (opts.tierId !== undefined) params.push(opts.tierId);
-  const people = ctx.db.prepare(`SELECT p.id, p.name, p.email, p.company_id, p.created_at, t.id AS tier_id, t.name AS tier_name, t.cadence_days
+  const people = ctx.db.prepare(`SELECT p.id, p.name, p.email, p.company_id, p.external, p.created_at, t.id AS tier_id, t.name AS tier_name, t.cadence_days
     FROM people p JOIN tiers t ON t.id = p.tier_id${opts.tierId !== undefined ? ' WHERE t.id = ?' : ''}`).all(...params) as unknown as
-    { id: string; name: string; email: string | null; company_id: string | null; created_at: string; tier_id: string; tier_name: string; cadence_days: number }[];
+    { id: string; name: string; email: string | null; company_id: string | null; external: number; created_at: string; tier_id: string; tier_name: string; cadence_days: number }[];
   const newest = new Map<string, string>();
   for (const r of ctx.db.prepare(`SELECT person_id, MAX(occurred_at) AS at FROM activities
     WHERE person_id IS NOT NULL AND kind IN ('call', 'email', 'meeting') AND occurred_at <= ? GROUP BY person_id`).all(opts.asOf) as unknown as { person_id: string; at: string }[]) newest.set(r.person_id, r.at);
@@ -37,21 +38,21 @@ export function cadenceDue(ctx: HandlerCtx, opts: { asOf: string; tierId?: strin
     if (dueDay > today) continue;
     found.push({
       id: p.id, cadence: p.cadence_days, lastInteraction, dueDay, overdue: today - dueDay,
-      person: { id: p.id, name: p.name, email: p.email, company_id: p.company_id },
+      person: { id: p.id, name: p.name, email: p.email, company_id: p.company_id, external: p.external === 1 },
       tier: { id: p.tier_id, name: p.tier_name, cadence_days: p.cadence_days },
     });
   }
   found.sort((a, b) => b.overdue - a.overdue || a.cadence - b.cadence || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
   const due = found.slice(0, opts.limit).map((c) => {
-    const last = ctx.db.prepare(`SELECT id, kind, occurred_at, body FROM activities WHERE person_id = ? AND occurred_at <= ?
-      ORDER BY occurred_at DESC, id DESC LIMIT 1`).get(c.id, opts.asOf) as { id: string; kind: string; occurred_at: string; body: string } | undefined;
+    const last = ctx.db.prepare(`SELECT id, kind, occurred_at, body, external FROM activities WHERE person_id = ? AND occurred_at <= ?
+      ORDER BY occurred_at DESC, id DESC LIMIT 1`).get(c.id, opts.asOf) as { id: string; kind: string; occurred_at: string; body: string; external: number } | undefined;
     const taskTotal = (ctx.db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE person_id = ? AND status = 'open'").get(c.id) as { n: number }).n;
-    const tasks = ctx.db.prepare("SELECT id, title, due_at FROM tasks WHERE person_id = ? AND status = 'open' ORDER BY due_at IS NULL, due_at, created_at, id LIMIT ?")
-      .all(c.id, TASK_CAP).map((r) => ({ ...r }));
+    const tasks = ctx.db.prepare("SELECT id, title, due_at, external FROM tasks WHERE person_id = ? AND status = 'open' ORDER BY due_at IS NULL, due_at, created_at, id LIMIT ?")
+      .all(c.id, TASK_CAP).map((r) => ({ ...r, external: r.external === 1 }));
     return {
       person: c.person, tier: c.tier, last_interaction_at: c.lastInteraction,
-      last_activity: last ? { id: last.id, kind: last.kind, occurred_at: last.occurred_at, body: cutText(last.body, BODY_CHARS), body_truncated: cutText(last.body, BODY_CHARS) !== last.body } : null,
+      last_activity: last ? { id: last.id, kind: last.kind, occurred_at: last.occurred_at, body: cutText(last.body, BODY_CHARS), body_truncated: cutText(last.body, BODY_CHARS) !== last.body, external: last.external === 1 } : null,
       due_at: new Date(c.dueDay * DAY_MS).toISOString(), overdue_days: c.overdue,
       open_tasks: { items: tasks, total: taskTotal, truncated: taskTotal > tasks.length },
     };
@@ -82,7 +83,7 @@ const due: CommandDef = {
       asOf = point;
     }
     const tierId = args.tier === undefined ? undefined : tierByName(ctx.db, args.tier).id;
-    return { as_of: asOf, ...cadenceDue(ctx, { asOf, tierId, limit: args.limit ?? DEFAULT_LIMIT }) };
+    return withExternalNote({ as_of: asOf, ...cadenceDue(ctx, { asOf, tierId, limit: args.limit ?? DEFAULT_LIMIT }) });
   },
 };
 

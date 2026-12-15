@@ -51,13 +51,13 @@ test('the item carries the person, the tier, the clock, the last activity and th
   const { env, f } = await setup(t);
   const r = await env.ok('cadence due', { as_of: '2026-01-21' });
   const ben = r.due.find((d: any) => d.person.name === 'Ben');
-  assert.deepEqual(ben.person, { id: f.ben.id, name: 'Ben', email: 'ben@example.com', company_id: null });
+  assert.deepEqual(ben.person, { id: f.ben.id, name: 'Ben', email: 'ben@example.com', company_id: null, external: false });
   assert.equal(ben.tier.name, 'weekly');
   assert.equal(ben.tier.cadence_days, 7);
   assert.equal(ben.last_interaction_at, '2026-01-06T15:00:00.000Z');
   assert.equal(ben.due_at, '2026-01-13T00:00:00.000Z');
-  assert.deepEqual(ben.last_activity, { id: f.note.id, kind: 'note', occurred_at: '2026-01-20T08:00:00.000Z', body: 'Back from leave on the 25th', body_truncated: false });
-  assert.deepEqual(ben.open_tasks, { items: [{ id: f.task.id, title: 'Send Ben the quote', due_at: '2026-01-15T09:00:00.000Z' }], total: 1, truncated: false });
+  assert.deepEqual(ben.last_activity, { id: f.note.id, kind: 'note', occurred_at: '2026-01-20T08:00:00.000Z', body: 'Back from leave on the 25th', body_truncated: false, external: false });
+  assert.deepEqual(ben.open_tasks, { items: [{ id: f.task.id, title: 'Send Ben the quote', due_at: '2026-01-15T09:00:00.000Z', external: false }], total: 1, truncated: false });
   const dee = r.due.find((d: any) => d.person.name === 'Dee');
   assert.equal(dee.last_interaction_at, null);
   assert.equal(dee.last_activity, null);

@@ -1,6 +1,6 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CommandDef } from '../core/registry.ts';
-import { crudCommands, upsertCommand } from './entities.ts';
+import { crudCommands, EXTERNAL_FIELD, upsertCommand } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { TIER_NAME_PATTERN, tierByName } from './tiers.ts';
 
@@ -26,6 +26,7 @@ export const personSpec: EntitySpec = {
     { name: 'company_id', type: 'string', ref: 'companies', filter: true, maxLength: 100 },
     { name: 'tags', type: 'tags' },
     { name: 'custom', type: 'custom' },
+    EXTERNAL_FIELD,
     { name: 'tier', type: 'string', maxLength: 40, pattern: TIER_NAME_PATTERN, nullable: true, filter: true, byName: { column: 'tier_id', find: tierByName }, description: 'the name of a cadence tier (see `tier list`): lower-case letters, digits and hyphens, 1 to 40 characters; null clears it' },
     { name: 'do_not_email', type: 'boolean', filter: true, description: 'true also puts the email address on the suppression list; clearing it later does not lift that (only `suppression remove` does, which also clears this flag)' },
   ],

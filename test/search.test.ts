@@ -247,7 +247,7 @@ test('brief: overdue vs due today by the fake clock; stale deals; by_stage total
   assert.deepEqual(b1.deals.stale.items.map((d: any) => d.id), [stale.id]);
   assert.deepEqual(b1.tasks.due_today, { items: [], total: 0, truncated: false });
   assert.equal(b1.tasks.overdue.items.length, 4);
-  assert.deepEqual(Object.keys(b1.tasks.overdue.items[0]).sort(), ['assigned_agent', 'company_id', 'deal_id', 'due_at', 'id', 'person_id', 'title']);
+  assert.deepEqual(Object.keys(b1.tasks.overdue.items[0]).sort(), ['assigned_agent', 'company_id', 'deal_id', 'due_at', 'external', 'id', 'person_id', 'title']);
 
   env.clock.set('2026-03-10T12:00:00.000Z');
   const b2 = await env.ok('brief');
