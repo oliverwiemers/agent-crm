@@ -314,7 +314,7 @@ test('the generated trigger SQL has not changed without a migration', () => {
       assert.equal(hash(migrated.raw), digest, 'a database migrated from version 1 generates the same triggers');
       migrated.close();
     } finally { old.dispose(); }
-    // Migration 003 added agents.key_hash, 004 agents.scope, 005 agents.limits, 006 the external marks, 007 tasks.repeat and next_task_id, 008 the email_templates table, 009 the inbound email columns, 010 the custom_fields table, 011 the stakeholders and relations tables, 012 the erasures and audit_redaction tables and the redaction-aware log guards, 013 companies.parent_id.
-    assert.equal(digest, '080d658c92739e203376193f30522ae8a4477b7b4aaf892b815f5fff41069952');
+    // Migration 003 added agents.key_hash, 004 agents.scope, 005 agents.limits, 006 the external marks, 007 tasks.repeat and next_task_id, 008 the email_templates table, 009 the inbound email columns, 010 the custom_fields table, 011 the stakeholders and relations tables, 012 the erasures and audit_redaction tables and the redaction-aware log guards, 013 companies.parent_id, 014 the views table.
+    assert.equal(digest, 'cbb43f2c4705b8174447838e6f36e83cb61fd59c74268810d9d808d95050b3d4');
   } finally { t.dispose(); }
 });

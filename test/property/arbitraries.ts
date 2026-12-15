@@ -169,6 +169,15 @@ const relationAdd = fc.record({ p: index, o: index, kind: fc.constantFrom(...REL
 const relationUpdate = fc.record({ i: index, note: fc.constantFrom('met at the conference', null) }).map((r) => action('relation update', (m) => ({ id: pick(m, 'relations', r.i), note: r.note })));
 const relationDelete = index.map((i) => action('relation delete', (m) => ({ id: pick(m, 'relations', i) })));
 // Erasing a person blanks parts of the log, which the audit properties then verify and replay.
+// Views: a few names, good and bad commands and filters (a write, a typo, an unknown argument are refused).
+const VIEW_NAMES = ['hot', 'quiet', 'mine'];
+const VIEW_SHAPES: [string, Record<string, unknown>][] = [
+  ['deal list', { open: true }], ['deal list', { stage: 'proposal', sort: 'amount', order: 'desc' }], ['person list', {}], ['search', { query: 'ada' }],
+  ['report pipeline', {}], ['company tree', { id: 'companies_unknown' }], ['deal list', { stag: 'x' }], ['deal add', { title: 'x' }], ['deal lst', {}],
+];
+const viewSave = fc.record({ n: fc.nat(VIEW_NAMES.length - 1), s: fc.nat(VIEW_SHAPES.length - 1) })
+  .map((r) => action('view save', () => ({ name: VIEW_NAMES[r.n]!, command: VIEW_SHAPES[r.s]![0], filter: VIEW_SHAPES[r.s]![1] })));
+const viewDelete = fc.nat(VIEW_NAMES.length - 1).map((n) => action('view delete', () => ({ name: VIEW_NAMES[n]! })));
 const personErase = index.map((i) => action('person erase', (m) => ({ id: pick(m, 'people', i) }), { reason: 'deletion request', ...ATTESTED }));
 
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
@@ -297,6 +306,7 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: stakeholderAdd }, { weight: 1, arbitrary: stakeholderUpdate }, { weight: 1, arbitrary: stakeholderDelete },
   { weight: 2, arbitrary: relationAdd }, { weight: 1, arbitrary: relationUpdate }, { weight: 1, arbitrary: relationDelete },
   { weight: 2, arbitrary: personErase },
+  { weight: 2, arbitrary: viewSave }, { weight: 2, arbitrary: viewDelete },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
@@ -351,13 +361,14 @@ export async function seedFixture(env: TestEnv, tag: string): Promise<Fixture> {
 export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?(index: number): void; after?(call: Call, index: number): Promise<void> | void; run?(command: string, args: Record<string, unknown>, globals: Globals): Promise<Envelope> } = {}): Promise<Call[]> {
   await addAgents(env);
   const seed = await seedFixture(env, '0');
-  // A declared field, a person on the seed deal, a relation and a template from the start, so the update and delete actions have something to aim at;
+  // A declared field, a person on the seed deal, a relation, a template and a view from the start, so the update and delete actions have something to aim at;
   // no generated custom value uses the field's key.
   await env.ok('field add', { entity: 'person', key: 'birthday', type: 'date' });
   const partner = (await env.ok('person add', { name: 'Seed partner' })).id;
   await env.ok('stakeholder add', { deal_id: seed.deal, person_id: seed.person, role: 'champion' });
   await env.ok('relation add', { person_id: partner, kind: 'reports_to', other_person_id: seed.person });
   await env.ok('template add', { name: 'seed', subject: 'Hello {{first_name|there}}', body_text: 'Hi {{name|there}}' });
+  await env.ok('view save', { name: 'hot', command: 'deal list', filter: { open: true } });
   const reader = env.openRaw();
   try {
     const model = emptyModel();

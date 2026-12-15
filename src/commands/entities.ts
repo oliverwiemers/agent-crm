@@ -65,6 +65,7 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'stakeholders', prefix: 'stk', group: 'stakeholder' },
   { table: 'relations', prefix: 'rel', group: 'relation' },
   { table: 'erasures', prefix: 'era', group: 'person' },
+  { table: 'views', prefix: 'view', group: 'view' },
 ];
 
 const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text']);
