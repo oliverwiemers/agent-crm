@@ -34,7 +34,7 @@ To register, in a terminal (safe to repeat: it changes nothing if the name alrea
 3. After the person has really talked to someone, log it: `activity add --kind call --person-id per_<id> --body "..."` (or `--kind email`, `--kind meeting`). That restarts the person's clock. A private remark is `--kind note` and does not.
 4. `tier list` shows the tiers; `person update per_<id> --tier <name>` puts a person on one.
 
-The brief also lists overdue tasks, deals by stage and currency, stale deals, emails that need attention and what other agents did lately; for more, `report pipeline`, `report won` and `report activity`. A list with `truncated: true` has more than it shows (`total` says how many). To see the rest: for `search`, narrow the query; `brief` and `context` take no query, so run the matching `list` command with its filters instead, for example `task list --overdue` or `email list --person-id <id>`. To find a command or its arguments, never guess:
+The brief also lists overdue tasks, deals by stage and currency, stale deals, emails that need attention and what other agents did lately; for more, `report pipeline`, `report won` and `report activity`. A list with `truncated: true` has more than it shows (`total` says how many). To see the rest: for `search`, narrow the query; `brief` and `context` take no query, so run the matching `list` command with its filters instead, for example `task list --overdue`, `email list --person-id <id>` or `person list --tags-all vip --sort name`. To find a command or its arguments, never guess:
 
 ```
 {{ACRM_BIN}} help

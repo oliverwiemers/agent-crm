@@ -30,7 +30,7 @@ The incident that set this order, 2026-12-15: the agent Hestia reads the owner's
 |---|---|---|---|---|
 | C1 | Merge duplicates | All of them | `person merge` and `company merge`: move every link, activity, task, deal and email from one record to the other, fill empty fields, keep the tags, delete the loser. One operation, so one revert undoes it. `person duplicates` names the pairs. | Shipped (#37) |
 | C2 | Reports | All of them (dashboards) | `report pipeline` (open value per stage and currency, weighted by a win probability per stage), `report won` (won and lost, win rate, by period), `report activity` (calls, emails and meetings per agent and per person). JSON, no charts. | Shipped (#38) |
-| C3 | Better list filters | All of them (views) | Filter lists by several tags, by a custom field, by created or updated time, and sort by any column. | Planned |
+| C3 | Better list filters | All of them (views) | Filter lists by several tags, by a custom field, by created or updated time, and sort by any column. | Shipped (#42) |
 | C4 | Email templates | HubSpot, Pipedrive, Close | Named templates with `{{first_name}}`-style fields; `email draft --template` fills them from the person, company and deal. Sending is unchanged: the person still approves each email. | Planned |
 | C5 | Recurring tasks | Salesforce, Pipedrive, Zoho | A task can repeat every N days, weeks or months; marking it done creates the next one. | Planned |
 | C6 | Typed custom fields | All of them | Declare a field per entity (text, number, date, choice, yes/no) so agents write the same key and type every time; undeclared keys still work. | Planned |
