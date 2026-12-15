@@ -60,7 +60,7 @@ Long text (an email body, notes) goes in as JSON on stdin, which avoids shell qu
 {{ACRM_BIN}} email draft --json - --as {{AGENT_NAME}} < draft.json
 ```
 
-For an import of many rows use `batch`: JSON lines on stdin or from a file, one transaction, all or nothing. Add `--dry-run` first: it lists every bad entry by `index` (from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line. An error with `index: null` means the CRM refuses every write right now; read its hint.
+For an import of many rows use `batch`: JSON lines on stdin or from a file, or a spreadsheet's CSV with `--run "person upsert"` (its header names the arguments; `--columns '{"E-Mail":"email"}'` maps or, with null, skips a column), one transaction, all or nothing. `csv export --entity person` writes a CSV the other way. Add `--dry-run` first: it lists every bad entry by `index` (from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line. An error with `index: null` means the CRM refuses every write right now; read its hint.
 
 ```
 {{ACRM_BIN}} batch --file people.jsonl --reason "import from the spreadsheet" --as {{AGENT_NAME}}

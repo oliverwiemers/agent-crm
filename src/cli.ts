@@ -252,12 +252,12 @@ async function refuseLine(rt: Runtime, registry: Registry, argv: string[], err: 
 
 /**
  * `batch` takes its entries from `--file <path>`, or as lines on stdin when nothing else supplies them. `--json`, `--json -` and `--commands` keep their ordinary meaning.
- * The `file` argument is replaced by the entries it held, so the command itself only ever sees `commands`.
+ * The `file` argument is replaced by the entries it held, so the command itself only ever sees `commands`; with `--run` the file (or stdin) is a CSV and becomes `csv`.
  */
 async function batchEntries(args: Record<string, unknown>, stdinJson: boolean, io: Io): Promise<Record<string, unknown>> {
   const { file, ...rest } = args;
-  if (file === undefined && (rest.commands !== undefined || stdinJson)) return args;
-  if (file !== undefined && (rest.commands !== undefined || stdinJson)) throw usage('--file cannot be combined with --commands or --json', 'give the entries one way: --file <path>, lines on stdin, or --json with {"commands":[...]}');
+  if (file === undefined && (rest.commands !== undefined || rest.csv !== undefined || stdinJson)) return args;
+  if (file !== undefined && (rest.commands !== undefined || rest.csv !== undefined || stdinJson)) throw usage('--file cannot be combined with --commands, --csv or --json', 'give the entries one way: --file <path>, lines on stdin, or --json with {"commands":[...]}');
   let text: string;
   try {
     if (file !== undefined && statSync(String(file)).size > MAX_STDIN_CHARS) throw usage('the batch input is too large', `keep it under ${MAX_STDIN_CHARS} characters, or split it into several batches`);
@@ -267,6 +267,7 @@ async function batchEntries(args: Record<string, unknown>, stdinJson: boolean, i
     throw usage(file !== undefined ? `could not read the file ${clip(String(file))}` : 'could not read stdin', 'check the path, or pipe one JSON object per line into `acrm batch`');
   }
   if (text.length > MAX_STDIN_CHARS) throw usage('the batch input is too large', `keep it under ${MAX_STDIN_CHARS} characters, or split it into several batches`);
+  if (rest.run !== undefined) return { ...rest, csv: text };
   return { ...rest, commands: parseBatchLines(text) };
 }
 

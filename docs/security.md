@@ -18,7 +18,7 @@ The only gate where a person really has to click is your agent's own permission 
 
 Every command is run by an agent that has a name in the CRM, and the name is written next to everything it does. Each agent has one of three roles:
 
-- reader: can look at everything and change nothing.
+- reader: can look at everything and change nothing. A reader can also write what it can see to a CSV file with `csv export`.
 - writer: can also add, change and delete CRM records, write email drafts, record emails, add addresses to the never-email list, and send email subject to the sending mode below.
 - admin: can also register and change agents, change policies and sending limits, connect and disconnect email accounts, undo operations, export all data, and update acrm.
 

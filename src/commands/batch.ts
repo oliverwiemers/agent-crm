@@ -7,6 +7,7 @@ import type { Actor } from '../core/types.ts';
 import { scopeError, scopeRefusal } from '../core/scope.ts';
 import { cutText, validate } from '../core/validate.ts';
 import { commandLine, line } from '../core/hint.ts';
+import { csvEntries } from '../core/csv.ts';
 
 export const MAX_BATCH_ENTRIES = 1000;
 const LINE_HINT = 'give one JSON object per line, for example {"command":"person add","args":{"name":"Ada"}}';
@@ -31,9 +32,9 @@ function notBatchable(def: CommandDef): AcrmError {
 
 const batch: CommandDef = {
   name: 'batch', kind: 'write', role: 'writer', batchable: false,
-  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. With --dry-run it checks every entry, lists every bad entry by its index (counted from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line, and a database whose triggers do not match adds one error with index null, the refusal the real batch would get. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself`,
+  summary: `Run up to ${MAX_BATCH_ENTRIES} write commands as one operation, all or nothing; one --reason serves every entry. With --dry-run it checks every entry, lists every bad entry by its index (counted from 0, blank lines skipped) and changes nothing; a line that is not JSON stops it at that line, and a database whose triggers do not match adds one error with index null, the refusal the real batch would get. Not allowed in a batch: sending, sensitive, account and setup commands, reads, and batch itself A CSV works too: --file people.csv --run "person upsert" runs that command once per row, the header naming its arguments`,
   args: {
-    type: 'object', additionalProperties: false, required: ['commands'],
+    type: 'object', additionalProperties: false,
     properties: {
       commands: {
         type: 'array', minItems: 1, maxItems: MAX_BATCH_ENTRIES, description: 'the entries, run in order',
@@ -46,12 +47,16 @@ const batch: CommandDef = {
         },
       },
       dry_run: { type: 'boolean', description: 'check every entry and report every error, change nothing and run no entry; needs the same role as a real batch' },
-      file: { type: 'string', maxLength: 4096, description: 'command line only: a file of JSON lines, one {"command","args"} object per line (the same lines can be piped on stdin)' },
+      file: { type: 'string', maxLength: 4096, description: 'command line only: a file of JSON lines, one {"command","args"} object per line, or with --run a CSV file (either can be piped on stdin instead)' },
+      run: { type: 'string', minLength: 1, maxLength: 100, description: 'with a CSV (--file people.csv, or csv): the command each row runs, such as "person upsert"; the header names its arguments' },
+      csv: { type: 'string', maxLength: 16 * 1024 * 1024, description: 'CSV text, header first (comma, semicolon or tab separated); each row becomes one --run entry. A column is an argument of that command (lower case, spaces and hyphens as underscores: "Email" is email) or custom.<key>; a list such as tags is split at semicolons; an empty cell is left out' },
+      columns: { type: 'object', description: 'with a CSV: header to argument, such as {"E-Mail":"email","Firma":null}; null skips the column' },
     },
   },
   readOnlyWhen: (args) => args.dry_run === true,
   examples: [
     'acrm batch --file people.jsonl --dry-run --as me',
+    `acrm batch --file people.csv --run "person upsert" --columns '{"E-Mail":"email"}' --dry-run --as me`,
     'acrm batch --file people.jsonl --reason "import from the spreadsheet" --as me',
     `echo '{"command":"person upsert","args":{"email":"ada@example.com","name":"Ada"}}' | acrm batch --as me`,
     `echo '{"commands":[{"command":"person add","args":{"name":"Ada"}}]}' | acrm batch --json - --as me`,
@@ -59,6 +64,11 @@ const batch: CommandDef = {
   // Each entry is logged by the same rule as a command run on its own (`loggableArgs`): declared non-secret args kept, secret and undeclared ones
   // redacted, an unknown command's arg names only, and on a failure oversize values bounded.
   redactArgs(args, registry, failed) {
+    // A CSV is logged as the entries it made, the same as JSON lines; one that cannot be read is logged by its size only.
+    if (typeof args.csv === 'string') {
+      const { csv, ...rest } = args;
+      try { args = { ...rest, commands: entriesOf(registry, rest, csv) }; } catch { return { ...rest, csv: `[CSV of ${csv.length} characters]` }; }
+    }
     if (!Array.isArray(args.commands)) return args;
     const commands = args.commands.map((entry: unknown): unknown => {
       if (!isObject(entry)) return '[invalid entry]';
@@ -68,8 +78,8 @@ const batch: CommandDef = {
     return { ...args, commands };
   },
   handler(ctx, args) {
-    if (args.file !== undefined) throw new AcrmError('usage', '"file" is read by the command line only', 'put the entries in "commands", or run `acrm batch --file <path>` from the command line');
-    const entries = args.commands as Entry[];
+    if (args.file !== undefined) throw new AcrmError('usage', '"file" is read by the command line only', 'put the entries in "commands" or the CSV text in "csv", or run `acrm batch --file <path>` from the command line');
+    const entries = entriesOf(ctx.registry, args, args.csv);
 
     if (args.dry_run === true) {
       const errors: { index: number | null; code: string; message: string; hint: string; details?: unknown }[] = [];
@@ -104,6 +114,30 @@ const batch: CommandDef = {
     return { results };
   },
 };
+
+/** The entries of a batch: `commands` as given, or one `run` entry per row of `csv`. Exactly one of the two. */
+function entriesOf(registry: Registry, args: Record<string, unknown>, csv: unknown): Entry[] {
+  if (csv === undefined) {
+    if (args.run !== undefined || args.columns !== undefined) throw new AcrmError('usage', '--run and --columns go with a CSV', 'give the CSV with --file people.csv (or the csv argument), or leave out --run and --columns');
+    if (!Array.isArray(args.commands)) throw new AcrmError('validation', 'the batch has no entries', 'give "commands", --file <path>, lines on stdin, or a CSV with --run');
+    return args.commands as Entry[];
+  }
+  if (args.commands !== undefined) throw new AcrmError('usage', 'give the entries one way', 'either "commands" or a CSV with --run, not both');
+  if (typeof args.run !== 'string') throw new AcrmError('usage', 'a CSV needs --run, the command each row runs', 'add --run "person upsert" (or another batchable command)');
+  const def = registry.get(args.run);
+  if (def === undefined || !isBatchable(def)) {
+    const close = nearest(args.run, registry.list().filter(isBatchable).map((d) => d.name));
+    throw def === undefined ? new AcrmError('usage', `unknown command: ${cutText(args.run, 60)}`, close ? `did you mean "${close}"?` : 'run `acrm help` to list the commands') : notBatchable(def);
+  }
+  const columns = (args.columns ?? {}) as Record<string, unknown>;
+  for (const [header, arg] of Object.entries(columns)) {
+    if (arg !== null && (typeof arg !== 'string' || arg.length > 100)) throw new AcrmError('validation', `columns maps "${cutText(header, 40)}" to ${cutText(JSON.stringify(arg), 40)}`, 'map each header to an argument name, or to null to skip the column');
+  }
+  const entries = csvEntries(def.name, def.args, String(csv), columns as Record<string, string | null>);
+  if (entries.length === 0) throw new AcrmError('validation', 'the CSV has a header and no rows', 'add one line per record under the header');
+  if (entries.length > MAX_BATCH_ENTRIES) throw new AcrmError('validation', `the CSV has ${entries.length} rows; a batch takes at most ${MAX_BATCH_ENTRIES}`, `split it into files of at most ${MAX_BATCH_ENTRIES} rows`);
+  return entries;
+}
 
 function checkEntry(registry: Registry, actor: Actor, reason: string | undefined, entry: Entry): { def: CommandDef; args: unknown } {
   const role = actor.role;
