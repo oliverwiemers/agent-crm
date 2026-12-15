@@ -16,7 +16,7 @@ import { addAccount, makeEnv } from './helpers.ts';
  * flags in several forms and notes after the command, which cannot be run as they stand.
  */
 
-interface Fixture { person: string; person2: string; company: string; company2: string; deal: string; activity: string; task: string; draft: string; draft2: string; template: string; revertible: string; dir: string; stakeDeal: string; stakePeople: string[]; stakeholder: string; relation: string }
+interface Fixture { person: string; person2: string; company: string; company2: string; deal: string; activity: string; task: string; draft: string; draft2: string; template: string; revertible: string; dir: string; stakeDeal: string; stakePeople: string[]; stakeholder: string; relation: string; product: string; product2: string; item: string; item2: string; itemDeal: string }
 /**
  * Every argument with an `enum` (or an array whose items have one) is swept: the command runs once more for each allowed value, so a handler
  * that behaves differently for one value cannot hide behind the base arguments. `unique` names an argument made different on each run (a name
@@ -70,7 +70,7 @@ const TABLE: Table = {
   backup: (f) => ({ args: { out: join(f.dir, 'backup.db') } }),
   export: (f) => ({ args: { out: join(f.dir, 'export.jsonl') } }),
   'person export': (f) => ({ args: { id: f.person2, out: join(f.dir, 'person.json') } }),
-  'csv export': (f) => ({ args: { entity: 'person', out: join(f.dir, 'people.csv') }, per: Object.fromEntries(['person', 'company', 'deal', 'activity', 'task', 'stakeholder', 'relation'].map((e) => [JSON.stringify(e), { out: join(f.dir, `${e}-sweep.csv`) }])) }),
+  'csv export': (f) => ({ args: { entity: 'person', out: join(f.dir, 'people.csv') }, per: Object.fromEntries(['person', 'company', 'deal', 'activity', 'task', 'stakeholder', 'relation', 'product', 'item'].map((e) => [JSON.stringify(e), { out: join(f.dir, `${e}-sweep.csv`) }])) }),
   'key recover': (f) => ({ args: { name: 'tester', out: join(f.dir, 'recovered.key') }, fails: { code: 'permission_denied', why: 'it runs only when a person types back a code at a terminal, which this table has not; test/key-recover.test.ts runs it confirmed' } }),
   setup: () => ({ args: { agent_name: 'wendy', harness: 'generic', no_link: true, skill: 'skip' }, unique: 'agent_name', per: { '"write"': { harness: 'claude-code' } } }),
   'agent register': () => ({ args: { name: 'rita', kind: 'x' }, unique: 'name' }),
@@ -134,6 +134,17 @@ const TABLE: Table = {
   'pipeline list': () => ({ args: {} }),
   'pipeline update': () => ({ args: { name: 'hiring', win_probability: { offer: 0.6 } } }),
   'pipeline delete': () => ({ args: { name: 'empty' } }),
+  'product add': () => ({ args: { name: 'Seat', sku: 'SEAT', price: 49 }, unique: 'sku' }),
+  'product get': (f) => ({ args: { id: f.product } }),
+  'product list': () => ({ args: {} }),
+  'product update': (f) => ({ args: { id: f.product, price: 59 } }),
+  'product delete': (f) => ({ args: { id: f.product2 } }),
+  'product upsert': () => ({ args: { sku: 'UPS-1', name: 'Upserted', price: 5 } }),
+  'item add': (f) => ({ args: { deal_id: f.itemDeal, product_id: f.product, quantity: 2 } }),
+  'item get': (f) => ({ args: { id: f.item } }),
+  'item list': (f) => ({ args: { deal_id: f.itemDeal } }),
+  'item update': (f) => ({ args: { id: f.item, quantity: 3 } }),
+  'item delete': (f) => ({ args: { id: f.item2 } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
   'stakeholder delete': (f) => ({ args: { id: f.stakeholder } }),
   'relation delete': (f) => ({ args: { id: f.relation } }),
@@ -173,7 +184,7 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
     dir: join(env.home, 'exports'), // files may not be written directly in the home
     stakeDeal: (await env.ok('deal add', { title: 'With stakeholders' })).id,
     stakePeople: [],
-    stakeholder: '', relation: '',
+    stakeholder: '', relation: '', product: '', product2: '', item: '', item2: '', itemDeal: '',
   };
   for (let i = 0; i < STAKEHOLDER_ROLES.length + 3; i++) fixture.stakePeople.push((await env.ok('person add', { name: `Stake ${i}` })).id);
   const [s1, s2] = fixture.stakePeople.slice(-2) as [string, string];
@@ -188,6 +199,11 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
   await env.ok('view save', { name: 'kept', command: 'person list', filter: { limit: 5 } });
   await env.ok('pipeline add', { name: 'hiring', stages: ['sourced', 'offer', 'won', 'lost'] });
   await env.ok('pipeline add', { name: 'empty', stages: ['a', 'won', 'lost'] });
+  fixture.product = (await env.ok('product add', { name: 'Seat licence', sku: 'SEAT-FIX', price: 49 })).id;
+  fixture.product2 = (await env.ok('product add', { name: 'Spare', price: 1 })).id;
+  fixture.itemDeal = (await env.ok('deal add', { title: 'With line items' })).id;
+  fixture.item = (await env.ok('item add', { deal_id: fixture.itemDeal, product_id: fixture.product })).id;
+  fixture.item2 = (await env.ok('item add', { deal_id: fixture.itemDeal, name: 'Setup', unit_price: 100 })).id;
   await env.ok('view save', { name: 'to-delete', command: 'search', filter: { query: 'ada' } });
   // the op that made a company, for audit show and audit revert
   await env.ok('company add', { name: 'To undo', domain: 'undo.example' });

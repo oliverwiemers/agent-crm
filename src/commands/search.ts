@@ -11,6 +11,7 @@ import { cutText } from '../core/validate.ts';
 import { cadenceDue } from './cadence.ts';
 import { linksFor } from './stakeholders.ts';
 import { hierarchyFor } from './companies.ts';
+import { lineItemsOf } from './products.ts';
 
 type Row = Record<string, unknown>;
 
@@ -116,7 +117,7 @@ const linked = (ctx: HandlerCtx, table: string, id: unknown): Row | null => (typ
 
 const contextCommand: CommandDef = {
   name: 'context', kind: 'read', role: 'reader', positional: ['id'],
-  summary: `One record with everything linked to it: its company or people, deals, the ${CONTEXT_ACTIVITIES} newest activities, the ${CONTEXT_EMAILS} newest emails and open tasks; for a deal its stakeholders (people with their role), for a person the deals they are a stakeholder of and their relations both ways; for a company its parent and subsidiaries. Each list is {items, total, truncated}; truncated: true means more exist than are shown. Works on a person, company, deal, activity, task or email id`,
+  summary: `One record with everything linked to it: its company or people, deals, the ${CONTEXT_ACTIVITIES} newest activities, the ${CONTEXT_EMAILS} newest emails and open tasks; for a deal its stakeholders (people with their role) and line items (with each line's total and their sum), for a person the deals they are a stakeholder of and their relations both ways; for a company its parent and subsidiaries. Each list is {items, total, truncated}; truncated: true means more exist than are shown. Works on a person, company, deal, activity, task or email id`,
   args: { type: 'object', additionalProperties: false, required: ['id'], properties: { id: idArg } },
   examples: ['acrm context per_<id> --as me', 'acrm context deal_<id> --as me'],
   handler(ctx, args) {
@@ -143,7 +144,7 @@ const contextCommand: CommandDef = {
     for (const e of emails.items) delete e.body_html;
     const tasks = byLink ? cappedRows(ctx, `tasks WHERE ${column} = ? AND status = 'open'`, 'due_at IS NULL, due_at, created_at, id', MAX_LISTED, id) : none;
     return withExternalNote({
-      record: shownRow(ctx, table, record), company, ...linksFor(ctx.db, table, id, MAX_LISTED), ...(table === 'companies' ? hierarchyFor(ctx.db, id, MAX_LISTED) : {}),
+      record: shownRow(ctx, table, record), company, ...linksFor(ctx.db, table, id, MAX_LISTED), ...(table === 'companies' ? hierarchyFor(ctx.db, id, MAX_LISTED) : {}), ...(table === 'deals' ? { line_items: lineItemsOf(ctx.db, id, MAX_LISTED) } : {}),
       people: mapItems(people, (r) => shownRow(ctx, 'people', r)), deals: mapItems(deals, present),
       activities: mapItems(activities, present), emails: mapItems(emails, present), tasks: mapItems(tasks, present),
     });
