@@ -5,7 +5,7 @@ import { cutText } from '../core/validate.ts';
 import { crudCommands, encodeCursor, getRow } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 
-const KINDS = ['note', 'call', 'meeting', 'email', 'other'];
+export const KINDS = ['note', 'call', 'meeting', 'email', 'other'];
 const SINCE_HINT = `give --since as ${UTC_POINT_FORMS}`;
 
 export const activitySpec: EntitySpec = {

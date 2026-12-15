@@ -17,6 +17,10 @@ export const POLICY_KEYS: Record<string, { schema: Schema; default: unknown }> =
     schema: { type: 'array', items: { type: 'string', pattern: STAGE }, description: `an array of distinct stage names matching ${STAGE}, including "won" and "lost"` },
     default: ['lead', 'qualified', 'proposal', 'negotiation', 'won', 'lost'],
   },
+  'deals.win_probability': {
+    schema: { type: 'object', description: 'an object from open stage names (not won or lost) to a number from 0 to 1, such as {"proposal":0.5,"negotiation":0.8}; `report pipeline` weights the open deals of a stage by its number' },
+    default: {},
+  },
   'deals.default_currency': { schema: { type: 'string', pattern: '^[A-Z]{3}$', description: 'a three-letter upper-case currency code such as USD' }, default: 'USD' },
   'audit.read_retention_days': { schema: { type: 'integer', minimum: 0, maximum: 36500, description: 'an integer number of days from 0 to 36500' }, default: 90 },
   'audit.anchor_path': {
@@ -42,17 +46,32 @@ export function getPolicy<T>(db: DatabaseSync, key: string): T {
   if (row) {
     try {
       const checked = validate(entry.schema, JSON.parse(row.value));
-      if (checked.ok && stagesAreSound(key, checked.value)) return checked.value as T;
+      if (checked.ok && isSound(key, checked.value)) return checked.value as T;
     } catch { /* an unreadable value falls back to the default */ }
   }
   return structuredClone(entry.default) as T;
 }
 
-function stagesAreSound(key: string, value: unknown): boolean {
-  if (key !== 'deals.stages') return true;
-  const stages = value as string[];
-  return stages.includes('won') && stages.includes('lost') && new Set(stages).size === stages.length;
+const MAX_PROBABILITIES = 100;
+
+/** Checks the schema cannot express: deals.stages has won and lost and no repeat; deals.win_probability maps open stage names to numbers from 0 to 1. */
+function soundness(key: string, value: unknown): string | null {
+  if (key === 'deals.stages') {
+    const stages = value as string[];
+    if (!stages.includes('won') || !stages.includes('lost')) return 'deals.stages must include "won" and "lost"';
+    if (new Set(stages).size !== stages.length) return 'deals.stages has a duplicate stage';
+  }
+  if (key === 'deals.win_probability') {
+    const entries = Object.entries(value as Record<string, unknown>);
+    if (entries.length > MAX_PROBABILITIES) return `deals.win_probability has more than ${MAX_PROBABILITIES} stages`;
+    for (const [stage, p] of entries) {
+      if (!new RegExp(STAGE).test(stage) || stage === 'won' || stage === 'lost') return `deals.win_probability: "${cutText(stage, 40)}" is not an open stage name`;
+      if (typeof p !== 'number' || !Number.isFinite(p) || p < 0 || p > 1) return `deals.win_probability: the number for "${stage}" is not from 0 to 1`;
+    }
+  }
+  return null;
 }
+const isSound = (key: string, value: unknown): boolean => soundness(key, value) === null;
 
 const getPolicyCommand: CommandDef = {
   name: 'policy get', summary: 'Show one policy value, or all of them', kind: 'read', role: 'reader', positional: ['key'],
@@ -88,6 +107,11 @@ const setPolicyCommand: CommandDef = {
       const stages = checked.value as string[];
       if (!stages.includes('won') || !stages.includes('lost')) throw new AcrmError('validation', 'deals.stages must include "won" and "lost"', 'add "won" and "lost" to the list');
       if (new Set(stages).size !== stages.length) throw new AcrmError('validation', 'deals.stages has a duplicate stage', 'list each stage once');
+    }
+    if (key === 'deals.win_probability') {
+      const open = getPolicy<string[]>(ctx.db, 'deals.stages').filter((s) => s !== 'won' && s !== 'lost');
+      const problem = soundness(key, checked.value) ?? Object.keys(checked.value as object).filter((s) => !open.includes(s)).map((s) => `"${cutText(s, 40)}" is not an open stage of deals.stages`)[0] ?? null;
+      if (problem !== null) throw new AcrmError('validation', problem.startsWith('deals.') ? problem : `deals.win_probability: ${problem}`, `map open stages (${open.join(', ')}) to numbers from 0 to 1, such as {"${open[0] ?? 'proposal'}":0.2}; won counts as 1 and lost as 0`);
     }
     if (key === 'audit.anchor_path' && checked.value !== null) {
       const problem = anchorPathProblem(ctx.rt, checked.value as string);
