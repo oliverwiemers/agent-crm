@@ -4,7 +4,7 @@ import { DAY_MS, UTC_POINT_FORMS, UTC_POINT_MAX_CHARS, utcPoint } from '../core/
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { cutText } from '../core/validate.ts';
 import { KINDS } from './activities.ts';
-import { getPolicy } from './policy.ts';
+import { DEFAULT_PIPELINE, pipelineByName, pipelineOf } from './pipelines.ts';
 
 type Row = Record<string, unknown>;
 
@@ -42,16 +42,16 @@ function range(ctx: HandlerCtx, args: { since?: string; until?: string }, defaul
   return { since, until };
 }
 
-/** The open deals' value: per stage and currency, weighted by the stage's win probability (the deals.win_probability policy). */
-function pipeline(ctx: HandlerCtx): Row {
-  const stages = getPolicy<string[]>(ctx.db, 'deals.stages');
-  const probabilities = getPolicy<Record<string, number>>(ctx.db, 'deals.win_probability');
+/** The open deals of one pipeline: per stage and currency, weighted by the stage's win probability (the pipeline's, or the deals.win_probability policy for the default one). */
+function pipeline(ctx: HandlerCtx, name: string): Row {
+  const pid = pipelineByName(ctx.db, name).id;
+  const { stages, probabilities } = pipelineOf(ctx.db, pid);
   const probability = (stage: string): number | null => (Object.hasOwn(probabilities, stage) ? probabilities[stage]! : null);
   const order = (s: unknown): number => { const i = stages.indexOf(s as string); return i < 0 ? stages.length : i; };
-  const open = "FROM deals WHERE stage NOT IN ('won', 'lost')";
+  const open = "FROM deals WHERE stage NOT IN ('won', 'lost') AND pipeline_id IS ?";
 
   // Amounts in different currencies are never added together: one entry per stage and currency, and totals per currency.
-  const byStage = rowsOf(ctx, `SELECT stage, currency, COUNT(*) AS count, SUM(amount IS NULL) AS no_amount, COALESCE(SUM(amount), 0) AS amount ${open} GROUP BY stage, currency`)
+  const byStage = rowsOf(ctx, `SELECT stage, currency, COUNT(*) AS count, SUM(amount IS NULL) AS no_amount, COALESCE(SUM(amount), 0) AS amount ${open} GROUP BY stage, currency`, pid)
     .sort((a, b) => order(a.stage) - order(b.stage) || byText(a.stage, b.stage) || byText(a.currency, b.currency))
     .map((r) => {
       const p = probability(r.stage as string);
@@ -69,7 +69,7 @@ function pipeline(ctx: HandlerCtx): Row {
   }
 
   const months = new Map<string, { month: unknown; currency: unknown; count: number; amount: number; weighted: number; unweighted_count: number }>();
-  for (const r of rowsOf(ctx, `SELECT substr(expected_close, 1, 7) AS month, stage, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS amount ${open} GROUP BY month, stage, currency`)) {
+  for (const r of rowsOf(ctx, `SELECT substr(expected_close, 1, 7) AS month, stage, currency, COUNT(*) AS count, COALESCE(SUM(amount), 0) AS amount ${open} GROUP BY month, stage, currency`, pid)) {
     const key = JSON.stringify([r.month, r.currency]);
     const m = months.get(key) ?? { month: r.month, currency: r.currency, count: 0, amount: 0, weighted: 0, unweighted_count: 0 };
     const p = probability(r.stage as string);
@@ -81,11 +81,11 @@ function pipeline(ctx: HandlerCtx): Row {
   }
 
   const today = ctx.now.slice(0, 10);
-  const pastTotal = (ctx.db.prepare(`SELECT COUNT(*) AS n ${open} AND expected_close < ?`).get(today) as { n: number }).n;
-  const past = rowsOf(ctx, `SELECT id, title, stage, amount, currency, expected_close, company_id, person_id ${open} AND expected_close < ? ORDER BY expected_close, id LIMIT ?`, today, PAST_CLOSE_CAP);
+  const pastTotal = (ctx.db.prepare(`SELECT COUNT(*) AS n ${open} AND expected_close < ?`).get(pid, today) as { n: number }).n;
+  const past = rowsOf(ctx, `SELECT id, title, stage, amount, currency, expected_close, company_id, person_id ${open} AND expected_close < ? ORDER BY expected_close, id LIMIT ?`, pid, today, PAST_CLOSE_CAP);
 
   return {
-    as_of: ctx.now,
+    as_of: ctx.now, pipeline: name,
     probabilities: stages.filter((s) => s !== 'won' && s !== 'lost').map((stage) => ({ stage, probability: probability(stage) })),
     by_stage: byStage,
     totals: [...totals.values()].sort((a, b) => byText(a.currency, b.currency)),
@@ -177,10 +177,10 @@ function activity(ctx: HandlerCtx, args: { since?: string; until?: string; by?: 
 
 const pipelineCommand: CommandDef = {
   name: 'report pipeline', kind: 'read', role: 'reader',
-  summary: 'The open deals (not won or lost): count, amount and weighted amount per stage and currency, totals per currency, the same by month of expected_close, and the deals whose expected_close has passed. A stage is weighted by its win probability from the deals.win_probability policy; a stage without one has weighted null. Amounts in different currencies are never added together',
-  args: { type: 'object', additionalProperties: false, properties: {} },
-  examples: ['acrm report pipeline --as me'],
-  handler: (ctx) => pipeline(ctx),
+  summary: 'The open deals (not won or lost) of one pipeline (the default one unless --pipeline names another): count, amount and weighted amount per stage and currency, totals per currency, the same by month of expected_close, and the deals whose expected_close has passed. A stage is weighted by its win probability from the pipeline (the deals.win_probability policy for the default one); a stage without one has weighted null. Amounts in different currencies are never added together',
+  args: { type: 'object', additionalProperties: false, properties: { pipeline: { type: 'string', minLength: 1, maxLength: 40, description: 'the pipeline to report on (see `pipeline list`); "default" when not given' } } },
+  examples: ['acrm report pipeline --as me', 'acrm report pipeline --pipeline hiring --as me'],
+  handler: (ctx, args) => pipeline(ctx, args.pipeline ?? DEFAULT_PIPELINE),
 };
 
 const wonCommand: CommandDef = {

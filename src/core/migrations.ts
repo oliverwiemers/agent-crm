@@ -20,13 +20,14 @@ import { stakeholders } from './schema/011_stakeholders.ts';
 import { erasure } from './schema/012_erasure.ts';
 import { companyHierarchy } from './schema/013_company_hierarchy.ts';
 import { savedViews } from './schema/014_saved_views.ts';
+import { pipelines } from './schema/015_pipelines.ts';
 import { createSearchIndex, dropGeneratedTriggers, regenerateTriggers } from './triggers.ts';
 import type { Runtime } from './types.ts';
 
 export type Step = { kind: 'schema'; sql: string } | { kind: 'data'; run(db: DatabaseSync, now: string): void };
 export interface Migration { version: number; name: string; steps: Step[] }
 
-export const MIGRATIONS: Migration[] = [initial, cadence, agentKeys, agentScopes, agentLimits, externalText, recurringTasks, emailTemplates, inboundEmail, customFields, stakeholders, erasure, companyHierarchy, savedViews];
+export const MIGRATIONS: Migration[] = [initial, cadence, agentKeys, agentScopes, agentLimits, externalText, recurringTasks, emailTemplates, inboundEmail, customFields, stakeholders, erasure, companyHierarchy, savedViews, pipelines];
 
 const tableExists = (raw: DatabaseSync, name: string): boolean =>
   raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;

@@ -129,6 +129,11 @@ const TABLE: Table = {
   'view list': () => ({ args: {} }),
   'view run': () => ({ args: { name: 'kept' } }),
   'view delete': () => ({ args: { name: 'to-delete' } }),
+  'pipeline add': () => ({ args: { name: 'partners', stages: ['intro', 'pilot', 'won', 'lost'] }, unique: 'name' }),
+  'pipeline get': () => ({ args: { name: 'hiring' } }),
+  'pipeline list': () => ({ args: {} }),
+  'pipeline update': () => ({ args: { name: 'hiring', win_probability: { offer: 0.6 } } }),
+  'pipeline delete': () => ({ args: { name: 'empty' } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
   'stakeholder delete': (f) => ({ args: { id: f.stakeholder } }),
   'relation delete': (f) => ({ args: { id: f.relation } }),
@@ -181,6 +186,8 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
   }
   await env.ok('field add', { entity: 'person', key: 'gone', type: 'number' });
   await env.ok('view save', { name: 'kept', command: 'person list', filter: { limit: 5 } });
+  await env.ok('pipeline add', { name: 'hiring', stages: ['sourced', 'offer', 'won', 'lost'] });
+  await env.ok('pipeline add', { name: 'empty', stages: ['a', 'won', 'lost'] });
   await env.ok('view save', { name: 'to-delete', command: 'search', filter: { query: 'ada' } });
   // the op that made a company, for audit show and audit revert
   await env.ok('company add', { name: 'To undo', domain: 'undo.example' });

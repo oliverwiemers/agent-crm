@@ -38,7 +38,7 @@ The incident that set this order, 2026-12-15: the agent Hestia reads the owner's
 | C8 | Inbound email log | All of them (inbox sync) | Record an email the person received, with its Message-ID so the same one is never logged twice, so a reply moves the cadence clock. acrm still does not read the inbox itself. | Shipped (#45) |
 | C9 | Saved views | All of them | Store a named filter (`view save`), run it by name. | Shipped (#51) |
 | C10 | CSV import and export | All of them | Read and write CSV directly, next to JSONL. | Shipped (#48) |
-| C11 | Several pipelines | Pipedrive, HubSpot | More than one list of deal stages (sales, partnerships, hiring). | Planned |
+| C11 | Several pipelines | Pipedrive, HubSpot | More than one list of deal stages (sales, partnerships, hiring). | Shipped (#52) |
 | C12 | Products and line items | HubSpot, Pipedrive, Zoho | A price list and line items on a deal; the deal amount is their sum. | Planned |
 | C13 | Privacy requests | All of them (GDPR tools) | Export everything about one person; erase a person in a way the hash chain can still verify. | Shipped (#49) |
 | C14 | Company hierarchy | Salesforce, HubSpot | A parent company, and roll-ups over it. | Shipped (#50) |

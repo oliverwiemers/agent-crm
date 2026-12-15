@@ -97,8 +97,20 @@ const companyUpdate = fc.record({ i: index, name: maybe(text), domain: maybe(fc.
 const companyDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('company delete', (m) => ({ id: pick(m, 'companies', r.i), force: r.force })));
 const companyUpsert = fc.record({ domain: fc.constantFrom(...DOMAINS), name: maybe(text) }).map((r) => action('company upsert', () => strip({ domain: r.domain, name: r.name })));
 
-const dealAdd = fc.record({ title: text, c: maybe(index), p: maybe(index), amount: maybe(fc.oneof(fc.integer({ min: 0, max: 100000 }), amount)), stage: maybe(fc.constantFrom(...STAGES)), currency: maybe(currency), close: maybe(fc.constantFrom(...DATES)), custom: maybe(custom) })
-  .map((r) => action('deal add', (m) => strip({ title: r.title, company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c), person_id: r.p === undefined ? undefined : ref(m, 'people', r.p), amount: r.amount, stage: r.stage, currency: r.currency, expected_close: r.close, custom: r.custom })));
+// A deal on the seeded hiring pipeline takes that pipeline's stages (lead and the like are refused there).
+const HIRING_STAGES = ['sourced', 'interview', 'won', 'lost'];
+const dealAdd = fc.record({ title: text, c: maybe(index), p: maybe(index), amount: maybe(fc.oneof(fc.integer({ min: 0, max: 100000 }), amount)), stage: maybe(fc.constantFrom(...STAGES)), currency: maybe(currency), close: maybe(fc.constantFrom(...DATES)), custom: maybe(custom), pl: maybe(fc.constantFrom('hiring', 'default', 'hiring')) })
+  .map((r) => action('deal add', (m) => strip({ title: r.title, company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c), person_id: r.p === undefined ? undefined : ref(m, 'people', r.p), amount: r.amount,
+    stage: r.pl === 'hiring' && r.stage !== undefined ? HIRING_STAGES[STAGES.indexOf(r.stage) % HIRING_STAGES.length] : r.stage, currency: r.currency, expected_close: r.close, custom: r.custom, pipeline: r.pl })));
+// Moving a deal between pipelines: with a stage of the new one, without one (refused unless its stage is there too), or back to the default.
+const dealPipeline = fc.record({ i: index, to: fc.constantFrom('hiring', 'default', null, 'partners'), s: fc.nat(3) })
+  .map((r) => action('deal update', (m) => strip({ id: pick(m, 'deals', r.i), pipeline: r.to, stage: r.s === 3 ? undefined : r.to === 'hiring' ? HIRING_STAGES[r.s] : r.to === 'partners' ? ['intro', 'won', 'lost'][r.s] : STAGES[r.s] })));
+const PIPELINE_STAGES: unknown[][] = [['intro', 'won', 'lost'], ['intro', 'pilot', 'won', 'lost'], ['sourced', 'interview', 'offer', 'won', 'lost'], ['sourced', 'won'], ['a', 'a', 'won', 'lost']];
+const pipelineAdd = fc.record({ n: fc.constantFrom('partners', 'partners', 'hiring', 'default'), s: fc.nat(PIPELINE_STAGES.length - 1) })
+  .map((r) => action('pipeline add', () => ({ name: r.n, stages: PIPELINE_STAGES[r.s] })));
+const pipelineUpdate = fc.record({ n: fc.constantFrom('partners', 'hiring', 'hiring', 'default'), s: maybe(fc.nat(PIPELINE_STAGES.length - 1)), p: maybe(fc.constantFrom({}, { interview: 0.4 }, { sourced: 0.1 }, { won: 1 })) })
+  .map((r) => action('pipeline update', () => strip({ name: r.n, stages: r.s === undefined ? undefined : r.n === 'hiring' ? [...HIRING_STAGES.slice(0, 2), ...PIPELINE_STAGES[r.s]!.filter((x) => !HIRING_STAGES.includes(x as string))].concat(r.s % 2 === 0 ? ['won', 'lost'] : ['won']) : PIPELINE_STAGES[r.s], win_probability: r.p })));
+const pipelineDelete = fc.constantFrom('partners', 'hiring').map((n) => action('pipeline delete', () => ({ name: n })));
 const dealUpdate = fc.record({ i: index, title: maybe(text), stage: maybe(fc.constantFrom(...STAGES)), amount: maybe(fc.oneof(fc.integer({ min: 0, max: 9999 }), amount, fc.constant(null))), c: maybe(index), currency: maybe(currency), close: maybe(fc.constantFrom(...DATES, null)), custom: maybe(custom) })
   .map((r) => action('deal update', (m) => strip({ id: pick(m, 'deals', r.i), title: r.title, stage: r.stage, amount: r.amount, company_id: r.c === undefined ? undefined : ref(m, 'companies', r.c), currency: r.currency, expected_close: r.close, custom: r.custom })));
 const dealDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('deal delete', (m) => ({ id: pick(m, 'deals', r.i), force: r.force })));
@@ -307,11 +319,12 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: relationAdd }, { weight: 1, arbitrary: relationUpdate }, { weight: 1, arbitrary: relationDelete },
   { weight: 2, arbitrary: personErase },
   { weight: 2, arbitrary: viewSave }, { weight: 2, arbitrary: viewDelete },
+  { weight: 1, arbitrary: dealPipeline }, { weight: 2, arbitrary: pipelineAdd }, { weight: 2, arbitrary: pipelineUpdate }, { weight: 1, arbitrary: pipelineDelete },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
 
-const ADMIN_ONLY = /^(policy set|agent |key |audit revert|person erase)/;
+const ADMIN_ONLY = /^(policy set|agent |key |audit revert|person erase|pipeline (add|update|delete))/;
 
 /** Any action; about one in eight carry an idempotency key from a pool of 40, so keys are reused with the same and with different calls; one in ten of the writer-level ones run as the writer agent. */
 export const actionArb: fc.Arbitrary<Action> = fc.tuple(
@@ -361,7 +374,7 @@ export async function seedFixture(env: TestEnv, tag: string): Promise<Fixture> {
 export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?(index: number): void; after?(call: Call, index: number): Promise<void> | void; run?(command: string, args: Record<string, unknown>, globals: Globals): Promise<Envelope> } = {}): Promise<Call[]> {
   await addAgents(env);
   const seed = await seedFixture(env, '0');
-  // A declared field, a person on the seed deal, a relation, a template and a view from the start, so the update and delete actions have something to aim at;
+  // A declared field, a person on the seed deal, a relation, a template, a view and a pipeline from the start, so the update and delete actions have something to aim at;
   // no generated custom value uses the field's key.
   await env.ok('field add', { entity: 'person', key: 'birthday', type: 'date' });
   const partner = (await env.ok('person add', { name: 'Seed partner' })).id;
@@ -369,6 +382,7 @@ export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?
   await env.ok('relation add', { person_id: partner, kind: 'reports_to', other_person_id: seed.person });
   await env.ok('template add', { name: 'seed', subject: 'Hello {{first_name|there}}', body_text: 'Hi {{name|there}}' });
   await env.ok('view save', { name: 'hot', command: 'deal list', filter: { open: true } });
+  await env.ok('pipeline add', { name: 'hiring', stages: HIRING_STAGES });
   const reader = env.openRaw();
   try {
     const model = emptyModel();
