@@ -92,6 +92,16 @@ const TABLE: Table = {
   'template add': () => ({ args: { name: 'welcome', subject: 'Welcome, {{first_name|friend}}', body_text: 'Hi {{first_name|there}}' } }),
   'template update': (f) => ({ args: { id: f.template, subject: 'Hi again {{first_name}}' } }),
   'template upsert': () => ({ args: { name: 'welcome', subject: 'Welcome back', body_text: 'Hi' } }),
+  'field add': () => ({
+    args: { entity: 'person', key: 'sweep', type: 'text' },
+    per: {
+      '"person"': { key: 'k_person' }, '"company"': { key: 'k_company' }, '"deal"': { key: 'k_deal' },
+      '"text"': { key: 'k_text' }, '"number"': { key: 'k_number' }, '"date"': { key: 'k_date' }, '"choice"': { key: 'k_choice', choices: ['a', 'b'] }, '"boolean"': { key: 'k_boolean' },
+    },
+  }),
+  'field list': () => ({ args: {} }),
+  'field update': () => ({ args: { entity: 'person', key: 'note_kind', description: 'what kind of note' } }),
+  'field delete': () => ({ args: { entity: 'person', key: 'gone' }, per: { '"person"': { key: 'gone_person' }, '"company"': { key: 'gone_company' }, '"deal"': { key: 'gone_deal' } } }),
   'email record': () => ({ args: { to: ['ada@example.com'], subject: 'Earlier', body_text: 'Sent by hand', sent_at: '2026-01-01T00:00:00Z' } }),
   'email received': () => ({ args: { from: 'ada@example.com', subject: 'Re: Earlier', body_text: 'Thanks', message_id: '<r1@example.com>' } }),
   'suppression add': () => ({ args: { address: 'stop@example.com' }, globals: { reason: 'asked to stop' } }),
@@ -135,6 +145,12 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
     revertible: '',
     dir: join(env.home, 'exports'), // files may not be written directly in the home
   };
+  // declared fields for field update (on every entity) and field delete (one per call)
+  for (const entity of ['person', 'company', 'deal']) {
+    await env.ok('field add', { entity, key: 'note_kind', type: 'text' });
+    await env.ok('field add', { entity, key: `gone_${entity}`, type: 'text' });
+  }
+  await env.ok('field add', { entity: 'person', key: 'gone', type: 'number' });
   // the op that made a company, for audit show and audit revert
   await env.ok('company add', { name: 'To undo', domain: 'undo.example' });
   const ops = await env.ok('audit log', { command: 'company add', limit: 1 });
