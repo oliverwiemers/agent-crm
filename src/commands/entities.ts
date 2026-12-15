@@ -77,7 +77,7 @@ export function withExternalNote<T extends Row>(result: T): T & { external_note?
   return marked(result) ? { ...result, external_note: EXTERNAL_NOTE } : result;
 }
 /** The tables whose records carry the `external` mark. */
-export const MARKED_TABLES = new Set(['people', 'companies', 'deals', 'activities', 'tasks']);
+export const MARKED_TABLES = new Set(['people', 'companies', 'deals', 'activities', 'tasks', 'emails']);
 /** An agent that reads outside text marks every record it adds or changes. */
 const marks = (ctx: HandlerCtx, table: string): boolean => ctx.actor.externalText && MARKED_TABLES.has(table);
 const JSON_COLUMNS = new Set(['tags', 'custom', 'to_addrs', 'cc_addrs', 'bcc_addrs']);
