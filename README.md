@@ -20,6 +20,7 @@ The agent reads [INSTALL.md](INSTALL.md), installs everything under `~/.agent-cr
 - Report on the pipeline (open value per stage, weighted by the win odds you set), on deals won and lost per month, and on calls, emails and meetings per agent or person.
 - Draft emails for you, from your own templates with names and companies filled in if you like, and send them from your own Gmail or Outlook address once you have connected it (see below). Replies an agent reads in your inbox can be logged too, each once, so they count as contact.
 - Report people who look like duplicates, merge two records into one (a merge can be undone), and make a checked copy of the database when you ask.
+- Answer privacy requests: give a person everything stored about them as a file, or erase them, from the records and from the log, while the log still checks out.
 - Tell you what happened: who changed what, when and why.
 - Undo most changes they made (not a sent email, a policy or permission change, or an address added to the never-email list).
 

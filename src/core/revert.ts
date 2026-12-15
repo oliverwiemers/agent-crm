@@ -1,5 +1,6 @@
 import type { DatabaseSync, SQLInputValue } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
+import { redactionsOf } from './audit.ts';
 import { line } from './hint.ts';
 import { canonicalJson } from './json.ts';
 import { deleteRow, insertImage, updateImage } from './replay.ts';
@@ -22,6 +23,10 @@ export function revertOp(db: DatabaseSync, opId: string, opts: { schemaVersion: 
       'what happened outside stays as it happened; if the record is wrong, correct it with the command that owns it');
   }
   if (op.ok !== 1) throw new AcrmError('not_revertible', `operation ${opId} failed, so it changed nothing`, 'only successful operations can be reverted');
+  const erasedBy = redactionsOf(db).byOp.get(opId);
+  if (erasedBy !== undefined) {
+    throw new AcrmError('not_revertible', `operation ${opId} touched a person who was erased (${[...erasedBy].join(', ')}), so its log entry no longer holds what it changed`, 'make the change you want with the ordinary commands');
+  }
   if (changes.length === 0) throw new AcrmError('not_revertible', `operation ${opId} changed no rows`, 'there is nothing to revert');
   const suppressed = changes.find((c) => c.tbl === 'suppressions' && c.kind === 'insert');
   if (suppressed) {

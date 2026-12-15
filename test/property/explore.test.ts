@@ -7,7 +7,7 @@ import { MAX_ACTIONS, actionArb, runCalls, runsFrom } from './arbitraries.ts';
 
 const SEQUENCES = 100;
 const SEED = 42;
-// Measured at this seed, 100 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope, limit, merge, template, field, stakeholder and relation actions, a revert of the newest batch at weight 1, and a field, a stakeholder, a relation and a template seeded in each sequence): 79 successful batches, 60 of them with 2+ changes, 7 successful reverts of a batch.
+// Measured at this seed, 100 sequences, with the batch action at weight 7 (2026-12-15, with the key, scope, limit, merge, template, field, stakeholder, relation and erase actions, a revert of the newest batch at weight 1, and a field, a stakeholder, a relation and a template seeded in each sequence): 67 successful batches, 54 of them with 2+ changes, 6 successful reverts of a batch.
 const BATCH_FLOOR = 35;
 const MULTI_BATCH_FLOOR = 20;
 const BATCH_REVERT_FLOOR = 4;
@@ -47,8 +47,8 @@ test('the generator explores: most calls succeed, and multi-row work, reverts an
       }
     } finally { db.close(); env.dispose(); }
   }
-  // Measured at this seed (100 sequences, 2026-12-15, with the same actions and seeds, and the forced-delete action at weight 6): 2563 calls, 1403 ok (55%), 235 ops with 2+ change rows,
-  // 74 successful reverts, 17 of multi-row ops, 64 force deletes removing more than one row, and every mutating command succeeding at least 4 times (agent update and relation update the fewest).
+  // Measured at this seed (100 sequences, 2026-12-15, with the same actions and seeds, and the forced-delete action at weight 6): 2563 calls, 1431 ok (56%), 234 ops with 2+ change rows,
+  // 78 successful reverts, 10 of multi-row ops, 73 force deletes removing more than one row, and every mutating command succeeding at least 5 times (company merge the fewest).
   const note = JSON.stringify({ stats, okBy });
   assert.ok(stats.ok / stats.calls > 0.5, `ok rate ${stats.ok}/${stats.calls}: ${note}`);
   assert.ok(stats.multiRowOps >= 40, `ops with 2+ change rows: ${note}`);

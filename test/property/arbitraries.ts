@@ -165,6 +165,8 @@ const relationAdd = fc.record({ p: index, o: index, kind: fc.constantFrom(...REL
   .map((r) => action('relation add', (m) => ({ person_id: pick(m, 'people', r.p), kind: r.kind, other_person_id: pick(m, 'people', r.o + 10) })));
 const relationUpdate = fc.record({ i: index, note: fc.constantFrom('met at the conference', null) }).map((r) => action('relation update', (m) => ({ id: pick(m, 'relations', r.i), note: r.note })));
 const relationDelete = index.map((i) => action('relation delete', (m) => ({ id: pick(m, 'relations', i) })));
+// Erasing a person blanks parts of the log, which the audit properties then verify and replay.
+const personErase = index.map((i) => action('person erase', (m) => ({ id: pick(m, 'people', i) }), { reason: 'deletion request', ...ATTESTED }));
 
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
 
@@ -291,11 +293,12 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: fieldAdd }, { weight: 2, arbitrary: fieldUpdate }, { weight: 2, arbitrary: fieldDelete },
   { weight: 2, arbitrary: stakeholderAdd }, { weight: 1, arbitrary: stakeholderUpdate }, { weight: 1, arbitrary: stakeholderDelete },
   { weight: 2, arbitrary: relationAdd }, { weight: 1, arbitrary: relationUpdate }, { weight: 1, arbitrary: relationDelete },
+  { weight: 2, arbitrary: personErase },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
 
-const ADMIN_ONLY = /^(policy set|agent |key |audit revert)/;
+const ADMIN_ONLY = /^(policy set|agent |key |audit revert|person erase)/;
 
 /** Any action; about one in eight carry an idempotency key from a pool of 40, so keys are reused with the same and with different calls; one in ten of the writer-level ones run as the writer agent. */
 export const actionArb: fc.Arbitrary<Action> = fc.tuple(

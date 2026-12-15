@@ -2,7 +2,7 @@
 import { accessSync, closeSync, constants, fstatSync, futimesSync, lstatSync, openSync, readFileSync, readSync, realpathSync, statSync, writeSync } from 'node:fs';
 import { basename, dirname, isAbsolute, join, parse, resolve, sep } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
-import { recomputeHashAt } from './audit.ts';
+import { anchorHashAt } from './audit.ts';
 import { inside, real } from './outpath.ts';
 import type { Runtime } from './types.ts';
 
@@ -115,7 +115,7 @@ export function checkAnchorFile(db: DatabaseSync, path: string): Checked {
     if (seq < before) return bad(`line ${n} is out of order: seq ${seq} comes after seq ${before}`, i, lines[i - 1]!);
     before = seq;
     let at = known.get(seq);
-    if (at === undefined) { at = recomputeHashAt(db, seq); known.set(seq, at); }
+    if (at === undefined) { at = anchorHashAt(db, seq); known.set(seq, at); }
     const fail = (detail: string): Checked => bad(`line ${n}: ${detail}`, i, i > 0 ? lines[i - 1]! : null);
     if (!at.found) return fail((at.last ?? 0) < seq ? `the log ends at seq ${at.last ?? 0}, before this seq ${seq}` : `the log has no operation at seq ${seq}`);
     if (at.hash === null) return fail(`the operation at seq ${seq} cannot be hashed from its stored values`);

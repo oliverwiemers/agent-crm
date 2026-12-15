@@ -2,7 +2,7 @@ import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
 import { MIGRATIONS } from './migrations.ts';
 
-export const UNAUDITED_TABLES: readonly string[] = ['audit_op', 'audit_change', 'access_log', 'search_index', 'idempotency', 'meta'];
+export const UNAUDITED_TABLES: readonly string[] = ['audit_op', 'audit_change', 'audit_redaction', 'access_log', 'search_index', 'idempotency', 'meta'];
 
 export const SEARCHABLE: Record<string, string[]> = {
   people: ['name', 'email', 'title', 'phone'],
@@ -86,14 +86,32 @@ function uniqueKeys(db: DatabaseSync, table: string): string[][] {
  * UPDATE and DELETE abort. So does an INSERT whose key is already taken: `INSERT OR REPLACE`, `REPLACE` and an upsert would otherwise delete or
  * rewrite the old row, and a REPLACE's delete fires no trigger on a connection with recursive_triggers off.
  */
-function appendOnlySql(db: DatabaseSync, table: string): Trigger[] {
+function appendOnlySql(db: DatabaseSync, table: string, updateWhen = ''): Trigger[] {
   const abort = "BEGIN SELECT RAISE(ABORT, 'audit log is append-only'); END";
   const taken = uniqueKeys(db, table).map((cols) => `(${cols.map((c) => `${q(c)} = NEW.${q(c)}`).join(' AND ')})`).join(' OR ');
   const make = (suffix: string, event: string, when: string): Trigger => {
     const name = `acrm_${table}_${suffix}`;
     return { name, sql: `CREATE TRIGGER ${q(name)} BEFORE ${event} ON ${q(table)} ${when}${abort}` };
   };
-  return [make('upd', 'UPDATE', ''), make('del', 'DELETE', ''), make('ins', 'INSERT', `WHEN EXISTS (SELECT 1 FROM ${q(table)} WHERE ${taken}) `)];
+  return [make('upd', 'UPDATE', updateWhen), make('del', 'DELETE', ''), make('ins', 'INSERT', `WHEN EXISTS (SELECT 1 FROM ${q(table)} WHERE ${taken}) `)];
+}
+
+/**
+ * Once audit_redaction exists (migration 012), the UPDATE guards of the log let exactly one kind of update through: an erasure blanking a field
+ * it has first listed in audit_redaction (a change's before or after image; an op's args, result_summary, reason or attest_human), every other
+ * column unchanged. The changes of an op not yet sealed (no audit_op row) can also be rewritten, which is how an erasure keeps the person's data
+ * out of its own entry. Anything else aborts as before.
+ */
+function redactionWhen(db: DatabaseSync, table: 'audit_op' | 'audit_change'): string {
+  const listed = (field: string, key: string): string => `EXISTS (SELECT 1 FROM audit_redaction r WHERE ${key} AND r.field = ${lit(field)})`;
+  if (table === 'audit_change') {
+    const fixed = columnsOf(db, table).filter((c) => c !== 'before' && c !== 'after').map((c) => `NEW.${q(c)} IS OLD.${q(c)}`).join(' AND ');
+    const field = (c: string): string => `(NEW.${q(c)} IS OLD.${q(c)} OR ${listed(c, 'r.change_id = OLD.id')})`;
+    return `WHEN NOT (${fixed} AND (NOT EXISTS (SELECT 1 FROM audit_op o WHERE o.id = OLD.op_id) OR (${field('before')} AND ${field('after')}))) `;
+  }
+  const open = ['args', 'result_summary', 'reason', 'attest_human'];
+  const fixed = columnsOf(db, table).filter((c) => !open.includes(c)).map((c) => `NEW.${q(c)} IS OLD.${q(c)}`).join(' AND ');
+  return `WHEN NOT (${fixed} AND ${open.map((c) => `(NEW.${q(c)} IS OLD.${q(c)} OR ${listed(c, 'r.op_id = OLD.id AND r.change_id IS NULL')})`).join(' AND ')}) `;
 }
 
 /** Drops every trigger named acrm_*. Needed before DDL that removes columns the triggers name. */
@@ -126,7 +144,9 @@ function generate(db: DatabaseSync, skip: string[]): Trigger[] {
     if (columns.length === 0) continue;
     triggers.push(...searchTriggerSql(table, wanted.filter((c) => columns.includes(c))));
   }
-  triggers.push(...appendOnlySql(db, 'audit_op'), ...appendOnlySql(db, 'audit_change'));
+  const redactable = columnsOf(db, 'audit_redaction').length > 0;
+  triggers.push(...appendOnlySql(db, 'audit_op', redactable ? redactionWhen(db, 'audit_op') : ''), ...appendOnlySql(db, 'audit_change', redactable ? redactionWhen(db, 'audit_change') : ''));
+  if (redactable) triggers.push(...appendOnlySql(db, 'audit_redaction'));
   return triggers;
 }
 

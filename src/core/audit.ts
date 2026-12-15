@@ -66,7 +66,8 @@ export function appendOp(db: DatabaseSync, op: OpInput): { seq: number; hash: st
 }
 
 export interface VerifyReport {
-  ok: boolean; ops: number; changes: number; head: string | null;
+  /** redacted_ops: entries an erasure (`person erase`) blanked; each is checked against the hash its latest erasure recorded for it (its seal), and its stored hash still links the chain. */
+  ok: boolean; ops: number; changes: number; head: string | null; redacted_ops: number;
   problems: { seq: number | null; kind: 'hash_mismatch' | 'prev_mismatch' | 'seq_gap' | 'orphan_change' | 'change_count_mismatch'; detail: string }[];
 }
 
@@ -91,6 +92,8 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
   let expectedSeq = 1;
   let prevHash: string | null = null;
   let ops = 0;
+  const erasures = redactionsOf(db);
+  let redactedOps = 0;
   const opsStmt = db.prepare('SELECT * FROM audit_op ORDER BY seq');
   opsStmt.setReadBigInts(true);
   const changesStmt = db.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id');
@@ -114,7 +117,26 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
     const at = seqIsSafe ? op.seq : null;
     if (op.prev_hash !== prevHash) problems.push({ seq: at, kind: 'prev_mismatch', detail: `${label}: prev_hash ${op.prev_hash} does not match the previous op's hash ${prevHash}` });
     if (changes.length !== op.change_count) problems.push({ seq: at, kind: 'change_count_mismatch', detail: `${label}: op records ${String(op.change_count)} changes, found ${changes.length}` });
-    if (unsafe.length === 0) {
+    const erasedBy = erasures.byOp.get(op.id);
+    if (erasedBy !== undefined) {
+      // Blanked by an erasure: the stored hash still links the chain, each erasure must be a later, successful person erase, and the
+      // entry as it stands must hash to the seal the latest of them recorded in its own (hashed) entry.
+      redactedOps++;
+      let latest: { seq: number; seal: string | undefined } | null = null;
+      for (const by of erasedBy) {
+        const e = erasures.erasers.get(by);
+        if (e === undefined || e.command !== 'person erase' || e.ok !== 1 || !(typeof op.seq === 'number' && e.seq > op.seq)) {
+          problems.push({ seq: at, kind: 'hash_mismatch', detail: `${label}: marked as erased by ${by}, which is not a later successful person erase` });
+        } else if (latest === null || e.seq > latest.seq) latest = { seq: e.seq, seal: erasures.seals.get(by)?.[op.id] };
+      }
+      if (latest !== null && unsafe.length === 0) {
+        let recomputed: string | null = null;
+        try { recomputed = chainHash(op.prev_hash, op, changes); } catch { /* reported below */ }
+        if (latest.seal === undefined || recomputed !== latest.seal) {
+          problems.push({ seq: at, kind: 'hash_mismatch', detail: `${label}: blanked entry hashes to ${String(recomputed)}, not to the seal its erasure recorded (${String(latest.seal)})` });
+        }
+      }
+    } else if (unsafe.length === 0) {
       let recomputed: string | null = null;
       try {
         recomputed = chainHash(op.prev_hash, op, changes);
@@ -128,8 +150,60 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
   const orphanStmt = db.prepare('SELECT c.id AS id, c.op_id AS op_id FROM audit_change c LEFT JOIN audit_op o ON o.id = c.op_id WHERE o.id IS NULL ORDER BY c.id');
   orphanStmt.setReadBigInts(true);
   for (const o of orphanStmt.all() as { id: bigint; op_id: string }[]) problems.push({ seq: null, kind: 'orphan_change', detail: `audit_change ${String(o.id)} belongs to unknown op ${o.op_id}` });
+  // Each erasure recorded, in its own hashed entry, how many log fields it blanked; the list must hold exactly that many.
+  for (const [by, listed] of erasures.countBy) {
+    const recorded = erasures.records.get(by) ?? null;
+    if (recorded === null || recorded.redacted_changes + recorded.redacted_fields !== listed) {
+      problems.push({ seq: erasures.erasers.get(by)?.seq ?? null, kind: 'hash_mismatch', detail: `the erasure ${by} lists ${listed} blanked fields, and its own entry records ${recorded === null ? 'none' : recorded.redacted_changes + recorded.redacted_fields}` });
+    }
+  }
   const changes = (db.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n;
-  return { ok: problems.length === 0, ops, changes, head: prevHash, problems };
+  return { ok: problems.length === 0, ops, changes, head: prevHash, redacted_ops: redactedOps, problems };
+}
+
+interface Redactions {
+  byOp: Map<string, Set<string>>; countBy: Map<string, number>; erasers: Map<string, { seq: number; command: string; ok: number }>;
+  /** per erasure, what its own hashed entry recorded: the counts, and the seal of each entry it blanked */
+  records: Map<string, { redacted_changes: number; redacted_fields: number }>; seals: Map<string, Record<string, string>>;
+}
+
+/** What erasures blanked: per op, the erasures that blanked it; per erasure, how many fields, its own op and what its entry recorded. Empty before migration 012. */
+export function redactionsOf(db: DatabaseSync): Redactions {
+  const byOp = new Map<string, Set<string>>();
+  const countBy = new Map<string, number>();
+  const erasers = new Map<string, { seq: number; command: string; ok: number }>();
+  const records = new Map<string, { redacted_changes: number; redacted_fields: number }>();
+  const seals = new Map<string, Record<string, string>>();
+  if (db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_redaction'").get() === undefined) return { byOp, countBy, erasers, records, seals };
+  for (const r of db.prepare('SELECT op_id, by_op FROM audit_redaction').all() as { op_id: string; by_op: string }[]) {
+    if (!byOp.has(r.op_id)) byOp.set(r.op_id, new Set());
+    byOp.get(r.op_id)!.add(r.by_op);
+    countBy.set(r.by_op, (countBy.get(r.by_op) ?? 0) + 1);
+  }
+  for (const by of countBy.keys()) {
+    const e = db.prepare('SELECT seq, command, ok FROM audit_op WHERE id = ?').get(by) as { seq: number; command: string; ok: number } | undefined;
+    if (e !== undefined) erasers.set(by, { ...e });
+    const image = db.prepare("SELECT \"after\" AS after FROM audit_change WHERE op_id = ? AND tbl = 'erasures' AND kind = 'insert'").get(by) as { after: string | null } | undefined;
+    try {
+      const after = JSON.parse(image?.after ?? 'null') as { redacted_changes: number; redacted_fields: number; seals: unknown } | null;
+      if (after === null) continue;
+      records.set(by, { redacted_changes: after.redacted_changes, redacted_fields: after.redacted_fields });
+      const parsed = typeof after.seals === 'string' ? JSON.parse(after.seals) as unknown : after.seals;
+      if (typeof parsed === 'object' && parsed !== null) seals.set(by, parsed as Record<string, string>);
+    } catch { /* an unreadable entry records nothing: its erasure's counts and seals then fail to match */ }
+  }
+  return { byOp, countBy, erasers, records, seals };
+}
+
+/**
+ * The hash an anchor taken at `seq` holds: the recomputed hash, or, for an entry an erasure has blanked since, its stored hash, which
+ * `audit verify` ties to the chain through the seal the erasure recorded and the next entry's link. Trust it only when the chain verifies.
+ */
+export function anchorHashAt(db: DatabaseSync, seq: number): { found: boolean; hash: string | null; last: number | null } {
+  const at = recomputeHashAt(db, seq);
+  if (!at.found || db.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'audit_redaction'").get() === undefined) return at;
+  const blanked = db.prepare('SELECT o.hash AS hash FROM audit_op o WHERE o.seq = ? AND EXISTS (SELECT 1 FROM audit_redaction r WHERE r.op_id = o.id)').get(seq) as { hash: string } | undefined;
+  return blanked === undefined ? at : { ...at, hash: blanked.hash };
 }
 
 /**
