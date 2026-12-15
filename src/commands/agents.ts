@@ -4,15 +4,16 @@ import type { CommandDef } from '../core/registry.ts';
 import type { Schema } from '../core/validate.ts';
 import { line } from '../core/hint.ts';
 import { getPolicy } from './policy.ts';
+import { MAX_RULES, normaliseRules, readScope } from '../core/scope.ts';
 import { cutText } from '../core/validate.ts';
 
 export const AGENT_NAME_PATTERN = '^[a-z0-9][a-z0-9._-]{0,62}$';
 export const SYSTEM_AGENT_ID = 'agt_system';
 
-interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; key_hash: string | null; created_at: string; updated_at: string }
+interface AgentRow { id: string; name: string; kind: string; role: string; email_send: string | null; disabled: number; key_hash: string | null; scope: string | null; created_at: string; updated_at: string }
 
 const view = (row: AgentRow) => ({
-  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1, has_key: row.key_hash !== null,
+  id: row.id, name: row.name, kind: row.kind, role: row.role, email_send: row.email_send, disabled: row.disabled === 1, has_key: row.key_hash !== null, scope: readScope(row.scope),
   created_at: row.created_at, updated_at: row.updated_at,
 });
 
@@ -88,6 +89,9 @@ const update: CommandDef = {
       email_send: args.email_send === undefined ? row.email_send : args.email_send === 'inherit' ? null : args.email_send,
       disabled: args.disabled === undefined ? row.disabled : args.disabled ? 1 : 0,
     };
+    if (next.role === 'admin' && row.role !== 'admin' && row.scope !== null) {
+      throw new AcrmError('conflict', `"${row.name}" has a scope, and an admin has none`, `clear its scope first with \`${line('agent scope', `${row.name} --clear`)}\`, then make it an admin`);
+    }
     const wasEnabledAdmin = row.role === 'admin' && row.disabled === 0;
     if (wasEnabledAdmin && (next.role !== 'admin' || next.disabled === 1)) {
       const others = (ctx.db.prepare("SELECT COUNT(*) AS n FROM agents WHERE role = 'admin' AND disabled = 0 AND id <> ? AND id <> ?").get(row.id, SYSTEM_AGENT_ID) as { n: number }).n;
@@ -113,4 +117,39 @@ export function assertKeyedAdminRemains(db: DatabaseSync, losing: string): void 
   }
 }
 
-export const agentCommands: CommandDef[] = [register, list, show, whoami, update];
+const ruleList = (kind: 'allow' | 'deny'): Schema => ({
+  type: 'array', maxItems: MAX_RULES, items: { type: 'string', minLength: 1, maxLength: 120 },
+  description: kind === 'allow'
+    ? 'commands this agent may run (repeatable): one or two command words, each may be *, for example "person *" or "search"; none given means every command its role permits'
+    : 'commands or arguments this agent may never use (repeatable): "* delete", "email *", "policy *", or a command and one flag such as "person update --do-not-email" or "* --force"; a deny rule wins over every allow rule',
+});
+
+const scope: CommandDef = {
+  name: 'agent scope', kind: 'write', role: 'admin', sensitive: true, positional: ['name'],
+  summary: 'Limit what a reader or writer may run: allow rules list the commands it may use, deny rules the commands and arguments it may never use (deny wins). Replaces its whole scope; --clear removes it. Checked on the command line, over MCP and for every batch entry; agent whoami always works',
+  args: {
+    type: 'object', required: ['name'], additionalProperties: false,
+    properties: { name: nameArg, allow: ruleList('allow'), deny: ruleList('deny'), clear: { type: 'boolean', description: 'remove the scope: the agent may run every command its role permits' } },
+  },
+  argHints: { allow: 'each rule is one or two command words (each may be *), for example --allow "person *" --allow search; `acrm help agent scope` explains', deny: 'each rule is one or two command words (each may be *) and optionally one flag, for example --deny "* delete" --deny "* --force"; `acrm help agent scope` explains' },
+  examples: [
+    'acrm agent scope hestia --allow search --allow context --allow "person *" --allow "company *" --allow "activity *" --allow "task add" --allow "task list" --deny "* delete" --deny "* --tier" --deny "* --do-not-email" --as me --attest-human "<the person\'s words>"',
+    'acrm agent scope hestia --deny "email *" --deny "deal *" --as me --attest-human "<the person\'s words>"',
+    'acrm agent scope hestia --clear --as me --attest-human "<the person\'s words>"',
+  ],
+  handler(ctx, args) {
+    const row = findAgent(ctx.db, args.name);
+    if (row.id === SYSTEM_AGENT_ID) throw new AcrmError('permission_denied', 'the system agent cannot be changed', 'change a registered agent instead; `acrm agent list` shows them');
+    const rules = args.allow !== undefined || args.deny !== undefined;
+    if (args.clear === true && rules) throw new AcrmError('validation', '--clear cannot be combined with --allow or --deny', 'clear the scope, or give the new rules (they replace the old ones), not both');
+    if (args.clear !== true && !rules) throw new AcrmError('validation', 'nothing to change', 'give --allow and --deny rules (they replace the whole scope), or --clear to remove it');
+    if (args.clear !== true && row.role === 'admin') {
+      throw new AcrmError('conflict', `"${row.name}" is an admin, and an admin has no scope`, `limit a reader or writer instead; to limit this agent, first make it a writer with \`${line('agent update', `${row.name} --role writer`)}\``);
+    }
+    const next = args.clear === true ? null : JSON.stringify({ allow: normaliseRules(ctx.registry, args.allow ?? [], 'allow'), deny: normaliseRules(ctx.registry, args.deny ?? [], 'deny') });
+    if (next !== row.scope) ctx.db.prepare('UPDATE agents SET scope = ?, updated_at = ? WHERE id = ?').run(next, ctx.now, row.id);
+    return view(findAgent(ctx.db, args.name));
+  },
+};
+
+export const agentCommands: CommandDef[] = [register, list, show, whoami, update, scope];
