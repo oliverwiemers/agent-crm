@@ -1,10 +1,14 @@
+import { mkdirSync, realpathSync } from 'node:fs';
+import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import fc from 'fast-check';
 import type { Envelope, Globals } from '../../src/core/types.ts';
 import type { TestEnv } from '../helpers.ts';
 
 /** The ids that exist right now (`tiers` holds names, the way a command names a tier) (re-read from the database after every action, so it cannot drift) and the successful ops that changed rows. */
-export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; tiers: string[]; ops: string[] }
+export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; tiers: string[]; ops: string[]; keyDir: string; keysIssued: number }
+/** The model's lists of ids (or names), the things an action can point at. */
+type IdKind = Exclude<keyof Model, 'keyDir' | 'keysIssued'>;
 export type Action = { command: string; args: (m: Model) => Record<string, unknown>; globals?: Globals };
 
 /** One executed action: what was actually sent and what came back. */
@@ -38,13 +42,13 @@ const maybe = <T>(a: fc.Arbitrary<T>): fc.Arbitrary<T | undefined> => fc.option(
 const strip = (o: Record<string, unknown>): Record<string, unknown> => Object.fromEntries(Object.entries(o).filter(([, v]) => v !== undefined));
 
 /** An id of the given kind from the model; about one call in ten (and always when none exists) gets one that does not exist. */
-function pick(m: Model, kind: keyof Model, n: number): string {
+function pick(m: Model, kind: IdKind, n: number): string {
   const ids = m[kind];
   return ids.length === 0 || n % 10 === 0 ? `${kind}_unknown` : ids[Math.floor(n / 10) % ids.length]!;
 }
 
 /** Like pick, but a missing reference is simply left out when the model has no such id yet. */
-function ref(m: Model, kind: keyof Model, n: number): string | undefined {
+function ref(m: Model, kind: IdKind, n: number): string | undefined {
   return m[kind].length === 0 ? undefined : pick(m, kind, n);
 }
 
@@ -140,6 +144,12 @@ const agentRegister = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4'),
 const agentUpdate = fc.record({ name: fc.constantFrom('w1', 'w2', 'w3', 'w4', 'wrt', 'rdr'), role: maybe(fc.constantFrom('reader', 'writer')), disabled: maybe(fc.boolean()) })
   .map((r) => action('agent update', () => strip({ name: r.name, role: r.role, disabled: r.disabled }), ATTESTED));
 
+// Keys go to the agents the sequence registers and to the reader, never to `tester` or `wrt`, whose calls carry no key: a key on them would only turn the rest
+// of the sequence into refusals. Each issue writes a new file, so every call gets its own path, numbered within the sequence (the same sequence names the same files).
+const KEYED = ['w1', 'w2', 'w3', 'w4', 'rdr'];
+const keyIssue = fc.constantFrom(...KEYED).map((name) => action('key issue', (m) => ({ name, out: join(m.keyDir, `${name}-${++m.keysIssued}.key`) }), ATTESTED));
+const keyRevoke = fc.constantFrom(...KEYED).map((name) => action('key revoke', () => ({ name }), ATTESTED));
+
 const revert = index.map((i) => action('audit revert', (m) => ({ op: m.ops.length === 0 || i % 10 === 0 ? 'op_unknown' : m.ops[m.ops.length - 1 - (Math.floor(i / 10) % Math.min(m.ops.length, 3))]! }), { reason: 'undo that' }));
 
 const reads = fc.oneof(
@@ -213,11 +223,12 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
+  { weight: 1, arbitrary: keyIssue }, { weight: 1, arbitrary: keyRevoke },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 7, arbitrary: batchAction }, { weight: 4, arbitrary: forceDelete },
 );
 
-const ADMIN_ONLY = /^(policy set|agent |audit revert)/;
+const ADMIN_ONLY = /^(policy set|agent |key |audit revert)/;
 
 /** Any action; about one in eight carry an idempotency key from a pool of 40, so keys are reused with the same and with different calls; one in ten of the writer-level ones run as the writer agent. */
 export const actionArb: fc.Arbitrary<Action> = fc.tuple(
@@ -229,7 +240,7 @@ export const actionArb: fc.Arbitrary<Action> = fc.tuple(
   globals: { ...(n === 0 && !ADMIN_ONLY.test(a.command) ? { as: 'wrt' } : {}), ...(key ? { idempotencyKey: key } : {}), ...a.globals },
 }));
 
-const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], tiers: [], ops: [] });
+const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], tiers: [], ops: [], keyDir: '', keysIssued: 0 });
 
 /** Re-reads the live ids and the ops that changed rows (setup and migrations excluded) from the database. */
 function refresh(db: DatabaseSync, m: Model): void {
@@ -267,6 +278,8 @@ export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?
   const reader = env.openRaw();
   try {
     const model = emptyModel();
+    mkdirSync(join(dirname(env.home), 'keys'), { recursive: true });
+    model.keyDir = realpathSync(join(dirname(env.home), 'keys'));
     refresh(reader.raw, model);
     const calls: Call[] = [];
     transcripts.set(env, calls);

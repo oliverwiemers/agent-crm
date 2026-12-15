@@ -18,7 +18,7 @@ The incident that set this order, 2026-12-15: the agent Hestia reads the owner's
 
 | # | Item | What it does | Status |
 |---|---|---|---|
-| T1 | Agent keys | An agent can be given a secret key. Once it has one, its name alone no longer identifies it: a call must present the key (`ACRM_AGENT_KEY_FILE` or `ACRM_AGENT_KEY` in the agent's environment), and a key that belongs to another agent is refused. The key is written to a file and never printed; only its hash is stored. A policy can require a key from every agent. | Planned |
+| T1 | Agent keys | An agent can be given a secret key. Once it has one, its name alone no longer identifies it: a call must present the key (`ACRM_AGENT_KEY_FILE` or `ACRM_AGENT_KEY` in the agent's environment), and a key that belongs to another agent is refused. The key is written to a file and never printed; only its hash is stored. A policy can require a key from every agent. | Shipped (#35) |
 | T2 | Agent scopes | Per agent, a list of allowed and refused commands and arguments, enforced by acrm for the CLI, MCP and every batch entry, on reads and writes. `* delete`, `email *`, `deal *`, `policy *` and `person update --do-not-email` are each one rule. This replaces wrapper scripts like Hestia's. | Planned |
 | T3 | Write limits per agent | A cap on writes and deletes per agent per hour, so an agent that runs away (or was told to "clean up the CRM") stops early. Counted from the log, like the email daily cap. | Planned |
 | T4 | Key recovery from a terminal | A way for the person to replace a lost admin key that an agent without a terminal cannot use. Until then the security page says how to avoid losing one. | Planned |

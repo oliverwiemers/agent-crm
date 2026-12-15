@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import { mkdirSync, readdirSync, readFileSync, statSync } from 'node:fs';
 import { join } from 'node:path';
 import { openDb } from '../src/core/db.ts';
+import { MIGRATIONS } from '../src/core/migrations.ts';
 import { triggerProblems } from '../src/core/triggers.ts';
 import { initial } from '../src/core/schema/001_initial.ts';
 import { cadenceCheck } from '../src/commands/doctor-checks.ts';
@@ -30,8 +31,9 @@ test('migration 002: a database made by version 1 gains tiers and people.tier_id
   v1.close();
   await env.ok('setup', { agent_name: 'tester', harness: 'generic', no_link: true });
   const db = env.openRaw();
-  try { assert.equal(db.schemaVersion(), 2); assert.deepEqual(triggerProblems(db.raw), [], 'the migration regenerated every trigger'); } finally { db.close(); }
-  assert.equal(raw(env, 'PRAGMA user_version')[0]!.user_version, 2);
+  const latest = Math.max(...MIGRATIONS.map((m) => m.version));
+  try { assert.equal(db.schemaVersion(), latest); assert.deepEqual(triggerProblems(db.raw), [], 'the migration regenerated every trigger'); } finally { db.close(); }
+  assert.equal(raw(env, 'PRAGMA user_version')[0]!.user_version, latest);
   const backups = readdirSync(join(env.home, 'backups'));
   assert.equal(backups.length, 1);
   assert.match(backups[0]!, /^crm-v1-.*\.db$/);

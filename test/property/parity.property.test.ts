@@ -1,5 +1,7 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
+import { realpathSync } from 'node:fs';
+import { dirname } from 'node:path';
 import fc from 'fast-check';
 import { buildRegistry } from '../../src/commands/index.ts';
 import { mcpToolFor } from '../../src/core/registry.ts';
@@ -73,8 +75,10 @@ test('I12: for any action sequence, the CLI and MCP produce identical envelopes 
         if (def === undefined || def.sensitive || def.sends || c.envelope.ok) continue;
         assert.notEqual(c.envelope.error.code, 'attestation_required', `${c.command} ${JSON.stringify(c.args)} ${JSON.stringify(c.globals)}`);
       }
+      // Each environment lives in its own temporary folder, and a few answers name a file in it (a key file): compare with that folder masked.
+      const masked = (env: TestEnv, envelope: Envelope): unknown => JSON.parse(JSON.stringify(envelope).replaceAll(realpathSync(dirname(env.home)), '<env>'));
       for (const [i, c] of viaCli.entries()) {
-        assert.deepEqual(viaMcp[i]!.envelope, c.envelope, `call ${i}: ${c.command} ${JSON.stringify(c.args)} ${JSON.stringify(c.globals)}`);
+        assert.deepEqual(masked(mcpEnv, viaMcp[i]!.envelope), masked(cliEnv, c.envelope), `call ${i}: ${c.command} ${JSON.stringify(c.args)} ${JSON.stringify(c.globals)}`);
       }
     } catch (e) {
       if (e instanceof Error) e.message += `\nCLI sequence:\n${transcriptOf(cliEnv)}`;

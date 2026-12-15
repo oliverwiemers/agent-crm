@@ -8,13 +8,14 @@ import type { Db } from './db.ts';
 import { shellWord } from './shell.ts';
 import { initial } from './schema/001_initial.ts';
 import { cadence } from './schema/002_cadence.ts';
+import { agentKeys } from './schema/003_agent_keys.ts';
 import { createSearchIndex, dropGeneratedTriggers, regenerateTriggers } from './triggers.ts';
 import type { Runtime } from './types.ts';
 
 export type Step = { kind: 'schema'; sql: string } | { kind: 'data'; run(db: DatabaseSync, now: string): void };
 export interface Migration { version: number; name: string; steps: Step[] }
 
-export const MIGRATIONS: Migration[] = [initial, cadence];
+export const MIGRATIONS: Migration[] = [initial, cadence, agentKeys];
 
 const tableExists = (raw: DatabaseSync, name: string): boolean =>
   raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;

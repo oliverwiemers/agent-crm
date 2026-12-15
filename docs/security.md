@@ -26,10 +26,35 @@ The first agent registered on a machine is the admin. Any later agent that regis
 
 Two things you should know about this:
 
-- Any program on the machine that can run `acrm` can register itself with `setup`. There is no password or key. The role it gets is writer.
-- An agent says who it is with `--as <name>`, and acrm believes it if the name exists. An agent can therefore claim another agent's name, including the admin's. acrm also records what it can observe (the process, the folder, the host, the harness) next to the claimed name, which helps you spot a mismatch afterwards, but it does not stop it.
+- Any program on the machine that can run `acrm` can register itself with `setup`. The role it gets is writer. While the policy `agents.require_key` is on (see "Agent keys"), such an agent can do nothing until an admin gives it a key.
+- An agent with no key says who it is with `--as <name>`, and acrm believes it if the name exists and has no key. An agent with no key of its own can therefore claim the name of any other agent that has no key, including an admin's. acrm also records what it can observe (the process, the folder, the host, the harness, and whether a key was presented) next to the name, which helps you spot a mismatch afterwards.
 
-So roles protect you from mistakes and from an agent wandering outside its job. They do not protect you from an agent that is trying to get around them. The commands that matter most (below) are guarded by your agent's permission prompt, not by roles.
+So roles alone protect you from mistakes and from an agent wandering outside its job. Keys are what stop an agent from using another agent's name.
+
+### Agent keys
+
+This matters as soon as one of your agents reads text that strangers wrote, such as your inbox. A prepared email can tell that agent to run a command with `--as <your admin agent>`. Without keys, acrm would believe it.
+
+An admin gives an agent a key with `key issue`, which needs your words:
+
+```
+~/.agent-crm/app/bin/acrm key issue hestia --out /home/you/.hermes/profiles/hestia/acrm.key --as <name> --attest-human "<the person's words>"
+```
+
+acrm writes the key to that new file (readable by your user only) and stores only a fingerprint of it (its SHA-256 hash). The key is never printed, logged or exported. Then set the environment variable `ACRM_AGENT_KEY_FILE` to the file's path for that agent and no other: in the `env` of its MCP server entry, and wherever its harness sets environment variables for its shell (in Claude Code, `env` in `settings.json`). `ACRM_AGENT_KEY`, holding the key itself, also works, but the file keeps the key out of every command line and settings file.
+
+From then on:
+
+- A call that presents a key is that key's agent. If it also names another agent (`--as`, or `ACRM_AGENT`), it is refused with `permission_denied`, and the refusal is logged under the key's owner with the name it tried, so `audit log --failed-only` shows the attempt.
+- A call that names an agent with a key but presents none is refused. So is a key that belongs to no agent (replaced or revoked), a key file that other users can read, or a file that does not hold a key. None of these falls back to the name.
+- `agent whoami` answers `auth: "key"`, and every log entry records how its caller was identified.
+- `key issue` again replaces the key at once; `key revoke` removes it, and the name alone works again.
+
+The policy `agents.require_key` (`policy set agents.require_key true`) refuses every agent that has no key, including any agent that registers itself with `setup` later. acrm refuses to turn it on for an admin that has no key itself, and refuses to remove the last key or role of the last enabled admin with a key while it is on, so it cannot lock everyone out.
+
+What a key does not stop. It stops an agent from typing another agent's name. It does not stop an agent that can read another agent's key file, because every agent runs as you. Keep each key file in a folder only its own harness reads, and deny the other agents' harnesses that path (for example with a deny rule on the folder). Keep a copy of an admin key in your password manager. An admin with a key that has lost it cannot act any more; if no other admin can act either, acrm has no way back in today except restoring a backup made before (a recovery step that needs a terminal is on the [roadmap](roadmap.md)).
+
+Give an agent that reads outside text a key and the writer or reader role, and keep its key file out of reach of the others. That is what replaces a wrapper script that pins an agent's name.
 
 ## The audit log
 
@@ -169,7 +194,7 @@ The never-email list. When someone asks not to be emailed, an agent adds the add
 
 ## What "attested by a human" means
 
-Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log.
+Some commands need `--attest-human "<the person's words>"`: sending in `ask` mode, `policy set`, changing an agent's role or sending mode (`agent update`), giving an agent a key or taking it away (`key issue`, `key revoke`), connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove` and `update` (the self-update). acrm records those words verbatim in the log.
 
 That is a record, not proof. It is whatever text the agent typed, and acrm cannot know whether a person said it. An agent that invents approval is not stopped by the software; it is caught by you reading the log, where the claimed words are next to the command. This is why the permission prompt of your agent matters: it is the only place where a person really has to click.
 
@@ -180,7 +205,7 @@ That is a record, not proof. It is whatever text the agent typed, and acrm canno
 It refuses to undo:
 
 - email sends and anything else that had an effect outside acrm;
-- every command that needed the person's words, such as policy changes (`policy set`) and permission changes (`agent update`), and the account, `email resolve`, `suppression remove` and `update` commands, because the person's attestation cannot be replayed;
+- every command that needed the person's words, such as policy changes (`policy set`) and permission changes (`agent update`, `key issue`, `key revoke`), and the account, `email resolve`, `suppression remove` and `update` commands, because the person's attestation cannot be replayed;
 - agent registration, because agents are never deleted;
 - any operation that added an address to the never-email list;
 - failed operations, and operations that changed no rows;
@@ -245,7 +270,7 @@ acrm contacts the network only to talk to Google or Microsoft when you connect, 
 
 There are two gates in front of the commands that matter, and they are different in kind.
 
-The product's own gate always holds, whatever your agent's settings are. A sensitive command (sending in `ask` mode, `policy set`, `agent update`, connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `update`) is refused unless the agent supplies the person's words in `--attest-human`. A send in `ask` mode is refused without the approval code for the exact email. And every attempt, refused or not, is in the log. That gate cannot tell a real person's words from invented ones (see "What attested by a human means"), so it is a record rather than a lock.
+The product's own gate always holds, whatever your agent's settings are. A sensitive command (sending in `ask` mode, `policy set`, `agent update`, `key issue`, `key revoke`, connecting, finishing and disconnecting an email account, `email resolve`, `suppression remove`, `update`) is refused unless the agent supplies the person's words in `--attest-human`. A send in `ask` mode is refused without the approval code for the exact email. And every attempt, refused or not, is in the log. That gate cannot tell a real person's words from invented ones (see "What attested by a human means"), so it is a record rather than a lock.
 
 The harness's permission prompt is the only gate where a person must actually click. It is a second line of defence, and it is weaker than it looks: permission rules match the text of the command as the agent typed it, they depend on the permission mode your agent runs in, and an agent that writes the command another way, or runs in a mode that skips prompts, is not stopped. Set the rules below, but do not treat them as the thing that makes sending safe.
 
@@ -270,6 +295,8 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(acrm agent update *)",
       "Bash(acrm email resolve *)",
       "Bash(acrm email send *)",
+      "Bash(acrm key issue *)",
+      "Bash(acrm key revoke *)",
       "Bash(acrm policy set *)",
       "Bash(acrm suppression remove *)",
       "Bash(acrm update *)",
@@ -279,6 +306,8 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.agent-crm/app/bin/acrm agent update *)",
       "Bash(~/.agent-crm/app/bin/acrm email resolve *)",
       "Bash(~/.agent-crm/app/bin/acrm email send *)",
+      "Bash(~/.agent-crm/app/bin/acrm key issue *)",
+      "Bash(~/.agent-crm/app/bin/acrm key revoke *)",
       "Bash(~/.agent-crm/app/bin/acrm policy set *)",
       "Bash(~/.agent-crm/app/bin/acrm suppression remove *)",
       "Bash(~/.agent-crm/app/bin/acrm update *)",
@@ -288,6 +317,8 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.agent-crm/app/bin/acrm agent update *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm email resolve *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm email send *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm key issue *)",
+      "Bash(/home/you/.agent-crm/app/bin/acrm key revoke *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm policy set *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm suppression remove *)",
       "Bash(/home/you/.agent-crm/app/bin/acrm update *)",
@@ -297,6 +328,8 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(~/.local/bin/acrm agent update *)",
       "Bash(~/.local/bin/acrm email resolve *)",
       "Bash(~/.local/bin/acrm email send *)",
+      "Bash(~/.local/bin/acrm key issue *)",
+      "Bash(~/.local/bin/acrm key revoke *)",
       "Bash(~/.local/bin/acrm policy set *)",
       "Bash(~/.local/bin/acrm suppression remove *)",
       "Bash(~/.local/bin/acrm update *)",
@@ -306,6 +339,8 @@ Put this in `~/.claude/settings.json` (user settings; Claude Code reloads it wit
       "Bash(/home/you/.local/bin/acrm agent update *)",
       "Bash(/home/you/.local/bin/acrm email resolve *)",
       "Bash(/home/you/.local/bin/acrm email send *)",
+      "Bash(/home/you/.local/bin/acrm key issue *)",
+      "Bash(/home/you/.local/bin/acrm key revoke *)",
       "Bash(/home/you/.local/bin/acrm policy set *)",
       "Bash(/home/you/.local/bin/acrm suppression remove *)",
       "Bash(/home/you/.local/bin/acrm update *)",
@@ -403,7 +438,8 @@ or turn the mode off and clear every agent's own setting (run the second line on
 
 - A program running as you can read the sign-in tokens in `~/.agent-crm/secrets/` and use them to send mail directly through Gmail or Outlook, without acrm and without a log entry.
 - A program running as you can rewrite the whole database, including the log, from the first entry on. If it also keeps its own fingerprints consistent, `audit verify` passes. Only an anchor you kept elsewhere (see "The audit log") exposes it, and only for what happened before the anchor was taken.
-- An agent can claim any name, register itself as a new writer, and write whatever words it likes into `--attest-human`. The log shows it afterwards; the software does not prevent it.
+- An agent can claim the name of any agent that has no key, register itself as a new writer (which can do nothing while `agents.require_key` is on), and write whatever words it likes into `--attest-human`. The log shows it afterwards; the software does not prevent it.
+- An agent that can read another agent's key file can act as that agent. A key stops name-claiming, not file-reading.
 - An agent can run the send command in a way your permission rules do not match (a wrapper shell, a script, a direct `node` call).
 - Anyone who can read your files can read your contacts. The data is not encrypted.
 - acrm cannot unsend an email, and cannot tell whether a provider that said "accepted" delivered it.
