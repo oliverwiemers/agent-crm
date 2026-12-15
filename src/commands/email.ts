@@ -8,6 +8,7 @@ import { addressProblem, hasLoneSurrogate } from '../email/mime.ts';
 import { endpoints } from '../email/oauth.ts';
 import { effectiveStatus, STALE_SENDING_MS } from '../email/status.ts';
 import { deleteRow, getRow, insertRow, listCommand, present, requireRow, updateRow } from './entities.ts';
+import { renderTemplate } from './templates.ts';
 import type { EntitySpec } from './entities.ts';
 import { getPolicy } from './policy.ts';
 import { line } from '../core/hint.ts';
@@ -131,12 +132,32 @@ const draftProperties = (): Record<string, Schema> => ({
 
 const draft: CommandDef = {
   name: 'email draft', kind: 'write', role: 'writer',
-  summary: 'Write an email into the outbox without sending it; `email send` sends it later',
-  args: { type: 'object', additionalProperties: false, required: ['to', 'subject', 'body_text'], properties: draftProperties() },
-  examples: ['acrm email draft --to ada@example.com --subject "Quote" --body-text "Hi Ada, the quote is attached." --as me'],
+  summary: 'Write an email into the outbox without sending it; `email send` sends it later. With --template, the subject and bodies come from that template, its placeholders filled from the person, company and deal of the email; --subject, --body-text and --body-html still win',
+  args: {
+    type: 'object', additionalProperties: false, required: ['to'],
+    properties: { ...draftProperties(), template: { type: 'string', maxLength: 63, description: 'the name of a template (`acrm template list`); without it, subject and body_text are required' } },
+  },
+  examples: [
+    'acrm email draft --to ada@example.com --subject "Quote" --body-text "Hi Ada, the quote is attached." --as me',
+    'acrm email draft --to ada@example.com --template intro --deal-id deal_<id> --as me',
+  ],
   handler(ctx, args) {
+    if (args.template === undefined) {
+      for (const name of ['subject', 'body_text']) {
+        if (args[name] === undefined) throw new AcrmError('validation', `${name}: is required`, `give --${name.replaceAll('_', '-')}, or --template <name> to take it from a template (\`acrm template list\`)`, [{ path: name, message: 'is required' }]);
+      }
+    }
     const values = emailValues(ctx, args);
     if (values.person_id === undefined) values.person_id = personByAddress(ctx, (values.to_addrs as string[])[0]!);
+    if (args.template !== undefined) {
+      const filled = renderTemplate(ctx.db, args.template, { person_id: values.person_id as string | null, company_id: values.company_id as string | undefined, deal_id: values.deal_id as string | undefined });
+      for (const [key, value] of Object.entries(filled)) {
+        if (args[key] !== undefined) continue;
+        if (key === 'subject') checkSubject(value as string);
+        else if (value !== null) checkText(key, value);
+        values[key] = value;
+      }
+    }
     if (values.account_id === undefined) {
       values.account_id = (ctx.db.prepare('SELECT id FROM email_accounts WHERE is_default = 1 ORDER BY created_at, id LIMIT 1').get() as { id: string } | undefined)?.id ?? null;
     }

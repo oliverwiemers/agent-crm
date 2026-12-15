@@ -13,13 +13,14 @@ import { agentScopes } from './schema/004_agent_scopes.ts';
 import { agentLimits } from './schema/005_agent_limits.ts';
 import { externalText } from './schema/006_external_text.ts';
 import { recurringTasks } from './schema/007_recurring_tasks.ts';
+import { emailTemplates } from './schema/008_email_templates.ts';
 import { createSearchIndex, dropGeneratedTriggers, regenerateTriggers } from './triggers.ts';
 import type { Runtime } from './types.ts';
 
 export type Step = { kind: 'schema'; sql: string } | { kind: 'data'; run(db: DatabaseSync, now: string): void };
 export interface Migration { version: number; name: string; steps: Step[] }
 
-export const MIGRATIONS: Migration[] = [initial, cadence, agentKeys, agentScopes, agentLimits, externalText, recurringTasks];
+export const MIGRATIONS: Migration[] = [initial, cadence, agentKeys, agentScopes, agentLimits, externalText, recurringTasks, emailTemplates];
 
 const tableExists = (raw: DatabaseSync, name: string): boolean =>
   raw.prepare("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?").get(name) !== undefined;

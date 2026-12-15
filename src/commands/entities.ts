@@ -59,6 +59,7 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'email_accounts', prefix: 'acct', group: 'account' },
   { table: 'agents', prefix: 'agt', group: 'agent' },
   { table: 'tiers', prefix: 'tier', group: 'tier' },
+  { table: 'email_templates', prefix: 'tpl', group: 'template' },
 ];
 
 const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text']);

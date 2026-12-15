@@ -72,7 +72,7 @@ test('every audited table has insert, update and delete triggers covering all it
   const s = setup();
   try {
     const tables = auditedTables(s.db.raw);
-    assert.deepEqual(tables, ['activities', 'agents', 'companies', 'deals', 'email_accounts', 'emails', 'people', 'policy', 'suppressions', 'tasks', 'tiers']);
+    assert.deepEqual(tables, ['activities', 'agents', 'companies', 'deals', 'email_accounts', 'email_templates', 'emails', 'people', 'policy', 'suppressions', 'tasks', 'tiers']);
     for (const table of tables) {
       const columns = (s.db.raw.prepare(`PRAGMA table_info("${table}")`).all() as { name: string }[]).map((c) => c.name);
       for (const suffix of ['ins', 'upd', 'del']) {

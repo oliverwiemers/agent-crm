@@ -6,7 +6,7 @@ import type { Envelope, Globals } from '../../src/core/types.ts';
 import type { TestEnv } from '../helpers.ts';
 
 /** The ids that exist right now (`tiers` holds names, the way a command names a tier) (re-read from the database after every action, so it cannot drift) and the successful ops that changed rows. */
-export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; tiers: string[]; ops: string[]; batchOps: string[]; keyDir: string; keysIssued: number }
+export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; templates: string[]; tiers: string[]; ops: string[]; batchOps: string[]; keyDir: string; keysIssued: number }
 /** The model's lists of ids (or names), the things an action can point at. */
 type IdKind = Exclude<keyof Model, 'keyDir' | 'keysIssued' | 'batchOps'>;
 export type Action = { command: string; args: (m: Model) => Record<string, unknown>; globals?: Globals };
@@ -127,6 +127,14 @@ const taskDone = index.map((i) => action('task done', (m) => ({ id: pick(m, 'tas
 // A forced delete of a record that activities point at: the case where one delete removes more than one row (an activity left with no link).
 const forceDelete = fc.record({ i: index, table: fc.constantFrom('person', 'company', 'deal') })
   .map((r) => action(`${r.table} delete`, (m) => ({ id: pick(m, r.table === 'person' ? 'people' : r.table === 'company' ? 'companies' : 'deals', r.i), force: true })));
+// Templates: a small pool of names, so adds collide with an existing name now and then, and text with known, fallback and unknown placeholders.
+const TEMPLATE_TEXT = ['Hi {{first_name}}', 'Hello {{first_name|there}} at {{company|your team}}', 'Plain text', 'Hi {{nickname}}'];
+const templateAdd = fc.record({ n: fc.nat(3), subject: fc.constantFrom(...TEMPLATE_TEXT), body: fc.constantFrom(...TEMPLATE_TEXT), upsert: fc.boolean() })
+  .map((r) => action(r.upsert ? 'template upsert' : 'template add', () => ({ name: `tpl-${r.n}`, subject: r.subject, body_text: r.body })));
+const templateUpdate = fc.record({ i: index, body: fc.constantFrom(...TEMPLATE_TEXT.slice(0, 3)), html: fc.constantFrom(null, '<p>{{name|friend}}</p>') })
+  .map((r) => action('template update', (m) => ({ id: pick(m, 'templates', r.i), body_text: r.body, body_html: r.html })));
+const templateDelete = index.map((i) => action('template delete', (m) => ({ id: pick(m, 'templates', i) })));
+
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
 
 const POLICY_VALUES: [string, unknown][] = [
@@ -248,6 +256,7 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
   { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 2, arbitrary: agentScope }, { weight: 1, arbitrary: agentLimit }, { weight: 3, arbitrary: mergeAction },
+  { weight: 3, arbitrary: templateAdd }, { weight: 2, arbitrary: templateUpdate }, { weight: 2, arbitrary: templateDelete },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
@@ -264,12 +273,12 @@ export const actionArb: fc.Arbitrary<Action> = fc.tuple(
   globals: { ...(n === 0 && !ADMIN_ONLY.test(a.command) ? { as: 'wrt' } : {}), ...(key ? { idempotencyKey: key } : {}), ...a.globals },
 }));
 
-const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], tiers: [], ops: [], batchOps: [], keyDir: '', keysIssued: 0 });
+const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], templates: [], tiers: [], ops: [], batchOps: [], keyDir: '', keysIssued: 0 });
 
 /** Re-reads the live ids and the ops that changed rows (setup and migrations excluded) from the database. */
 function refresh(db: DatabaseSync, m: Model): void {
   const ids = (table: string): string[] => (db.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as { id: string }[]).map((r) => r.id);
-  m.people = ids('people'); m.companies = ids('companies'); m.deals = ids('deals'); m.activities = ids('activities'); m.tasks = ids('tasks');
+  m.people = ids('people'); m.companies = ids('companies'); m.deals = ids('deals'); m.activities = ids('activities'); m.tasks = ids('tasks'); m.templates = ids('email_templates');
   m.tiers = (db.prepare('SELECT name FROM tiers ORDER BY name').all() as { name: string }[]).map((r) => r.name);
   m.ops = (db.prepare("SELECT id FROM audit_op WHERE ok = 1 AND change_count > 0 AND command NOT LIKE 'system.%' AND command != 'setup' ORDER BY seq").all() as { id: string }[]).map((r) => r.id);
   m.batchOps = (db.prepare("SELECT id FROM audit_op WHERE ok = 1 AND change_count > 0 AND command = 'batch' ORDER BY seq").all() as { id: string }[]).map((r) => r.id);
