@@ -5,7 +5,8 @@ import type { IdSource } from './ids.ts';
 export type Role = 'reader' | 'writer' | 'admin';
 export type SendMode = 'off' | 'ask' | 'auto';
 export interface Globals { as?: string; reason?: string; session?: string; idempotencyKey?: string; attestHuman?: string; fields?: string[]; pretty?: boolean }
-export interface Invocation { command: string; args: Record<string, unknown>; globals: Globals; interface: 'cli' | 'mcp' | 'system'; evidence?: Record<string, unknown> }
+/** `terminal` is set by the CLI for a command with `terminalConfirm`: whether the person typed back the code at a terminal, typed another, or there was no terminal. */
+export interface Invocation { command: string; args: Record<string, unknown>; globals: Globals; interface: 'cli' | 'mcp' | 'system'; evidence?: Record<string, unknown>; terminal?: 'confirmed' | 'declined' | 'absent' }
 export type Envelope =
   | { ok: true; data: unknown; op?: string }
   | { ok: false; error: { code: ErrorCode; message: string; hint: string; details?: unknown }; op?: string };

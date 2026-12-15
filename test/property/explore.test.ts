@@ -12,8 +12,12 @@ const BATCH_FLOOR = 35;
 const MULTI_BATCH_FLOOR = 20;
 const BATCH_REVERT_FLOOR = 4;
 
-/** Every mutating command this generator drives; the generator must get through each of them. The email and suppression commands have their own generator (email.property.test.ts); the account commands need a provider sign-in and are covered in accounts.test.ts. */
-const MUTATIONS = buildRegistry().list().filter((c) => c.kind === 'write' && c.name !== 'setup' && !/^(email|suppression|account) /.test(c.name)).map((c) => c.name);
+/**
+ * Every mutating command this generator drives; the generator must get through each of them. The email and suppression commands have their own generator
+ * (email.property.test.ts); the account commands need a provider sign-in and are covered in accounts.test.ts; the shell-only ones (setup, key recover)
+ * need a terminal and are covered in their own tests.
+ */
+const MUTATIONS = buildRegistry().list().filter((c) => c.kind === 'write' && c.shellOnly === undefined && !/^(email|suppression|account) /.test(c.name)).map((c) => c.name);
 
 test('the generator explores: most calls succeed, and multi-row work, reverts and every mutating command are reached', async () => {
   const stats = { calls: 0, ok: 0, multiRowOps: 0, reverts: 0, multiRowReverts: 0, forceMulti: 0, batches: 0, multiChangeBatches: 0, batchReverts: 0 };

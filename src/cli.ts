@@ -1,4 +1,6 @@
+import { randomInt } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
+import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
 import { parseBatchLines } from './commands/batch.ts';
 import { buildRegistry } from './commands/index.ts';
@@ -8,11 +10,29 @@ import { errorEnvelope, execute, refuse } from './core/pipeline.ts';
 import type { CommandDef, Registry } from './core/registry.ts';
 import { createRuntime } from './core/runtime.ts';
 import { COMMAND_WORD, nearest, unknownCommand } from './core/suggest.ts';
-import type { Envelope, Globals, Runtime } from './core/types.ts';
+import type { Envelope, Globals, Invocation, Runtime } from './core/types.ts';
 import type { Schema } from './core/validate.ts';
 import { cutText } from './core/validate.ts';
 
-export interface Io { stdout(s: string): void; stderr(s: string): void; readStdin(): Promise<string> }
+/** `terminal` is present only when a person can answer: acrm's stdin and stderr are both a terminal. */
+export interface Io { stdout(s: string): void; stderr(s: string): void; readStdin(): Promise<string>; terminal?: { ask(question: string): Promise<string> } }
+
+const CODE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
+/** A code the person types back, eight letters and digits that cannot be mistaken for one another, such as K7QM-2XPA. */
+function confirmationCode(): string {
+  const pick = (): string => CODE_LETTERS[randomInt(CODE_LETTERS.length)]!;
+  return `${Array.from({ length: 4 }, pick).join('')}-${Array.from({ length: 4 }, pick).join('')}`;
+}
+
+/** For a command a person must confirm: asks on the terminal and checks the code typed back. Never throws. */
+async function confirmAtTerminal(def: CommandDef, args: Record<string, unknown>, io: Io): Promise<Invocation['terminal']> {
+  if (def.terminalConfirm === undefined) return undefined;
+  if (io.terminal === undefined) return 'absent';
+  const code = confirmationCode();
+  let answer = '';
+  try { answer = await io.terminal.ask(`${def.terminalConfirm(args)}\nType ${code} to go on, or press Enter to stop: `); } catch { /* no answer is a no */ }
+  return answer.trim().toUpperCase() === code ? 'confirmed' : 'declined';
+}
 
 const GLOBAL_FLAGS = ['as', 'reason', 'session', 'idempotency-key', 'attest-human', 'fields', 'pretty'];
 const MAX_STDIN_CHARS = 16 * 1024 * 1024;
@@ -274,7 +294,8 @@ async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registr
       throw e;
     }
   }
-  const envelope = await execute(rt, registry, { command: parsed.def.name, args, globals: parsed.globals, interface: 'cli' });
+  const terminal = await confirmAtTerminal(parsed.def, args, io);
+  const envelope = await execute(rt, registry, { command: parsed.def.name, args, globals: parsed.globals, interface: 'cli', ...(terminal !== undefined ? { terminal } : {}) });
   return { envelope, pretty: parsed.globals.pretty === true };
 }
 
@@ -296,6 +317,12 @@ export async function main(argv: string[], rt: Runtime, io: Io, registry?: Regis
   }
   try { io.stdout(text); } catch { /* a closed pipe must not turn into a crash */ }
   return outcome.envelope.ok ? 0 : exitCodeFor(outcome.envelope.error.code);
+}
+
+/** One question on the terminal, written to stderr so that stdout keeps exactly one JSON answer. */
+async function askOnTerminal(question: string): Promise<string> {
+  const rl = createInterface({ input: process.stdin, output: process.stderr });
+  try { return await rl.question(question); } finally { rl.close(); }
 }
 
 async function readProcessStdin(): Promise<string> {
@@ -332,7 +359,10 @@ if (isEntryPoint()) {
   } else {
     // A reader that went away (`acrm ... | head`) is not a failure of the command: the write is dropped and the exit code stays the command's own.
     process.stdout.on('error', () => {});
-    const io: Io = { stdout: (s) => { process.stdout.write(s); }, stderr: (s) => { process.stderr.write(s); }, readStdin: readProcessStdin };
+    const io: Io = {
+      stdout: (s) => { process.stdout.write(s); }, stderr: (s) => { process.stderr.write(s); }, readStdin: readProcessStdin,
+      ...(process.stdin.isTTY && process.stderr.isTTY ? { terminal: { ask: askOnTerminal } } : {}),
+    };
     process.exitCode = await main(argv, createRuntime(process.env), io);
   }
 }

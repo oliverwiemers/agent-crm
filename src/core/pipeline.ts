@@ -166,7 +166,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
   const newOpId = (): string => rt.deps.ids.next('op');
   const opInput = (id: string, over: Partial<OpInput>): OpInput => ({
-    id, ts: rt.deps.clock.now(), agentId: actor?.id ?? null, agentName: actor?.name ?? (def?.bootstrap || claimedName === null ? null : cut(claimedName)), session: boundedText(globals.session, MAX_SESSION_CHARS, identified),
+    id, ts: rt.deps.clock.now(), agentId: actor?.id ?? null, agentName: actor?.name ?? (def?.bootstrap || def?.terminalConfirm || claimedName === null ? null : cut(claimedName)), session: boundedText(globals.session, MAX_SESSION_CHARS, identified),
     interface: inv.interface, command: cut(inv.command), args: loggableArgs(inv.args, def, identified, over.ok === false, registry), reason: boundedText(globals.reason, MAX_REASON_CHARS, identified),
     attestHuman: boundedText(globals.attestHuman, MAX_REASON_CHARS, identified), ok: true, errorCode: null, resultSummary: null, parentOp: null, evidence,
     schemaVersion: db!.schemaVersion(), ...over,
@@ -278,14 +278,23 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
     db = openDb(rt, { create: def.bootstrap === true });
 
-    const row = def.bootstrap
+    // Setup, and a command a person confirms at a terminal, run as the system agent and claim no identity.
+    const asSystem = def.bootstrap === true || def.terminalConfirm !== undefined;
+    const row = asSystem
       ? db.raw.prepare('SELECT * FROM agents WHERE id = ?').get('agt_system') as AgentRow | undefined
       : identify(db.raw);
     // Only bootstrap commands run as the system agent, and they claim no identity.
-    if (!def.bootstrap && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
+    if (!asSystem && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
     if (!row) throw new AcrmError('internal', 'the system agent is missing', 'the database is damaged; run `acrm doctor`');
-    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: def.bootstrap ? 'system' : row.key_hash === null ? 'name' : 'key', scope: def.bootstrap ? null : readScope(row.scope) };
+    actor = { id: row.id, name: row.name, kind: row.kind, role: row.role, emailSend: row.email_send, auth: asSystem ? 'system' : row.key_hash === null ? 'name' : 'key', scope: asSystem ? null : readScope(row.scope) };
     evidence.auth = actor.auth;
+    if (def.terminalConfirm !== undefined) {
+      evidence.terminal = inv.terminal ?? 'absent';
+      if (inv.terminal !== 'confirmed') {
+        throw new AcrmError('permission_denied', inv.terminal === 'declined' ? 'the code typed at the terminal did not match, so nothing was changed' : `"${def.name}" needs a person at a terminal, and this call has none`,
+          `only the person can run it: in a terminal window of their own, \`${def.shellOnly}\`, then type the code it shows`, { reason: 'terminal' });
+      }
+    }
     limited = { id: row.id, name: row.name, limits: row.limits };
     if (row.disabled) throw new AcrmError('agent_disabled', `agent "${row.name}" is disabled`, `ask an admin to enable it with \`${line('agent update', `${row.name} --no-disabled`)}\` once the person approves`);
 
@@ -297,11 +306,11 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     for (const [flag, text] of [['reason', globals.reason], ['attest-human', globals.attestHuman], ['session', globals.session], ['idempotency-key', globals.idempotencyKey]] as const) {
       if (text !== undefined && !isWellFormed(text)) throw new AcrmError('validation', `${flag} is not well-formed Unicode text (it holds a lone surrogate)`, `send --${flag} as valid Unicode text`);
     }
-    if (!def.bootstrap && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
+    if (!asSystem && def.role !== 'none' && ROLE_RANK[actor.role] < ROLE_RANK[def.role]) {
       throw new AcrmError('permission_denied', `"${inv.command}" needs the ${def.role} role; "${actor.name}" is a ${actor.role}`, `ask an admin to change the role with \`${line('agent update', `${actor.name} --role ${def.role}`)}\` once the person approves`);
     }
     // The scope is judged on the arguments as sent, so a default the command fills in never counts as given.
-    if (!def.bootstrap && actor.scope !== null) {
+    if (!asSystem && actor.scope !== null) {
       const refusal = scopeRefusal(actor.scope, def.name, inv.args);
       if (refusal !== null) throw scopeError(actor.name, def.name, refusal);
     }
@@ -373,7 +382,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
         const ctx = ctxFor(opId);
         const result = def.handler!(ctx, args);
         // A command that needs the person's words is never stopped by a limit, so an admin can always change one.
-        if (!def.bootstrap && !def.sensitive) checkLimits(conn.raw, limited!, ctx.now, opId);
+        if (!asSystem && !def.sensitive) checkLimits(conn.raw, limited!, ctx.now, opId);
         appendOp(conn.raw, opInput(opId, { resultSummary: summarize(result) }));
         const envelope: Envelope = { ok: true, data: result, op: opId };
         remember(envelope);
@@ -456,7 +465,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 }
 
 /** Refusals about who is calling or what its scope allows are logged with their reason (the name claimed, the rule that refused), so `audit log` shows an agent trying another's name or a refused command. */
-const LOGGED_REASONS = new Set(['key_required', 'key_mismatch', 'unknown_key', 'key_file_open', 'scope', 'change_limit', 'delete_limit']);
+const LOGGED_REASONS = new Set(['key_required', 'key_mismatch', 'unknown_key', 'key_file_open', 'scope', 'change_limit', 'delete_limit', 'terminal']);
 function refusalSummary(err: AcrmError): { resultSummary?: unknown } {
   const details = err.details as { reason?: unknown; claimed?: unknown; rule?: unknown; index?: unknown; limit?: unknown; in_last_hour?: unknown } | undefined;
   if (typeof details?.reason !== 'string' || !LOGGED_REASONS.has(details.reason)) return {};

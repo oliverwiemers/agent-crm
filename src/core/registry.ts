@@ -25,6 +25,10 @@ export interface CommandDef {
   // Set: run from a terminal only, and this is the command line a person runs there. Every MCP tool refuses it (it has no MCP tool),
   // because it writes files a person controls and makes agents.
   shellOnly?: string;
+  // Set (with shellOnly): a person must confirm the command at a terminal. The CLI asks this question there and has the person type back a
+  // code it shows; without that (no terminal, another code, any other front end) the pipeline refuses the call. The command runs as the
+  // system agent and claims no identity, because it exists for when no agent can prove who it is (a lost key).
+  terminalConfirm?(args: any): string;
   sensitive?: boolean;             // requires globals.attestHuman
   requiresReason?: boolean;
   // false: `audit revert` refuses this command's operations (for example agent registration, because agents are never deleted).

@@ -143,7 +143,7 @@ test('I12: every registry command is reachable by exactly one of the three runni
     }
   }
   assert.deepEqual(registry.list().filter((d) => d.sends).map((d) => d.name), ['email send']);
-  assert.deepEqual(registry.list().filter((d) => d.shellOnly).map((d) => d.name), ['setup']);
+  assert.deepEqual(registry.list().filter((d) => d.shellOnly).map((d) => d.name).sort(), ['key recover', 'setup']);
 });
 
 test('I12: a sensitive command over the CLI and acrm_run_sensitive give identical envelopes, with and without the attestation', async (t) => {
