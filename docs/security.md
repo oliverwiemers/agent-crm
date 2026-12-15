@@ -81,7 +81,7 @@ A role is coarse: a writer may delete any record. A scope narrows one reader or 
 - acrm checks the scope for every call, on the command line, over MCP and for each entry of a `batch`, reads included. An argument counts when the caller gave it, in a flag or in `--json`; a default the command fills in does not. A refusal is `permission_denied` with `details.reason` `scope` and the rule that refused it, and the log keeps both.
 - `agent whoami` always works, and shows the agent its scope, its limits and whether it is marked as reading outside text.
 - `agent scope` replaces the whole scope; `--clear` removes it. Only readers and writers have scopes: an admin cannot be given one, and a scoped agent cannot be made an admin until its scope is cleared, so no scope can lock out the last admin.
-- A merge (`person merge`, `company merge`) deletes the record it merges from, so `* delete` does not cover it: deny `* merge` too.
+- A merge (`person merge`, `company merge`) deletes the record it merges from, so `* delete` does not cover it: deny `* merge` too. `* delete` also covers `stakeholder delete` and `relation delete`.
 - A scope limits commands, not records: an agent allowed `search` or `context` sees what those show, which can include every contact.
 
 A scope is the second half of what a wrapper script did. The key makes sure the agent is who it says; the scope limits what it may do even when a stranger's text talks it into trying.

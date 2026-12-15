@@ -62,6 +62,8 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'tiers', prefix: 'tier', group: 'tier' },
   { table: 'email_templates', prefix: 'tpl', group: 'template' },
   { table: 'custom_fields', prefix: 'fld', group: 'field' },
+  { table: 'stakeholders', prefix: 'stk', group: 'stakeholder' },
+  { table: 'relations', prefix: 'rel', group: 'relation' },
 ];
 
 const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text']);
@@ -168,9 +170,13 @@ export function referencesTo(db: DatabaseSync, table: string, id: string): { tab
   return found;
 }
 
+/** The tables whose rows are only links (a person on a deal, two people related): a forced delete removes such a row instead of clearing its link. */
+export const LINK_TABLES = new Set(['stakeholders', 'relations']);
+
 /**
- * Deletes one row. Rows that point at it block the delete unless `force`: then the pointing column is cleared, and an activity
- * left with no person, company or deal is deleted instead. `deleted` lists the target and any orphaned activities; `unlinked` the rows whose link was cleared.
+ * Deletes one row. Rows that point at it block the delete unless `force`: then the pointing column is cleared, an activity
+ * left with no person, company or deal is deleted instead, and so is a link row (LINK_TABLES). `deleted` lists the target and the rows removed with it;
+ * `unlinked` the rows whose link was cleared.
  */
 export function deleteRow(ctx: HandlerCtx, table: string, id: string, force: boolean): { deleted: string[]; unlinked: string[] } {
   requireRow(ctx.db, table, id);
@@ -181,6 +187,10 @@ export function deleteRow(ctx: HandlerCtx, table: string, id: string, force: boo
   const deleted: string[] = [id];
   const unlinked: string[] = [];
   for (const ref of refs) {
+    if (LINK_TABLES.has(ref.table)) {
+      if (!deleted.includes(ref.id)) { ctx.db.prepare(`DELETE FROM ${q(ref.table)} WHERE id = ?`).run(ref.id); deleted.push(ref.id); }
+      continue;
+    }
     ctx.db.prepare(`UPDATE ${q(ref.table)} SET ${q(ref.column)} = NULL, updated_at = ? WHERE id = ?`).run(ctx.now, ref.id);
     if (ref.table === 'activities') {
       const left = ctx.db.prepare('SELECT person_id, company_id, deal_id FROM activities WHERE id = ?').get(ref.id) as Record<string, unknown>;

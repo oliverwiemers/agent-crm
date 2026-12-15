@@ -6,7 +6,7 @@ import type { Envelope, Globals } from '../../src/core/types.ts';
 import type { TestEnv } from '../helpers.ts';
 
 /** The ids that exist right now (`tiers` holds names, the way a command names a tier) (re-read from the database after every action, so it cannot drift) and the successful ops that changed rows. */
-export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; templates: string[]; fields: string[]; tiers: string[]; ops: string[]; batchOps: string[]; keyDir: string; keysIssued: number }
+export interface Model { people: string[]; companies: string[]; deals: string[]; activities: string[]; tasks: string[]; templates: string[]; fields: string[]; stakeholders: string[]; relations: string[]; tiers: string[]; ops: string[]; batchOps: string[]; keyDir: string; keysIssued: number }
 /** The model's lists of ids (or names), the things an action can point at. */
 type IdKind = Exclude<keyof Model, 'keyDir' | 'keysIssued' | 'batchOps'>;
 export type Action = { command: string; args: (m: Model) => Record<string, unknown>; globals?: Globals };
@@ -153,6 +153,18 @@ const fieldAdd = fc.record({ d: fc.nat(FIELD_DECLS.length - 1), e: fc.nat(FIELD_
   }));
 const fieldUpdate = fc.record({ i: index, text: fc.constantFrom('how we met', null, 'Größe ✓') }).map((r) => action('field update', (m) => ({ ...fieldAt(m, r.i), description: r.text })));
 const fieldDelete = index.map((i) => action('field delete', (m) => fieldAt(m, i)));
+// People on deals and relations between people: pairs repeat (a conflict), and the links make person and deal deletes and merges meet them.
+const ROLES = ['decision_maker', 'champion', 'buyer', 'signer', 'other'];
+const RELATION_KINDS = ['reports_to', 'introduced_by', 'works_with', 'knows'];
+const stakeholderAdd = fc.record({ d: index, p: index, role: maybe(fc.constantFrom(...ROLES)) })
+  .map((r) => action('stakeholder add', (m) => strip({ deal_id: pick(m, 'deals', r.d), person_id: pick(m, 'people', r.p), role: r.role })));
+const stakeholderUpdate = fc.record({ i: index, role: fc.constantFrom(...ROLES), note: maybe(fc.constantFrom('signs above 50k', null, 'Größe ✓')) })
+  .map((r) => action('stakeholder update', (m) => strip({ id: pick(m, 'stakeholders', r.i), role: r.role, note: r.note })));
+const stakeholderDelete = index.map((i) => action('stakeholder delete', (m) => ({ id: pick(m, 'stakeholders', i) })));
+const relationAdd = fc.record({ p: index, o: index, kind: fc.constantFrom(...RELATION_KINDS) })
+  .map((r) => action('relation add', (m) => ({ person_id: pick(m, 'people', r.p), kind: r.kind, other_person_id: pick(m, 'people', r.o + 10) })));
+const relationUpdate = fc.record({ i: index, note: fc.constantFrom('met at the conference', null) }).map((r) => action('relation update', (m) => ({ id: pick(m, 'relations', r.i), note: r.note })));
+const relationDelete = index.map((i) => action('relation delete', (m) => ({ id: pick(m, 'relations', i) })));
 
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
 
@@ -277,6 +289,8 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 2, arbitrary: agentScope }, { weight: 1, arbitrary: agentLimit }, { weight: 3, arbitrary: mergeAction },
   { weight: 3, arbitrary: templateAdd }, { weight: 2, arbitrary: templateUpdate }, { weight: 2, arbitrary: templateDelete },
   { weight: 2, arbitrary: fieldAdd }, { weight: 2, arbitrary: fieldUpdate }, { weight: 2, arbitrary: fieldDelete },
+  { weight: 2, arbitrary: stakeholderAdd }, { weight: 1, arbitrary: stakeholderUpdate }, { weight: 1, arbitrary: stakeholderDelete },
+  { weight: 2, arbitrary: relationAdd }, { weight: 1, arbitrary: relationUpdate }, { weight: 1, arbitrary: relationDelete },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
   { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
@@ -293,12 +307,13 @@ export const actionArb: fc.Arbitrary<Action> = fc.tuple(
   globals: { ...(n === 0 && !ADMIN_ONLY.test(a.command) ? { as: 'wrt' } : {}), ...(key ? { idempotencyKey: key } : {}), ...a.globals },
 }));
 
-const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], templates: [], fields: [], tiers: [], ops: [], batchOps: [], keyDir: '', keysIssued: 0 });
+const emptyModel = (): Model => ({ people: [], companies: [], deals: [], activities: [], tasks: [], templates: [], fields: [], stakeholders: [], relations: [], tiers: [], ops: [], batchOps: [], keyDir: '', keysIssued: 0 });
 
 /** Re-reads the live ids and the ops that changed rows (setup and migrations excluded) from the database. */
 function refresh(db: DatabaseSync, m: Model): void {
   const ids = (table: string): string[] => (db.prepare(`SELECT id FROM ${table} ORDER BY id`).all() as { id: string }[]).map((r) => r.id);
   m.people = ids('people'); m.companies = ids('companies'); m.deals = ids('deals'); m.activities = ids('activities'); m.tasks = ids('tasks'); m.templates = ids('email_templates');
+  m.stakeholders = ids('stakeholders'); m.relations = ids('relations');
   m.fields = (db.prepare('SELECT entity, key FROM custom_fields ORDER BY entity, key').all() as { entity: string; key: string }[]).map((r) => `${r.entity}:${r.key}`);
   m.tiers = (db.prepare('SELECT name FROM tiers ORDER BY name').all() as { name: string }[]).map((r) => r.name);
   m.ops = (db.prepare("SELECT id FROM audit_op WHERE ok = 1 AND change_count > 0 AND command NOT LIKE 'system.%' AND command != 'setup' ORDER BY seq").all() as { id: string }[]).map((r) => r.id);
@@ -329,9 +344,14 @@ export async function seedFixture(env: TestEnv, tag: string): Promise<Fixture> {
  */
 export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?(index: number): void; after?(call: Call, index: number): Promise<void> | void; run?(command: string, args: Record<string, unknown>, globals: Globals): Promise<Envelope> } = {}): Promise<Call[]> {
   await addAgents(env);
-  await seedFixture(env, '0');
-  // A declared field from the start, so field update and delete have something to aim at; no generated custom value uses its key.
+  const seed = await seedFixture(env, '0');
+  // A declared field, a person on the seed deal, a relation and a template from the start, so the update and delete actions have something to aim at;
+  // no generated custom value uses the field's key.
   await env.ok('field add', { entity: 'person', key: 'birthday', type: 'date' });
+  const partner = (await env.ok('person add', { name: 'Seed partner' })).id;
+  await env.ok('stakeholder add', { deal_id: seed.deal, person_id: seed.person, role: 'champion' });
+  await env.ok('relation add', { person_id: partner, kind: 'reports_to', other_person_id: seed.person });
+  await env.ok('template add', { name: 'seed', subject: 'Hello {{first_name|there}}', body_text: 'Hi {{name|there}}' });
   const reader = env.openRaw();
   try {
     const model = emptyModel();
