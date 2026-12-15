@@ -10,6 +10,7 @@ The owner is the person whose CRM it is.
 - [Gmail guide](email-gmail.md): connecting a Gmail address so your agent can send email. Your agent follows it with you.
 - [Outlook guide](email-outlook.md): the same for an Outlook address, personal or work.
 - [The first real send](first-live-send.md): a checklist for the first real email through Gmail or Outlook. It has not been ticked yet.
+- [Roadmap](roadmap.md): what is planned next, what other CRMs have that acrm lacks, and what is deliberately left out.
 - [Security model](security.md): what acrm protects and what it cannot stop. The parts people look for most:
   - "The audit log": what is recorded, and how to check that nobody changed it.
   - "The anchor file": a file where acrm keeps copies of the log's latest fingerprint.
