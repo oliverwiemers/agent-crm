@@ -206,6 +206,17 @@ const itemAdd = fc.record({ d: index, p: maybe(index), name: maybe(text), price:
 const itemUpdate = fc.record({ i: index, qty: maybe(fc.constantFrom(1, 3, 0)), price: maybe(priceArb), disc: maybe(fc.constantFrom(0, 25, 101)) })
   .map((r) => action('item update', (m) => strip({ id: pick(m, 'items', r.i), quantity: r.qty ?? (r.price === undefined && r.disc === undefined ? 2 : undefined), unit_price: r.price, discount_percent: r.disc })));
 const itemDelete = index.map((i) => action('item delete', (m) => ({ id: pick(m, 'items', i) })));
+// Automations: rules that add a task or a tag when a deal enters a stage or a deal or person is added, and rules that are refused.
+const AUTOMATION_SHAPES: Record<string, unknown>[] = [
+  { on: 'deal_stage', stage: 'proposal', task_title: 'Follow up on {{deal}} with {{person|them}}', task_due_days: 3 }, { on: 'deal_added', add_tag: 'auto' },
+  { on: 'person_added', task_title: 'Say hello to {{person}}', add_tag: 'new' }, { on: 'deal_stage', stage: 'won', add_tag: 'closed', pipeline: 'default' },
+  { on: 'deal_stage', task_title: 'x' }, { on: 'person_added', task_title: 'About {{deal}}' }, { on: 'deal_added' },
+];
+const automationAdd = fc.record({ n: fc.constantFrom('a1', 'a2'), s: fc.nat(AUTOMATION_SHAPES.length - 1) })
+  .map((r) => action('automation add', () => ({ name: r.n, ...AUTOMATION_SHAPES[r.s] })));
+const automationUpdate = fc.record({ n: fc.constantFrom('a1', 'a2', 'seed-auto'), enabled: maybe(fc.boolean()), due: maybe(fc.constantFrom(0, 7, null)), tag: maybe(fc.constantFrom('auto', null)) })
+  .map((r) => action('automation update', () => strip({ name: r.n, enabled: r.enabled ?? (r.due === undefined && r.tag === undefined ? false : undefined), task_due_days: r.due, add_tag: r.tag })));
+const automationDelete = fc.constantFrom('a1', 'a2', 'seed-auto').map((n) => action('automation delete', () => ({ name: n })));
 const personErase = index.map((i) => action('person erase', (m) => ({ id: pick(m, 'people', i) }), { reason: 'deletion request', ...ATTESTED }));
 
 const taskDelete = fc.record({ i: index, force: fc.constantFrom(true, true, false) }).map((r) => action('task delete', (m) => ({ id: pick(m, 'tasks', r.i), force: r.force })));
@@ -328,7 +339,7 @@ const writes = fc.oneof(
   { weight: 2, arbitrary: activityAdd }, { weight: 1, arbitrary: activityUpdate }, { weight: 1, arbitrary: activityDelete },
   { weight: 2, arbitrary: taskAdd }, { weight: 2, arbitrary: taskUpdate }, { weight: 1, arbitrary: taskDone }, { weight: 1, arbitrary: taskDelete },
   { weight: 1, arbitrary: policySet }, { weight: 1, arbitrary: agentRegister }, { weight: 1, arbitrary: agentUpdate },
-  { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 2, arbitrary: agentScope }, { weight: 1, arbitrary: agentLimit }, { weight: 3, arbitrary: mergeAction },
+  { weight: 2, arbitrary: keyIssue }, { weight: 2, arbitrary: keyRevoke }, { weight: 2, arbitrary: agentScope }, { weight: 1, arbitrary: agentLimit }, { weight: 4, arbitrary: mergeAction },
   { weight: 3, arbitrary: templateAdd }, { weight: 2, arbitrary: templateUpdate }, { weight: 2, arbitrary: templateDelete },
   { weight: 2, arbitrary: fieldAdd }, { weight: 2, arbitrary: fieldUpdate }, { weight: 2, arbitrary: fieldDelete },
   { weight: 2, arbitrary: stakeholderAdd }, { weight: 1, arbitrary: stakeholderUpdate }, { weight: 1, arbitrary: stakeholderDelete },
@@ -338,11 +349,12 @@ const writes = fc.oneof(
   { weight: 1, arbitrary: dealPipeline }, { weight: 2, arbitrary: pipelineAdd }, { weight: 2, arbitrary: pipelineUpdate }, { weight: 1, arbitrary: pipelineDelete },
   { weight: 2, arbitrary: productAdd }, { weight: 1, arbitrary: productUpdate }, { weight: 1, arbitrary: productDelete }, { weight: 1, arbitrary: productUpsert },
   { weight: 3, arbitrary: itemAdd }, { weight: 2, arbitrary: itemUpdate }, { weight: 2, arbitrary: itemDelete },
+  { weight: 2, arbitrary: automationAdd }, { weight: 2, arbitrary: automationUpdate }, { weight: 2, arbitrary: automationDelete },
   { weight: 1, arbitrary: suppressionAdd }, { weight: 1, arbitrary: suppressionRemove },
-  { weight: 6, arbitrary: revert }, { weight: 1, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
+  { weight: 6, arbitrary: revert }, { weight: 2, arbitrary: revertBatch }, { weight: 7, arbitrary: batchAction }, { weight: 6, arbitrary: forceDelete },
 );
 
-const ADMIN_ONLY = /^(policy set|agent |key |audit revert|person erase|pipeline (add|update|delete))/;
+const ADMIN_ONLY = /^(policy set|agent |key |audit revert|person erase|pipeline (add|update|delete)|automation (add|update|delete))/;
 
 /** Any action; about one in eight carry an idempotency key from a pool of 40, so keys are reused with the same and with different calls; one in ten of the writer-level ones run as the writer agent. */
 export const actionArb: fc.Arbitrary<Action> = fc.tuple(
@@ -392,7 +404,7 @@ export async function seedFixture(env: TestEnv, tag: string): Promise<Fixture> {
 export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?(index: number): void; after?(call: Call, index: number): Promise<void> | void; run?(command: string, args: Record<string, unknown>, globals: Globals): Promise<Envelope> } = {}): Promise<Call[]> {
   await addAgents(env);
   const seed = await seedFixture(env, '0');
-  // A declared field, a person on the seed deal, a relation, a template, a view, a pipeline, a product and a deal with a line item from the start, so the update and delete actions have something to aim at;
+  // A declared field, a person on the seed deal, a relation, a template, a view, a pipeline, a product, a deal with a line item and an automation from the start, so the update and delete actions have something to aim at;
   // no generated custom value uses the field's key.
   await env.ok('field add', { entity: 'person', key: 'birthday', type: 'date' });
   const partner = (await env.ok('person add', { name: 'Seed partner' })).id;
@@ -403,6 +415,7 @@ export async function runCalls(env: TestEnv, actions: Action[], hooks: { before?
   await env.ok('pipeline add', { name: 'hiring', stages: HIRING_STAGES });
   const seat = (await env.ok('product add', { name: 'Seed seat', sku: 'SEAT', price: 49 })).id;
   await env.ok('item add', { deal_id: (await env.ok('deal add', { title: 'Seed order' })).id, product_id: seat, quantity: 2 });
+  await env.ok('automation add', { name: 'seed-auto', on: 'deal_stage', stage: 'proposal', task_title: 'Follow up on {{deal}}', task_due_days: 2 });
   const reader = env.openRaw();
   try {
     const model = emptyModel();

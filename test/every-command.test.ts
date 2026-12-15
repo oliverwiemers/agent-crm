@@ -145,6 +145,11 @@ const TABLE: Table = {
   'item list': (f) => ({ args: { deal_id: f.itemDeal } }),
   'item update': (f) => ({ args: { id: f.item, quantity: 3 } }),
   'item delete': (f) => ({ args: { id: f.item2 } }),
+  'automation add': () => ({ args: { name: 'auto', on: 'deal_added', add_tag: 'fresh' }, unique: 'name', per: { '"deal_stage"': { stage: 'proposal' } } }),
+  'automation get': () => ({ args: { name: 'kept-auto' } }),
+  'automation list': () => ({ args: {} }),
+  'automation update': () => ({ args: { name: 'kept-auto', add_tag: 'other', stage: null }, per: { '"deal_stage"': { stage: 'proposal' } } }),
+  'automation delete': () => ({ args: { name: 'gone-auto' } }),
   'email delete': (f) => ({ args: { id: f.draft2 } }),
   'stakeholder delete': (f) => ({ args: { id: f.stakeholder } }),
   'relation delete': (f) => ({ args: { id: f.relation } }),
@@ -201,6 +206,8 @@ test('every ordinary command (not sensitive, not a send), with every value of ev
   await env.ok('pipeline add', { name: 'empty', stages: ['a', 'won', 'lost'] });
   fixture.product = (await env.ok('product add', { name: 'Seat licence', sku: 'SEAT-FIX', price: 49 })).id;
   fixture.product2 = (await env.ok('product add', { name: 'Spare', price: 1 })).id;
+  await env.ok('automation add', { name: 'kept-auto', on: 'deal_added', add_tag: 'fresh' });
+  await env.ok('automation add', { name: 'gone-auto', on: 'person_added', task_title: 'Say hello to {{person}}' });
   fixture.itemDeal = (await env.ok('deal add', { title: 'With line items' })).id;
   fixture.item = (await env.ok('item add', { deal_id: fixture.itemDeal, product_id: fixture.product })).id;
   fixture.item2 = (await env.ok('item add', { deal_id: fixture.itemDeal, name: 'Setup', unit_price: 100 })).id;

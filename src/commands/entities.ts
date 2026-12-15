@@ -69,6 +69,7 @@ const TABLES: { table: string; prefix: string; group: string }[] = [
   { table: 'pipelines', prefix: 'pip', group: 'pipeline' },
   { table: 'products', prefix: 'prod', group: 'product' },
   { table: 'line_items', prefix: 'item', group: 'item' },
+  { table: 'automations', prefix: 'auto', group: 'automation' },
 ];
 
 const BOOLEAN_COLUMNS = new Set(['do_not_email', 'is_default', 'disabled', 'self_reported', 'external', 'external_text', 'active']);
