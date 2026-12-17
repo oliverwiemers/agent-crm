@@ -1,25 +1,28 @@
-import { randomInt } from 'node:crypto';
 import { readFileSync, realpathSync, statSync } from 'node:fs';
-import { createInterface } from 'node:readline/promises';
 import { fileURLToPath } from 'node:url';
-import { parseBatchLines } from './commands/batch.ts';
-import { buildRegistry } from './commands/index.ts';
+import { resolveRegistryForArgv } from './commands/lazy.ts';
 import { AcrmError, exitCodeFor } from './core/errors.ts';
-import { serveMcp, streamLines } from './mcp.ts';
-import { errorEnvelope, execute, refuse } from './core/pipeline.ts';
 import type { CommandDef, Registry } from './core/registry.ts';
-import { createRuntime } from './core/runtime.ts';
+import { LATEST_SCHEMA_VERSION } from './core/schema-meta.ts';
 import { COMMAND_WORD, nearest, unknownCommand } from './core/suggest.ts';
 import type { Envelope, Globals, Invocation, Runtime } from './core/types.ts';
 import type { Schema } from './core/validate.ts';
 import { cutText } from './core/validate.ts';
+import { VERSION } from './version.ts';
+
+function errorEnvelope(err: AcrmError, op?: string): Envelope {
+  const error: { code: typeof err.code; message: string; hint: string; details?: unknown } = { code: err.code, message: err.message, hint: err.hint };
+  if (err.details !== undefined) error.details = err.details;
+  return op === undefined ? { ok: false, error } : { ok: false, error, op };
+}
 
 /** `terminal` is present only when a person can answer: acrm's stdin and stderr are both a terminal. */
 export interface Io { stdout(s: string): void; stderr(s: string): void; readStdin(): Promise<string>; terminal?: { ask(question: string): Promise<string> } }
 
 const CODE_LETTERS = 'ABCDEFGHJKMNPQRSTUVWXYZ23456789';
 /** A code the person types back, eight letters and digits that cannot be mistaken for one another, such as K7QM-2XPA. */
-function confirmationCode(): string {
+async function confirmationCode(): Promise<string> {
+  const { randomInt } = await import('node:crypto');
   const pick = (): string => CODE_LETTERS[randomInt(CODE_LETTERS.length)]!;
   return `${Array.from({ length: 4 }, pick).join('')}-${Array.from({ length: 4 }, pick).join('')}`;
 }
@@ -28,7 +31,7 @@ function confirmationCode(): string {
 async function confirmAtTerminal(def: CommandDef, args: Record<string, unknown>, io: Io): Promise<Invocation['terminal']> {
   if (def.terminalConfirm === undefined) return undefined;
   if (io.terminal === undefined) return 'absent';
-  const code = confirmationCode();
+  const code = await confirmationCode();
   let answer = '';
   try { answer = await io.terminal.ask(`${def.terminalConfirm(args)}\nType ${code} to go on, or press Enter to stop: `); } catch { /* no answer is a no */ }
   return answer.trim().toUpperCase() === code ? 'confirmed' : 'declined';
@@ -247,6 +250,7 @@ interface Outcome { envelope: Envelope; pretty: boolean }
 /** A command line that never reached a command. It is logged through the pipeline's refusal path (names only), and the op id is reported. */
 async function refuseLine(rt: Runtime, registry: Registry, argv: string[], err: AcrmError): Promise<Outcome> {
   const loose = looseParse(argv);
+  const { refuse } = await import('./core/pipeline.ts');
   return { envelope: await refuse(rt, registry, { command: loose.command, args: loose.args, globals: loose.globals, interface: 'cli' }, err), pretty: loose.globals.pretty === true };
 }
 
@@ -268,6 +272,7 @@ async function batchEntries(args: Record<string, unknown>, stdinJson: boolean, i
   }
   if (text.length > MAX_STDIN_CHARS) throw usage('the batch input is too large', `keep it under ${MAX_STDIN_CHARS} characters, or split it into several batches`);
   if (rest.run !== undefined) return { ...rest, csv: text };
+  const { parseBatchLines } = await import('./commands/batch.ts');
   return { ...rest, commands: parseBatchLines(text) };
 }
 
@@ -296,6 +301,7 @@ async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registr
     }
   }
   const terminal = await confirmAtTerminal(parsed.def, args, io);
+  const { execute } = await import('./core/pipeline.ts');
   const envelope = await execute(rt, registry, { command: parsed.def.name, args, globals: parsed.globals, interface: 'cli', ...(terminal !== undefined ? { terminal } : {}) });
   return { envelope, pretty: parsed.globals.pretty === true };
 }
@@ -304,7 +310,7 @@ async function runCommand(argv: string[], rt: Runtime, io: Io, registry: Registr
 export async function main(argv: string[], rt: Runtime, io: Io, registry?: Registry): Promise<number> {
   let outcome: Outcome;
   try {
-    outcome = await runCommand(argv, rt, io, registry ?? buildRegistry());
+    outcome = await runCommand(argv, rt, io, registry ?? await resolveRegistryForArgv(argv));
   } catch (e) {
     if (rt.env.ACRM_DEBUG === '1') { try { io.stderr(`${(e as Error)?.stack ?? String(e)}\n`); } catch { /* nothing more to do */ } }
     outcome = { envelope: errorEnvelope(new AcrmError('internal', 'unexpected failure', 're-run with ACRM_DEBUG=1 to see the stack, then report it')), pretty: false };
@@ -322,6 +328,7 @@ export async function main(argv: string[], rt: Runtime, io: Io, registry?: Regis
 
 /** One question on the terminal, written to stderr so that stdout keeps exactly one JSON answer. */
 async function askOnTerminal(question: string): Promise<string> {
+  const { createInterface } = await import('node:readline/promises');
   const rl = createInterface({ input: process.stdin, output: process.stderr });
   try { return await rl.question(question); } finally { rl.close(); }
 }
@@ -349,17 +356,23 @@ async function runMcp(argv: string[]): Promise<number> {
     return 2;
   }
   process.stdout.on('error', () => {});
+  const [{ serveMcp, streamLines }, { buildRegistry }, { createRuntime }] = await Promise.all([import('./mcp.ts'), import('./commands/index.ts'), import('./core/runtime.ts')]);
   await serveMcp(createRuntime(process.env), buildRegistry(), { lines: streamLines(process.stdin), write: (line) => { process.stdout.write(`${line}\n`); } });
   return 0;
 }
 
 if (isEntryPoint()) {
   const argv = process.argv.slice(2);
-  if (argv[0] === 'mcp') {
+  if (argv.length === 1 && argv[0] === 'version') {
+    process.stdout.on('error', () => {});
+    try { process.stdout.write(`${JSON.stringify({ ok: true, data: { version: VERSION, node: process.version, schema_version: LATEST_SCHEMA_VERSION } })}\n`); } catch { /* closed pipe */ }
+    process.exitCode = 0;
+  } else if (argv[0] === 'mcp') {
     process.exitCode = await runMcp(argv.slice(1));
   } else {
     // A reader that went away (`acrm ... | head`) is not a failure of the command: the write is dropped and the exit code stays the command's own.
     process.stdout.on('error', () => {});
+    const { createRuntime } = await import('./core/runtime.ts');
     const io: Io = {
       stdout: (s) => { process.stdout.write(s); }, stderr: (s) => { process.stderr.write(s); }, readStdin: readProcessStdin,
       ...(process.stdin.isTTY && process.stderr.isTTY ? { terminal: { ask: askOnTerminal } } : {}),

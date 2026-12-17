@@ -41,7 +41,23 @@ function isType(v: unknown, t: string): boolean {
   }
 }
 
+const patternCache = new Map<string, RegExp>();
+function cachedPattern(pattern: string): RegExp {
+  let re = patternCache.get(pattern);
+  if (re === undefined) {
+    re = new RegExp(pattern);
+    if (patternCache.size < 256) patternCache.set(pattern, re);
+  }
+  return re;
+}
+
+function cloneDefault(v: unknown): unknown {
+  return v === null || typeof v !== 'object' ? v : structuredClone(v);
+}
+
 function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== 'object' || typeof b !== 'object' || a === null || b === null) return false;
   return JSON.stringify(a) === JSON.stringify(b);
 }
 
@@ -51,14 +67,19 @@ function join(path: string, key: string | number): string {
 
 /** Plain assignment would turn a `__proto__` key into a prototype change; this always makes an own property. */
 function put(target: Record<string, unknown>, key: string, value: unknown): void {
-  Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+  if (key === '__proto__') Object.defineProperty(target, key, { value, enumerable: true, writable: true, configurable: true });
+  else target[key] = value;
 }
 
 function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): unknown {
   if (schema.type !== undefined) {
-    const types = Array.isArray(schema.type) ? schema.type : [schema.type];
-    if (!types.some((t) => isType(value, t))) {
-      errors.push({ path, message: `expected ${types.join(' or ')}, got ${typeOf(value)}` });
+    if (typeof schema.type === 'string') {
+      if (!isType(value, schema.type)) {
+        errors.push({ path, message: `expected ${schema.type}, got ${typeOf(value)}` });
+        return value;
+      }
+    } else if (!schema.type.some((t) => isType(value, t))) {
+      errors.push({ path, message: `expected ${schema.type.join(' or ')}, got ${typeOf(value)}` });
       return value;
     }
   }
@@ -68,7 +89,7 @@ function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): 
   if (typeof value === 'string') {
     if (schema.minLength !== undefined && value.length < schema.minLength) errors.push({ path, message: `must be at least ${schema.minLength} characters` });
     if (schema.maxLength !== undefined && value.length > schema.maxLength) errors.push({ path, message: `must be at most ${schema.maxLength} characters` });
-    if (schema.pattern !== undefined && !new RegExp(schema.pattern).test(value)) errors.push({ path, message: `must match pattern ${schema.pattern}` });
+    if (schema.pattern !== undefined && !cachedPattern(schema.pattern).test(value)) errors.push({ path, message: `must match pattern ${schema.pattern}` });
     if (schema.format !== undefined && !matchesFormat(schema.format, value)) errors.push({ path, message: `must be a valid ${schema.format}` });
   }
   if (typeof value === 'number') {
@@ -81,23 +102,31 @@ function walk(schema: Schema, value: unknown, path: string, errors: Failure[]): 
   }
   if (Array.isArray(value) && schema.items) {
     const items = schema.items;
-    return value.map((v, i) => walk(items, v, join(path, i), errors));
+    const out = new Array<unknown>(value.length);
+    for (let i = 0; i < value.length; i++) out[i] = walk(items, value[i], join(path, i), errors);
+    return out;
   }
   if (isType(value, 'object') && (schema.properties || schema.required || schema.additionalProperties === false)) {
     const input = value as Record<string, unknown>;
-    const props = schema.properties ?? {};
+    const props = schema.properties;
     const out: Record<string, unknown> = {};
-    for (const [key, v] of Object.entries(input)) {
-      const sub = Object.hasOwn(props, key) ? props[key] : undefined;
-      if (sub) put(out, key, walk(sub, v, join(path, key), errors));
+    for (const key of Object.keys(input)) {
+      const sub = props !== undefined && Object.hasOwn(props, key) ? props[key] : undefined;
+      if (sub) put(out, key, walk(sub, input[key], join(path, key), errors));
       else if (schema.additionalProperties === false) errors.push({ path: join(path, key), message: 'is not an allowed property' });
-      else put(out, key, v);
+      else put(out, key, input[key]);
     }
-    for (const [key, sub] of Object.entries(props)) {
-      if (!Object.hasOwn(input, key) && sub.default !== undefined) out[key] = structuredClone(sub.default);
+    if (props !== undefined) {
+      for (const key of Object.keys(props)) {
+        const sub = props[key]!;
+        if (!Object.hasOwn(input, key) && sub.default !== undefined) put(out, key, cloneDefault(sub.default));
+      }
     }
-    for (const key of schema.required ?? []) {
-      if (!Object.hasOwn(out, key)) errors.push({ path: join(path, key), message: 'is required' });
+    if (schema.required !== undefined) {
+      for (let i = 0; i < schema.required.length; i++) {
+        const key = schema.required[i]!;
+        if (!Object.hasOwn(out, key)) errors.push({ path: join(path, key), message: 'is required' });
+      }
     }
     return out;
   }
@@ -119,11 +148,49 @@ export function cutText(text: string, max: number): string {
   return text.slice(0, splitsPair ? max - 1 : max);
 }
 
+/** Fast check without building path strings; returns true when any depth or surrogate problem exists. */
+function hasInputProblem(root: unknown): boolean {
+  if (typeof root === 'string') return !isWellFormed(root);
+  if (typeof root !== 'object' || root === null) return false;
+  const vals: unknown[] = [root];
+  const depths: number[] = [0];
+  while (vals.length > 0) {
+    const v = vals.pop();
+    const depth = depths.pop()!;
+    if (typeof v === 'string') {
+      if (!isWellFormed(v)) return true;
+      continue;
+    }
+    if (typeof v !== 'object' || v === null) continue;
+    const nextDepth = depth + 1;
+    if (nextDepth > MAX_DEPTH) return true;
+    if (Array.isArray(v)) {
+      for (let i = v.length - 1; i >= 0; i--) {
+        const item = v[i];
+        if (typeof item === 'string') { if (!isWellFormed(item)) return true; }
+        else if (typeof item === 'object' && item !== null) { vals.push(item); depths.push(nextDepth); }
+      }
+      continue;
+    }
+    const obj = v as Record<string, unknown>;
+    const keys = Object.keys(obj);
+    for (let i = keys.length - 1; i >= 0; i--) {
+      const key = keys[i]!;
+      if (!isWellFormed(key)) return true;
+      const child = obj[key];
+      if (typeof child === 'string') { if (!isWellFormed(child)) return true; }
+      else if (typeof child === 'object' && child !== null) { vals.push(child); depths.push(nextDepth); }
+    }
+  }
+  return false;
+}
+
 /**
  * What no argument may be, whatever its schema: nested deeper than MAX_DEPTH, or holding a string (a value or a property name) that is not
  * well-formed Unicode, which SQLite would store changed. Walks with its own stack, so any depth is checked without recursion.
  */
 export function inputProblem(value: unknown): Failure | null {
+  if (!hasInputProblem(value)) return null;
   const stack: { v: unknown; depth: number; path: string }[] = [{ v: value, depth: 0, path: '' }];
   while (stack.length > 0) {
     const { v, depth, path } = stack.pop()!;
@@ -160,7 +227,7 @@ export function validate(schema: Schema, value: unknown, opts: { checkInput?: bo
     if (problem) return { ok: false, errors: [problem] };
   }
   const errors: Failure[] = [];
-  const result = walk(schema, value === undefined && schema.default !== undefined ? structuredClone(schema.default) : value, '', errors);
+  const result = walk(schema, value === undefined && schema.default !== undefined ? cloneDefault(schema.default) : value, '', errors);
   return errors.length ? { ok: false, errors } : { ok: true, value: result };
 }
 

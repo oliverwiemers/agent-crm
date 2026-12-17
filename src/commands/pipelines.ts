@@ -6,6 +6,7 @@ import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { line } from '../core/hint.ts';
 import { cutText } from '../core/validate.ts';
+import { stmt } from '../core/stmt.ts';
 import { deleteRow, insertRow, updateRow } from './entities.ts';
 import { getPolicy, soundness, STAGE } from './policy.ts';
 
@@ -20,20 +21,20 @@ const PROBABILITIES = { type: 'object', description: 'open stage names to a numb
 /** A pipeline named by a deal: the default one is no row (null). */
 export function pipelineByName(db: DatabaseSync, name: string): { id: string | null } {
   if (name === DEFAULT_PIPELINE) return { id: null };
-  const row = db.prepare('SELECT id FROM pipelines WHERE name = ?').get(name) as { id: string } | undefined;
+  const row = stmt(db, 'SELECT id FROM pipelines WHERE name = ?').get(name) as { id: string } | undefined;
   if (row === undefined) throw new AcrmError('not_found', `no pipeline named "${cutText(name, 40)}"`, 'run `acrm pipeline list` to see the pipelines; "default" is the one every deal is on unless it names another');
   return { id: row.id };
 }
 
 export function pipelineName(db: DatabaseSync, id: unknown): string {
   if (typeof id !== 'string') return DEFAULT_PIPELINE;
-  return (db.prepare('SELECT name FROM pipelines WHERE id = ?').get(id) as { name: string } | undefined)?.name ?? DEFAULT_PIPELINE;
+  return (stmt(db, 'SELECT name FROM pipelines WHERE id = ?').get(id) as { name: string } | undefined)?.name ?? DEFAULT_PIPELINE;
 }
 
 /** The stages and win probabilities of a pipeline (null: the default one, from the policies). */
 export function pipelineOf(db: DatabaseSync, id: string | null): { name: string; stages: string[]; probabilities: Record<string, number> } {
   if (id === null) return { name: DEFAULT_PIPELINE, stages: getPolicy<string[]>(db, 'deals.stages'), probabilities: getPolicy<Record<string, number>>(db, 'deals.win_probability') };
-  const row = db.prepare('SELECT name, stages, win_probability FROM pipelines WHERE id = ?').get(id) as { name: string; stages: string; win_probability: string };
+  const row = stmt(db, 'SELECT name, stages, win_probability FROM pipelines WHERE id = ?').get(id) as { name: string; stages: string; win_probability: string };
   return { name: row.name, stages: JSON.parse(row.stages) as string[], probabilities: JSON.parse(row.win_probability) as Record<string, number> };
 }
 

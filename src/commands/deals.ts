@@ -2,7 +2,8 @@ import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { getPolicy } from './policy.ts';
-import { pipelineByName, pipelineName, pipelineOf, stagesHint } from './pipelines.ts';
+import { DEFAULT_PIPELINE, pipelineByName, pipelineName, pipelineOf, stagesHint } from './pipelines.ts';
+import { stmt } from '../core/stmt.ts';
 import { checkDealAgainstItems } from './products.ts';
 import { runAutomations } from './automations.ts';
 import { crudCommands, EXTERNAL_FIELD, updateEntity } from './entities.ts';
@@ -20,12 +21,30 @@ function checkStage(pipeline: { name: string; stages: string[] }, stage: unknown
 }
 
 /** A deal as an agent sees it: `pipeline` (its name, "default" for none) in place of `pipeline_id`. */
-function showDeal(db: DatabaseSync, row: Record<string, unknown>): Record<string, unknown> {
+function showDeal(db: DatabaseSync, row: Record<string, unknown>, pipelineNames?: Map<string, string>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(row)) {
-    if (key === 'pipeline_id') out.pipeline = pipelineName(db, value);
-    else out[key] = value;
+  for (const key in row) {
+    const value = row[key];
+    if (key !== 'pipeline_id') { out[key] = value; continue; }
+    if (typeof value !== 'string') out.pipeline = DEFAULT_PIPELINE;
+    else if (pipelineNames !== undefined) out.pipeline = pipelineNames.get(value) ?? DEFAULT_PIPELINE;
+    else out.pipeline = pipelineName(db, value);
   }
+  return out;
+}
+
+function showDeals(db: DatabaseSync, rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  if (rows.length === 0) return [];
+  let hasPipeline = false;
+  for (let i = 0; i < rows.length; i++) {
+    if (typeof rows[i]!.pipeline_id === 'string') { hasPipeline = true; break; }
+  }
+  const names = new Map<string, string>();
+  if (hasPipeline) {
+    for (const p of stmt(db, 'SELECT id, name FROM pipelines').all() as { id: string; name: string }[]) names.set(p.id, p.name);
+  }
+  const out = new Array<Record<string, unknown>>(rows.length);
+  for (let i = 0; i < rows.length; i++) out[i] = showDeal(db, rows[i]!, names);
   return out;
 }
 
@@ -67,10 +86,13 @@ export const dealSpec: EntitySpec = {
     return out;
   },
   show: showDeal,
+  showMany: showDeals,
   /** A new deal, or one that enters a stage (or another pipeline), sets off the automations for it, in the same operation. */
   afterWrite(ctx, row, existing) {
-    if (existing === undefined) runAutomations(ctx, 'deal_added', 'deals', row);
-    if (existing === undefined || row.stage !== existing.stage || row.pipeline_id !== existing.pipeline_id) runAutomations(ctx, 'deal_stage', 'deals', row);
+    let changed = false;
+    if (existing === undefined) changed = runAutomations(ctx, 'deal_added', 'deals', row) || changed;
+    if (existing === undefined || row.stage !== existing.stage || row.pipeline_id !== existing.pipeline_id) changed = runAutomations(ctx, 'deal_stage', 'deals', row) || changed;
+    return changed;
   },
   extraFilters: {
     open: {

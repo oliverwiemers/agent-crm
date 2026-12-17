@@ -2,6 +2,7 @@ import type { SQLInputValue } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import { DAY_MS, UTC_POINT_FORMS, UTC_POINT_MAX_CHARS, utcPoint } from '../core/clock.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
+import { stmt } from '../core/stmt.ts';
 import { cutText } from '../core/validate.ts';
 import { KINDS } from './activities.ts';
 import { DEFAULT_PIPELINE, pipelineByName, pipelineOf } from './pipelines.ts';
@@ -19,7 +20,7 @@ type Period = (typeof PERIODS)[number];
 const DEFAULT_PERIODS: Record<Period, number> = { month: 12, quarter: 4, year: 3 };
 const MONTHS: Record<Period, number> = { month: 1, quarter: 3, year: 12 };
 
-const rowsOf = (ctx: HandlerCtx, sql: string, ...params: SQLInputValue[]): Row[] => ctx.db.prepare(sql).all(...params).map((r) => ({ ...r }));
+const rowsOf = (ctx: HandlerCtx, sql: string, ...params: SQLInputValue[]): Row[] => stmt(ctx.db, sql).all(...params).map((r) => ({ ...r }));
 /** A sum of amounts without float noise (0.1 + 0.2 is 0.3); four places keep every currency's minor units. */
 const money = (n: number): number => Math.round(n * 10000) / 10000;
 const ratio = (part: number, whole: number): number | null => (whole === 0 ? null : Math.round((part / whole) * 1000) / 1000);
@@ -81,8 +82,11 @@ function pipeline(ctx: HandlerCtx, name: string): Row {
   }
 
   const today = ctx.now.slice(0, 10);
-  const pastTotal = (ctx.db.prepare(`SELECT COUNT(*) AS n ${open} AND expected_close < ?`).get(pid, today) as { n: number }).n;
-  const past = rowsOf(ctx, `SELECT id, title, stage, amount, currency, expected_close, company_id, person_id ${open} AND expected_close < ? ORDER BY expected_close, id LIMIT ?`, pid, today, PAST_CLOSE_CAP);
+  const pastFetched = rowsOf(ctx, `SELECT id, title, stage, amount, currency, expected_close, company_id, person_id ${open} AND expected_close < ? ORDER BY expected_close, id LIMIT ?`, pid, today, PAST_CLOSE_CAP + 1);
+  const past = pastFetched.length > PAST_CLOSE_CAP ? pastFetched.slice(0, PAST_CLOSE_CAP) : pastFetched;
+  const pastTotal = pastFetched.length > PAST_CLOSE_CAP
+    ? (stmt(ctx.db, `SELECT COUNT(*) AS n ${open} AND expected_close < ?`).get(pid, today) as { n: number }).n
+    : past.length;
 
   return {
     as_of: ctx.now, pipeline: name,
@@ -163,13 +167,21 @@ function activity(ctx: HandlerCtx, args: { since?: string; until?: string; by?: 
     activities += r.n;
   }
   const sorted = [...groups.values()].sort((a, b) => b.total - a.total || byText(a.key, b.key));
-  const name = (table: string, id: unknown): Row | null => {
-    if (typeof id !== 'string') return null;
-    const row = ctx.db.prepare(`SELECT name FROM ${table} WHERE id = ?`).get(id) as { name: string } | undefined;
-    return { id, name: row?.name ?? null };
-  };
-  const items = sorted.slice(0, limit).map((g) => {
-    const head = by === 'person' ? { person: name('people', g.key) } : by === 'company' ? { company: name('companies', g.key) } : { [by]: g.key };
+  const page = sorted.slice(0, limit);
+  const namesById = new Map<string, string>();
+  if (by === 'person' || by === 'company') {
+    const ids = page.map((g) => g.key).filter((k): k is string => typeof k === 'string');
+    if (ids.length > 0) {
+      const table = by === 'person' ? 'people' : 'companies';
+      const placeholders = ids.map(() => '?').join(', ');
+      for (const r of ctx.db.prepare(`SELECT id, name FROM ${table} WHERE id IN (${placeholders})`).all(...ids) as { id: string; name: string }[]) {
+        namesById.set(r.id, r.name);
+      }
+    }
+  }
+  const name = (id: unknown): Row | null => (typeof id !== 'string' ? null : { id, name: namesById.get(id) ?? null });
+  const items = page.map((g) => {
+    const head = by === 'person' ? { person: name(g.key) } : by === 'company' ? { company: name(g.key) } : { [by]: g.key };
     return by === 'kind' ? { ...head, total: g.total } : { ...head, total: g.total, by_kind: g.by_kind };
   });
   return { since, until, by, activities, items, total: sorted.length, truncated: sorted.length > items.length };

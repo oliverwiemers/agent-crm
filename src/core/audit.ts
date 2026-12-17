@@ -1,6 +1,8 @@
+import { createHash } from 'node:crypto';
 import type { DatabaseSync } from 'node:sqlite';
-import { canonicalJson, sha256Hex } from './json.ts';
-import { wellFormed } from './validate.ts';
+import { canonicalJson } from './json.ts';
+import { stmt } from './stmt.ts';
+import { isWellFormed, wellFormed } from './validate.ts';
 
 export interface OpInput {
   id: string; ts: string; agentId: string | null; agentName: string | null; session: string | null;
@@ -17,8 +19,23 @@ export interface OpRow {
 }
 
 /** Text as SQLite will store it: a lone surrogate becomes U+FFFD there, so the hash must be taken over the same text. */
-const text = <T extends string | null>(value: T): T => (value === null ? value : wellFormed(value) as T);
-const storeJson = (value: unknown): string | null => (value === null || value === undefined ? null : wellFormed(canonicalJson(value)));
+const text = <T extends string | null>(value: T): T => (value === null || isWellFormed(value) ? value : wellFormed(value) as T);
+const storeJson = (value: unknown): string | null => {
+  if (value === null || value === undefined) return null;
+  const s = canonicalJson(value);
+  return isWellFormed(s) ? s : wellFormed(s);
+};
+
+function canonVal(v: unknown, field: string): string {
+  if (v === null) return 'null';
+  if (typeof v === 'string') return JSON.stringify(v);
+  if (typeof v === 'number') {
+    if (!Number.isFinite(v)) throw new TypeError(`canonicalJson: non-finite number at ${field}`);
+    return String(v);
+  }
+  if (typeof v === 'boolean') return v ? 'true' : 'false';
+  return canonicalJson(v);
+}
 
 /**
  * The hash commits to the stored values exactly, not to a reading of them: every column as stored (JSON columns as their text,
@@ -26,19 +43,47 @@ const storeJson = (value: unknown): string | null => (value === null || value ==
  * all change the hash.
  */
 export function chainHash(prevHash: string | null, op: OpRow, changes: ChangeRow[]): string {
-  const body = canonicalJson({
-    seq: op.seq, id: op.id, ts: op.ts, agent_id: op.agent_id, agent_name: op.agent_name, session: op.session,
-    interface: op.interface, command: op.command, args: op.args, reason: op.reason, attest_human: op.attest_human,
-    ok: op.ok, error_code: op.error_code, result_summary: op.result_summary, parent_op: op.parent_op,
-    evidence: op.evidence, schema_version: op.schema_version, change_count: op.change_count,
-    changes: changes.map((c) => ({ id: c.id, tbl: c.tbl, row_id: c.row_id, kind: c.kind, before: c.before, after: c.after })),
-  });
-  return sha256Hex((prevHash ?? '') + '\n' + body);
+  const h = createHash('sha256');
+  h.update((prevHash ?? '') + '\n{"agent_id":' + canonVal(op.agent_id, '$.agent_id')
+    + ',"agent_name":' + canonVal(op.agent_name, '$.agent_name')
+    + ',"args":' + canonVal(op.args, '$.args')
+    + ',"attest_human":' + canonVal(op.attest_human, '$.attest_human')
+    + ',"change_count":' + canonVal(op.change_count, '$.change_count')
+    + ',"changes":[');
+  for (let i = 0; i < changes.length; i++) {
+    const c = changes[i]!;
+    h.update((i > 0 ? ',{"after":' : '{"after":') + canonVal(c.after, '$.changes.after')
+      + ',"before":' + canonVal(c.before, '$.changes.before')
+      + ',"id":' + canonVal(c.id, '$.changes.id')
+      + ',"kind":' + canonVal(c.kind, '$.changes.kind')
+      + ',"row_id":' + canonVal(c.row_id, '$.changes.row_id')
+      + ',"tbl":' + canonVal(c.tbl, '$.changes.tbl') + '}');
+  }
+  h.update('],"command":' + canonVal(op.command, '$.command')
+    + ',"error_code":' + canonVal(op.error_code, '$.error_code')
+    + ',"evidence":' + canonVal(op.evidence, '$.evidence')
+    + ',"id":' + canonVal(op.id, '$.id')
+    + ',"interface":' + canonVal(op.interface, '$.interface')
+    + ',"ok":' + canonVal(op.ok, '$.ok')
+    + ',"parent_op":' + canonVal(op.parent_op, '$.parent_op')
+    + ',"reason":' + canonVal(op.reason, '$.reason')
+    + ',"result_summary":' + canonVal(op.result_summary, '$.result_summary')
+    + ',"schema_version":' + canonVal(op.schema_version, '$.schema_version')
+    + ',"seq":' + canonVal(op.seq, '$.seq')
+    + ',"session":' + canonVal(op.session, '$.session')
+    + ',"ts":' + canonVal(op.ts, '$.ts') + '}');
+  return h.digest('hex');
 }
 
-const changesOf = (db: DatabaseSync, opId: string): ChangeRow[] =>
-  (db.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[])
-    .map((c) => ({ ...c, tbl: text(c.tbl), row_id: text(c.row_id), kind: text(c.kind), before: text(c.before), after: text(c.after) }));
+const changesOf = (db: DatabaseSync, opId: string): ChangeRow[] => {
+  const rows = stmt(db, 'SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id').all(opId) as unknown as ChangeRow[];
+  const out = new Array<ChangeRow>(rows.length);
+  for (let i = 0; i < rows.length; i++) {
+    const c = rows[i]!;
+    out[i] = { id: c.id, tbl: text(c.tbl), row_id: text(c.row_id), kind: text(c.kind), before: text(c.before), after: text(c.after) };
+  }
+  return out;
+};
 
 /**
  * Writes the audit_op row for the changes captured under op.id. The caller holds BEGIN IMMEDIATE. Every text value is made
@@ -46,7 +91,7 @@ const changesOf = (db: DatabaseSync, opId: string): ChangeRow[] =>
  * (The changes are read back from SQLite, which wrote them, so they are already as stored.)
  */
 export function appendOp(db: DatabaseSync, op: OpInput): { seq: number; hash: string; changeCount: number } {
-  const last = db.prepare('SELECT seq, hash FROM audit_op ORDER BY seq DESC LIMIT 1').get() as { seq: number; hash: string } | undefined;
+  const last = stmt(db, 'SELECT seq, hash FROM audit_op ORDER BY seq DESC LIMIT 1').get() as { seq: number; hash: string } | undefined;
   const changes = changesOf(db, op.id);
   const row: OpRow = {
     seq: (last?.seq ?? 0) + 1, id: text(op.id), ts: text(op.ts), agent_id: text(op.agentId), agent_name: text(op.agentName), session: text(op.session),
@@ -56,7 +101,7 @@ export function appendOp(db: DatabaseSync, op: OpInput): { seq: number; hash: st
     prev_hash: last?.hash ?? null, hash: '',
   };
   row.hash = chainHash(row.prev_hash, row, changes);
-  db.prepare(`INSERT INTO audit_op(seq, id, ts, agent_id, agent_name, session, interface, command, args, reason, attest_human, ok, error_code,
+  stmt(db, `INSERT INTO audit_op(seq, id, ts, agent_id, agent_name, session, interface, command, args, reason, attest_human, ok, error_code,
       result_summary, parent_op, evidence, schema_version, change_count, prev_hash, hash)
     VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`).run(
     row.seq, row.id, row.ts, row.agent_id, row.agent_name, row.session, row.interface, row.command, row.args, row.reason,
@@ -72,14 +117,17 @@ export interface VerifyReport {
 }
 
 type Raw = Record<string, unknown>;
+const MIN_SAFE_BIGINT = BigInt(Number.MIN_SAFE_INTEGER);
+const MAX_SAFE_BIGINT = BigInt(Number.MAX_SAFE_INTEGER);
 
 /** A row read with big integers: safe integers become numbers (so hashes stay as they were), the rest are reported by column name. */
 function narrow(row: Raw): { row: Raw; unsafe: string[] } {
   const out: Raw = {};
   const unsafe: string[] = [];
-  for (const [k, v] of Object.entries(row)) {
+  for (const k in row) {
+    const v = row[k];
     if (typeof v === 'bigint') {
-      if (v >= BigInt(Number.MIN_SAFE_INTEGER) && v <= BigInt(Number.MAX_SAFE_INTEGER)) out[k] = Number(v);
+      if (v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT) out[k] = Number(v);
       else { out[k] = v; unsafe.push(`${k} = ${v}`); }
     } else out[k] = v;
   }
@@ -94,19 +142,58 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
   let ops = 0;
   const erasures = redactionsOf(db);
   let redactedOps = 0;
+
+  // Load all audit_change rows in one ordered pass instead of N+1 queries per op.
+  const allChangesStmt = db.prepare('SELECT op_id, id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change ORDER BY id');
+  allChangesStmt.setReadBigInts(true);
+  const changesByOp = new Map<unknown, { rows: ChangeRow[]; unsafe: string[]; rawIds: unknown[] }>();
+  const allChanges = allChangesStmt.all() as unknown as Raw[];
+  let totalChanges = allChanges.length;
+  for (let i = 0; i < allChanges.length; i++) {
+    const raw = allChanges[i]!;
+    const rawOpId = raw.op_id;
+    const rawId = raw.id;
+    const unsafe: string[] = [];
+    const narrowVal = (k: string, v: unknown): unknown => {
+      if (typeof v === 'bigint') {
+        if (v >= MIN_SAFE_BIGINT && v <= MAX_SAFE_BIGINT) return Number(v);
+        unsafe.push(`${k} = ${v}`);
+      }
+      return v;
+    };
+    const change: ChangeRow = {
+      id: narrowVal('id', rawId) as number,
+      tbl: narrowVal('tbl', raw.tbl) as string,
+      row_id: narrowVal('row_id', raw.row_id) as string,
+      kind: narrowVal('kind', raw.kind) as string,
+      before: narrowVal('before', raw.before) as string | null,
+      after: narrowVal('after', raw.after) as string | null,
+    };
+    let bucket = changesByOp.get(rawOpId);
+    if (bucket === undefined) {
+      bucket = { rows: [], unsafe: [], rawIds: [] };
+      changesByOp.set(rawOpId, bucket);
+    }
+    bucket.rows.push(change);
+    bucket.rawIds.push(rawId);
+    if (unsafe.length > 0) bucket.unsafe.push(`change ${unsafe.join(', ')}`);
+  }
+
+  const seenOpIds = new Set<unknown>();
   const opsStmt = db.prepare('SELECT * FROM audit_op ORDER BY seq');
   opsStmt.setReadBigInts(true);
-  const changesStmt = db.prepare('SELECT id, tbl, row_id, kind, "before" AS before, "after" AS after FROM audit_change WHERE op_id = ? ORDER BY id');
-  changesStmt.setReadBigInts(true);
-  for (const raw of opsStmt.iterate() as Iterable<unknown> as Iterable<Raw>) {
+  const allOps = opsStmt.all() as unknown as Raw[];
+  for (let i = 0; i < allOps.length; i++) {
+    const raw = allOps[i]!;
     ops++;
     const { row, unsafe } = narrow(raw);
     const op = row as unknown as OpRow;
+    seenOpIds.add(raw.id);
     const label = `audit_op seq=${String(raw.seq)}`;
     const seqIsSafe = typeof op.seq === 'number';
-    const changeRows = (changesStmt.all(op.id) as Raw[]).map(narrow);
-    const changes = changeRows.map((c) => c.row) as unknown as ChangeRow[];
-    for (const c of changeRows) if (c.unsafe.length > 0) unsafe.push(`change ${c.unsafe.join(', ')}`);
+    const bucket = changesByOp.get(raw.id);
+    const changes = bucket ? bucket.rows : [];
+    if (bucket && bucket.unsafe.length > 0) unsafe.push(...bucket.unsafe);
     if (unsafe.length > 0) {
       problems.push({ seq: seqIsSafe ? op.seq : null, kind: 'hash_mismatch', detail: `${label}: stored integer outside the safe range (${unsafe.join('; ')})` });
     }
@@ -147,9 +234,18 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
     }
     prevHash = op.hash;
   }
-  const orphanStmt = db.prepare('SELECT c.id AS id, c.op_id AS op_id FROM audit_change c LEFT JOIN audit_op o ON o.id = c.op_id WHERE o.id IS NULL ORDER BY c.id');
-  orphanStmt.setReadBigInts(true);
-  for (const o of orphanStmt.all() as { id: bigint; op_id: string }[]) problems.push({ seq: null, kind: 'orphan_change', detail: `audit_change ${String(o.id)} belongs to unknown op ${o.op_id}` });
+
+  // Any change whose op_id never appeared in audit_op is an orphan (reported in id order).
+  const orphans: { id: unknown; op_id: unknown }[] = [];
+  for (const [opId, bucket] of changesByOp) {
+    if (seenOpIds.has(opId)) continue;
+    for (let i = 0; i < bucket.rawIds.length; i++) orphans.push({ id: bucket.rawIds[i], op_id: opId });
+  }
+  if (orphans.length > 1) {
+    orphans.sort((a, b) => (typeof a.id === 'bigint' && typeof b.id === 'bigint' ? (a.id < b.id ? -1 : a.id > b.id ? 1 : 0) : String(a.id) < String(b.id) ? -1 : 1));
+  }
+  for (const o of orphans) problems.push({ seq: null, kind: 'orphan_change', detail: `audit_change ${String(o.id)} belongs to unknown op ${String(o.op_id)}` });
+
   // Each erasure recorded, in its own hashed entry, how many log fields it blanked; the list must hold exactly that many.
   for (const [by, listed] of erasures.countBy) {
     const recorded = erasures.records.get(by) ?? null;
@@ -157,8 +253,7 @@ export function verifyChain(db: DatabaseSync): VerifyReport {
       problems.push({ seq: erasures.erasers.get(by)?.seq ?? null, kind: 'hash_mismatch', detail: `the erasure ${by} lists ${listed} blanked fields, and its own entry records ${recorded === null ? 'none' : recorded.redacted_changes + recorded.redacted_fields}` });
     }
   }
-  const changes = (db.prepare('SELECT count(*) AS n FROM audit_change').get() as { n: number }).n;
-  return { ok: problems.length === 0, ops, changes, head: prevHash, redacted_ops: redactedOps, problems };
+  return { ok: problems.length === 0, ops, changes: totalChanges, head: prevHash, redacted_ops: redactedOps, problems };
 }
 
 interface Redactions {

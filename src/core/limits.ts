@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
 import { line } from './hint.ts';
+import { stmt } from './stmt.ts';
 import { getPolicy } from '../commands/policy.ts';
 
 /** The two limits, as an agent's own setting and as policy keys (agents.<key>). */
@@ -39,9 +40,67 @@ export function effectiveLimits(db: DatabaseSync, own: Limits | null): Record<Li
  */
 export function recentChanges(db: DatabaseSync, agentId: string, now: string, opId: string | null): { changes: number; deletes: number } {
   const since = new Date(Date.parse(now) - HOUR_MS).toISOString();
-  const row = db.prepare(`SELECT COUNT(*) AS changes, COALESCE(SUM(kind = 'delete'), 0) AS deletes FROM audit_change
+  const row = stmt(db, `SELECT COUNT(*) AS changes, COALESCE(SUM(kind = 'delete'), 0) AS deletes FROM audit_change
     WHERE op_id IN (SELECT id FROM audit_op WHERE agent_id = ? AND ok = 1 AND change_count > 0 AND ts > ?) OR op_id = ?`).get(agentId, since, opId ?? '') as { changes: number; deletes: number };
   return { changes: row.changes, deletes: row.deletes };
+}
+
+/** Built-in commands that never DELETE rows from audited tables, so they never need audit_change scanned for deletes. */
+const NON_DELETING_COMMANDS: ReadonlySet<string> = new Set([
+  'person add', 'person update', 'person upsert',
+  'company add', 'company update', 'company upsert',
+  'deal add', 'deal update', 'deal move',
+  'activity add', 'activity update',
+  'task add', 'task update', 'task done',
+  'email draft', 'email update', 'email record', 'email received', 'email send', 'email resolve',
+  'template add', 'template update', 'template upsert',
+  'tier add', 'tier set',
+  'field add', 'field update',
+  'pipeline add', 'pipeline update',
+  'product add', 'product update', 'product upsert',
+  'item add', 'item update',
+  'automation add', 'automation update',
+  'stakeholder add', 'stakeholder update',
+  'relation add', 'relation update',
+  'view save', 'suppression add',
+  'agent register', 'agent update', 'agent scope', 'agent limit', 'policy set',
+]);
+
+const deleteCountCache = new WeakMap<DatabaseSync, Map<string, number>>();
+const MAX_CACHED_OPS = 4096;
+
+function deletesByOps(db: DatabaseSync, ops: { id: string; command: string }[]): number {
+  if (ops.length === 0) return 0;
+  let map = deleteCountCache.get(db);
+  if (map === undefined) { map = new Map(); deleteCountCache.set(db, map); }
+  let total = 0;
+  const missing: string[] = [];
+  for (let i = 0; i < ops.length; i++) {
+    const op = ops[i]!;
+    if (NON_DELETING_COMMANDS.has(op.command)) continue;
+    const hit = map.get(op.id);
+    if (hit !== undefined) total += hit;
+    else missing.push(op.id);
+  }
+  if (missing.length > 0) {
+    // Query missing committed ops in chunks of 500; audit_change.kind for committed ops is append-only/immutable.
+    for (let i = 0; i < missing.length; i += 500) {
+      const chunk = missing.slice(i, i + 500);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const found = new Map<string, number>();
+      for (const r of db.prepare(`SELECT op_id, COUNT(*) AS n FROM audit_change WHERE op_id IN (${placeholders}) AND kind = 'delete' GROUP BY op_id`).all(...chunk) as { op_id: string; n: number }[]) {
+        found.set(r.op_id, r.n);
+      }
+      if (map.size + chunk.length > MAX_CACHED_OPS) map.clear();
+      for (let j = 0; j < chunk.length; j++) {
+        const id = chunk[j]!;
+        const n = found.get(id) ?? 0;
+        map.set(id, n);
+        total += n;
+      }
+    }
+  }
+  return total;
 }
 
 /**
@@ -50,10 +109,24 @@ export function recentChanges(db: DatabaseSync, agentId: string, now: string, op
  */
 export function checkLimits(db: DatabaseSync, agent: { id: string; name: string; limits: string | null }, now: string, opId: string): void {
   const limits = effectiveLimits(db, readLimits(agent.limits));
-  if (limits.changes_per_hour.limit === null && limits.deletes_per_hour.limit === null) return;
-  const done = recentChanges(db, agent.id, now, opId);
-  const own = db.prepare("SELECT COUNT(*) AS changes, COALESCE(SUM(kind = 'delete'), 0) AS deletes FROM audit_change WHERE op_id = ?").get(opId) as { changes: number; deletes: number };
-  for (const [key, used, mine, what] of [['deletes_per_hour', done.deletes, own.deletes, 'deleted'], ['changes_per_hour', done.changes, own.changes, 'changed']] as const) {
+  const changeLimit = limits.changes_per_hour.limit;
+  const deleteLimit = limits.deletes_per_hour.limit;
+  if (changeLimit === null && deleteLimit === null) return;
+
+  // Fast path: check total changes via audit_op's index and cache immutable delete counts per committed op.
+  const since = new Date(Date.parse(now) - HOUR_MS).toISOString();
+  const recentOps = stmt(db, 'SELECT id, command, change_count FROM audit_op WHERE agent_id = ? AND ok = 1 AND change_count > 0 AND ts > ?').all(agent.id, since) as { id: string; command: string; change_count: number }[];
+  let prevChanges = 0;
+  for (let i = 0; i < recentOps.length; i++) prevChanges += recentOps[i]!.change_count;
+  const own = stmt(db, "SELECT COUNT(*) AS changes, COALESCE(SUM(kind = 'delete'), 0) AS deletes FROM audit_change WHERE op_id = ?").get(opId) as { changes: number; deletes: number };
+  const totalChanges = prevChanges + own.changes;
+  if ((changeLimit === null || totalChanges <= changeLimit) && (deleteLimit === null || totalChanges <= deleteLimit)) return;
+
+  const totalDeletes = deleteLimit === null
+    ? 0
+    : own.deletes + deletesByOps(db, recentOps);
+  if ((deleteLimit === null || totalDeletes <= deleteLimit) && (changeLimit === null || totalChanges <= changeLimit)) return;
+  for (const [key, used, mine, what] of [['deletes_per_hour', totalDeletes, own.deletes, 'deleted'], ['changes_per_hour', totalChanges, own.changes, 'changed']] as const) {
     const { limit, source } = limits[key];
     if (limit === null || used <= limit) continue;
     const raise = source === 'agent'

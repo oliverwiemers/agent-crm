@@ -6,6 +6,7 @@ import { DAY_MS } from '../core/clock.ts';
 import { AcrmError } from '../core/errors.ts';
 import { line } from '../core/hint.ts';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
+import { stmt } from '../core/stmt.ts';
 import { cutText } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 import { deleteRow, getRow, insertRow, updateRow } from './entities.ts';
@@ -84,16 +85,17 @@ function fill(title: string, values: Record<string, unknown>): string {
 
 /**
  * Runs the enabled automations for one event on one record, inside the operation that caused it. A task or tag they add is an
- * ordinary insert or update (no automation runs on it), so an automation never sets off another.
+ * ordinary insert or update (no automation runs on it), so an automation never sets off another. Returns true if the record itself was updated.
  */
-export function runAutomations(ctx: HandlerCtx, event: Event, table: 'deals' | 'people', record: Row): void {
-  const rules = (ctx.db.prepare('SELECT * FROM automations WHERE enabled = 1 AND event = ? ORDER BY name').all(event) as Row[]).map((r) => ({ ...r }));
-  if (rules.length === 0) return;
+export function runAutomations(ctx: HandlerCtx, event: Event, table: 'deals' | 'people', record: Row): boolean {
+  const rules = stmt(ctx.db, 'SELECT * FROM automations WHERE enabled = 1 AND event = ? ORDER BY name').all(event) as Row[];
+  if (rules.length === 0) return false;
   const deal = table === 'deals' ? record : undefined;
   const personId = table === 'people' ? record.id : record.person_id;
   const person = typeof personId === 'string' ? getRow(ctx.db, 'people', personId) : undefined;
   const companyId = record.company_id ?? person?.company_id ?? null;
   const company = typeof companyId === 'string' ? getRow(ctx.db, 'companies', companyId) : undefined;
+  let updatedRecord = false;
   for (const rule of rules) {
     if (rule.stage !== null && rule.stage !== record.stage) continue;
     if (rule.pipeline !== null && pipelineName(ctx.db, record.pipeline_id) !== rule.pipeline) continue;
@@ -108,9 +110,13 @@ export function runAutomations(ctx: HandlerCtx, event: Event, table: 'deals' | '
     if (typeof rule.add_tag === 'string') {
       const now = getRow(ctx.db, table, String(record.id))!;
       const tags = JSON.parse(String(now.tags ?? '[]')) as string[];
-      if (!tags.includes(rule.add_tag)) updateRow(ctx, table, String(record.id), { tags: [...tags, rule.add_tag] });
+      if (!tags.includes(rule.add_tag)) {
+        updateRow(ctx, table, String(record.id), { tags: [...tags, rule.add_tag] }, now);
+        updatedRecord = true;
+      }
     }
   }
+  return updatedRecord;
 }
 
 const addCommand: CommandDef = {

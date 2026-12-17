@@ -155,7 +155,8 @@ function checkEntry(registry: Registry, actor: Actor, reason: string | undefined
     const refusal = scopeRefusal(actor.scope, def.name, entry.args);
     if (refusal !== null) throw scopeError(actor.name, def.name, refusal);
   }
-  const checked = validate(def.args, entry.args);
+  // The outer batch call already ran inputProblem() on the whole input, so entries need only schema validation.
+  const checked = validate(def.args, entry.args, { checkInput: false });
   if (!checked.ok) throw validationError(def, checked.errors);
   if (def.requiresReason && !reason) throw new AcrmError('reason_required', `"${def.name}" needs a reason`, 'add --reason "<why>" to the batch; it serves every entry');
   return { def, args: checked.value };

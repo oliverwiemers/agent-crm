@@ -1,18 +1,38 @@
 import type { DatabaseSync } from 'node:sqlite';
 import type { CommandDef, HandlerCtx } from '../core/registry.ts';
+import { stmt } from '../core/stmt.ts';
 import { crudCommands, EXTERNAL_FIELD, upsertCommand } from './entities.ts';
 import type { EntitySpec } from './entities.ts';
 import { TIER_NAME_PATTERN, tierByName } from './tiers.ts';
 import { runAutomations } from './automations.ts';
 
 /** A person row as an agent sees it: `tier` (the tier's name, or null) in place of `tier_id`. */
-export function presentPerson(db: DatabaseSync, row: Record<string, unknown>): Record<string, unknown> {
+export function presentPerson(db: DatabaseSync, row: Record<string, unknown>, tierNames?: Map<string, string>): Record<string, unknown> {
   const out: Record<string, unknown> = {};
-  for (const [key, value] of Object.entries(row)) {
+  for (const key in row) {
+    const value = row[key];
     if (key !== 'tier_id') { out[key] = value; continue; }
-    const tier = typeof value === 'string' ? db.prepare('SELECT name FROM tiers WHERE id = ?').get(value) as { name: string } | undefined : undefined;
+    if (typeof value !== 'string') { out.tier = null; continue; }
+    if (tierNames !== undefined) { out.tier = tierNames.get(value) ?? null; continue; }
+    const tier = stmt(db, 'SELECT name FROM tiers WHERE id = ?').get(value) as { name: string } | undefined;
     out.tier = tier?.name ?? null;
   }
+  return out;
+}
+
+/** Batch version of `presentPerson` that loads tier names once for the whole page. */
+export function presentPeople(db: DatabaseSync, rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  if (rows.length === 0) return [];
+  let hasTier = false;
+  for (let i = 0; i < rows.length; i++) {
+    if (typeof rows[i]!.tier_id === 'string') { hasTier = true; break; }
+  }
+  const tierNames = new Map<string, string>();
+  if (hasTier) {
+    for (const t of stmt(db, 'SELECT id, name FROM tiers').all() as { id: string; name: string }[]) tierNames.set(t.id, t.name);
+  }
+  const out = new Array<Record<string, unknown>>(rows.length);
+  for (let i = 0; i < rows.length; i++) out[i] = presentPerson(db, rows[i]!, tierNames);
   return out;
 }
 
@@ -32,11 +52,12 @@ export const personSpec: EntitySpec = {
     { name: 'do_not_email', type: 'boolean', filter: true, description: 'true also puts the email address on the suppression list; clearing it later does not lift that (only `suppression remove` does, which also clears this flag)' },
   ],
   show: presentPerson,
+  showMany: presentPeople,
   /** An email block is lifted only with the person's approval: a do_not_email person's address goes on the suppression list, where only `suppression remove` can take it off. */
   afterWrite(ctx, row, existing) {
     suppressIfBlocked(ctx, row, existing);
     // A new person sets off the person_added automations, in the same operation.
-    if (existing === undefined) runAutomations(ctx, 'person_added', 'people', row);
+    return existing === undefined ? runAutomations(ctx, 'person_added', 'people', row) : false;
   },
 };
 
@@ -44,8 +65,8 @@ function suppressIfBlocked(ctx: HandlerCtx, row: Record<string, unknown>, existi
   if (row.do_not_email !== true || typeof row.email !== 'string') return;
   // Only a write that newly sets the flag, or changes the address of a flagged person, is a new decision; an approved lift is not undone by an unrelated edit.
   if (existing !== undefined && existing.do_not_email === 1 && existing.email === row.email) return;
-  if (ctx.db.prepare('SELECT 1 FROM suppressions WHERE id = ?').get(row.email)) return;
-  ctx.db.prepare('INSERT INTO suppressions(id, reason, created_at, updated_at) VALUES (?, ?, ?, ?)').run(row.email, `do_not_email:${String(row.id)}`, ctx.now, ctx.now);
+  if (stmt(ctx.db, 'SELECT 1 FROM suppressions WHERE id = ?').get(row.email)) return;
+  stmt(ctx.db, 'INSERT INTO suppressions(id, reason, created_at, updated_at) VALUES (?, ?, ?, ?)').run(row.email, `do_not_email:${String(row.id)}`, ctx.now, ctx.now);
 }
 
 export const personCommands: CommandDef[] = [...crudCommands(personSpec), upsertCommand(personSpec, 'email')];

@@ -3,7 +3,7 @@ import { readdirSync, statSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import type { DatabaseSync } from 'node:sqlite';
 import { checkAnchorFile, checkAnchorPath } from '../core/anchor-file.ts';
-import { MIGRATIONS } from '../core/migrations.ts';
+import { LATEST_SCHEMA_VERSION } from '../core/schema-meta.ts';
 import { line } from '../core/hint.ts';
 import { launcherPath, pullCommand } from '../core/launcher.ts';
 import { triggerProblems } from '../core/triggers.ts';
@@ -53,7 +53,7 @@ export function backupsCheck(rt: Runtime): Check {
 
 /** The triggers are what write the audit log; any difference from what this version generates means writes are refused. */
 export function triggersCheck(rt: Runtime, raw: DatabaseSync, version: number): Check {
-  const newest = Math.max(...MIGRATIONS.map((m) => m.version));
+  const newest = LATEST_SCHEMA_VERSION;
   if (version < newest) return pass('triggers', 'error', 'not compared: the next command migrates the database and regenerates the triggers');
   const problems = triggerProblems(raw);
   if (problems.length === 0) return pass('triggers', 'error', `${(raw.prepare("SELECT count(*) AS n FROM sqlite_master WHERE type = 'trigger'").get() as { n: number }).n} triggers match this version`);

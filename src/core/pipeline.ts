@@ -5,6 +5,7 @@ import { appendOp } from './audit.ts';
 import type { OpInput } from './audit.ts';
 import { openDb } from './db.ts';
 import type { Db } from './db.ts';
+import { stmt } from './stmt.ts';
 import { triggerProblems } from './triggers.ts';
 import { collectEvidence } from './evidence.ts';
 import { AcrmError } from './errors.ts';
@@ -139,19 +140,25 @@ function finish(env: Envelope, fields: string[] | undefined): Envelope {
 
 interface AgentRow { id: string; name: string; kind: string; role: Role; email_send: SendMode | null; disabled: number; key_hash: string | null; scope: string | null; limits: string | null; external_text: number }
 
+/** Optional reusable DB session (used by the long-lived MCP server to avoid reopening SQLite on every tool call). */
+export interface DbSession {
+  acquire(create: boolean): Db;
+  release(db: Db, failed: boolean): void;
+}
+
 /**
  * A call that was refused before it reached a command (a command line that did not parse, an MCP call that did not fit its tool).
  * It is logged through the unknown-command path, so only the argument names are stored, and the envelope carries the op id. A name that is
  * a real command is logged as `usage: <name>`, so the log never shows a command that did not run.
  */
-export async function refuse(rt: Runtime, registry: Registry, inv: Invocation, err: AcrmError): Promise<Envelope> {
+export async function refuse(rt: Runtime, registry: Registry, inv: Invocation, err: AcrmError, session?: DbSession): Promise<Envelope> {
   const command = registry.get(inv.command) ? `usage: ${inv.command}` : inv.command;
   let op: string | undefined;
-  try { op = (await execute(rt, registry, { ...inv, command })).op; } catch { /* logging is best effort */ }
+  try { op = (await execute(rt, registry, { ...inv, command }, session)).op; } catch { /* logging is best effort */ }
   return errorEnvelope(err, op);
 }
 
-export async function execute(rt: Runtime, registry: Registry, inv: Invocation): Promise<Envelope> {
+export async function execute(rt: Runtime, registry: Registry, inv: Invocation, session?: DbSession): Promise<Envelope> {
   const { globals } = inv;
   const def = registry.get(inv.command);
   const evidence = collectEvidence(rt, inv.evidence);
@@ -159,10 +166,13 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     Object.fromEntries(Object.entries(args).filter(([name]) => !def?.secretArgs?.includes(name)));
   const claimedName = globals.as ?? rt.env.ACRM_AGENT ?? null;
   let db: Db | null = null;
+  let dbFailed = false;
   let actor: Actor | null = null;
   let identified = false;
   let limited: { id: string; name: string; limits: string | null } | null = null;
   let parentOp: string | null = null;
+
+  const acquireDb = (create: boolean): Db => (session ? session.acquire(create) : openDb(rt, { create }));
 
   const newOpId = (): string => rt.deps.ids.next('op');
   const opInput = (id: string, over: Partial<OpInput>): OpInput => ({
@@ -210,7 +220,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     // The same words on both front ends (I12).
     const where = 'the environment that runs acrm (for an MCP server, the "env" of its acrm entry, then restart it)';
     if (presented !== null) {
-      const owner = raw.prepare('SELECT * FROM agents WHERE key_hash = ?').get(keyHash(presented.key)) as AgentRow | undefined;
+      const owner = stmt(raw, 'SELECT * FROM agents WHERE key_hash = ?').get(keyHash(presented.key)) as AgentRow | undefined;
       if (!owner) {
         throw new AcrmError('permission_denied', `the key in ${presented.source} belongs to no agent`,
           `the key was replaced or revoked; ask the person, then an admin gives this agent a new key with \`${line('key issue', '<name> --out <new file>')}\` and you set ${KEY_FILE_ENV} to that file in ${where}`, { reason: 'unknown_key' });
@@ -227,7 +237,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
         ? 'set ACRM_AGENT to a registered agent name in the "env" of the acrm MCP server entry in the agent\'s MCP configuration, then restart the MCP server; `acrm agent list` shows registered names'
         : 'pass --as <name> after the command, or set ACRM_AGENT; `acrm agent list` shows registered names');
     }
-    const named = raw.prepare('SELECT * FROM agents WHERE name = ?').get(claimedName) as AgentRow | undefined;
+    const named = stmt(raw, 'SELECT * FROM agents WHERE name = ?').get(claimedName) as AgentRow | undefined;
     // The same words on both front ends (I12): setup runs only in a terminal, so the hint never points at a tool.
     if (!named) {
       throw new AcrmError('unknown_agent', `no agent named "${cut(claimedName)}"`,
@@ -266,7 +276,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
 
   try {
     if (!def) {
-      try { db = openDb(rt); } catch { db = null; }
+      try { db = acquireDb(false); } catch { db = null; }
       throw unknownCommand(registry, cut(inv.command));
     }
 
@@ -276,12 +286,12 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       return finish({ ok: true, data: await def.meta!({ rt, registry, globals: handlerGlobals }, checked.value) }, globals.fields);
     }
 
-    db = openDb(rt, { create: def.bootstrap === true });
+    db = acquireDb(def.bootstrap === true);
 
     // Setup, and a command a person confirms at a terminal, run as the system agent and claim no identity.
     const asSystem = def.bootstrap === true || def.terminalConfirm !== undefined;
     const row = asSystem
-      ? db.raw.prepare('SELECT * FROM agents WHERE id = ?').get('agt_system') as AgentRow | undefined
+      ? stmt(db.raw, 'SELECT * FROM agents WHERE id = ?').get('agt_system') as AgentRow | undefined
       : identify(db.raw);
     // Only bootstrap commands run as the system agent, and they claim no identity.
     if (!asSystem && row?.id === 'agt_system') throw new AcrmError('permission_denied', 'the system agent is internal and cannot be used as an identity', 'register your own agent with `acrm setup --agent-name <name>` and pass that name with --as');
@@ -328,7 +338,7 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     const conn = db;
     const asRead = def.kind === 'read' || def.readOnlyWhen?.(args) === true;
     const key = !asRead && (def.kind === 'write' || def.kind === 'staged') ? globals.idempotencyKey : undefined;
-    const argsHash = sha256Hex(canonicalJson(hashedArgs(args)));
+    const argsHash = key === undefined ? '' : sha256Hex(canonicalJson(hashedArgs(args)));
 
     /**
      * Runs inside the transaction that holds the write lock, so a concurrent same-key call cannot slip past it.
@@ -337,11 +347,11 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
      */
     const claimKey = (): Envelope | null => {
       if (key === undefined) return null;
-      const stored = conn.raw.prepare('SELECT agent_id, command, args_hash, envelope FROM idempotency WHERE key = ?').get(key) as
+      const stored = stmt(conn.raw, 'SELECT agent_id, command, args_hash, envelope FROM idempotency WHERE key = ?').get(key) as
         { agent_id: string; command: string; args_hash: string; envelope: string | null } | undefined;
       if (!stored) {
         if (def.kind === 'staged') {
-          conn.raw.prepare('INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, NULL, ?)')
+          stmt(conn.raw, 'INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, NULL, ?)')
             .run(key, actor!.id, inv.command, argsHash, rt.deps.clock.now());
         }
         return null;
@@ -360,10 +370,10 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     };
     const remember = (envelope: Envelope): void => {
       if (key === undefined) return;
-      if (def.kind === 'staged') conn.raw.prepare('UPDATE idempotency SET envelope = ? WHERE key = ? AND agent_id = ? AND args_hash = ? AND envelope IS NULL')
+      if (def.kind === 'staged') stmt(conn.raw, 'UPDATE idempotency SET envelope = ? WHERE key = ? AND agent_id = ? AND args_hash = ? AND envelope IS NULL')
         .run(JSON.stringify(envelope), key, actor!.id, argsHash);
       else {
-        conn.raw.prepare('INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, ?, ?)')
+        stmt(conn.raw, 'INSERT INTO idempotency(key, agent_id, command, args_hash, envelope, created_at) VALUES (?, ?, ?, ?, ?, ?)')
           .run(key, actor!.id, inv.command, argsHash, JSON.stringify(envelope), rt.deps.clock.now());
       }
     };
@@ -423,25 +433,26 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
       ? finish({ ok: true, data: outcome.data, op: secondId }, globals.fields)
       : errorEnvelope(outcome.error, secondId);
   } catch (e) {
+    if (!(e instanceof AcrmError)) dbFailed = true;
     return fail(e);
   } finally {
-    db?.close();
+    if (db) {
+      if (session) session.release(db, dbFailed);
+      else db.close();
+    }
   }
 
   function runRead(readDef: CommandDef, args: Record<string, unknown>): unknown {
     const conn = db!;
     // query_only makes "a read cannot write" mechanical, including for tables the audit triggers do not cover.
-    conn.raw.exec('PRAGMA query_only = ON');
+    conn.raw.exec('PRAGMA query_only = ON; BEGIN');
     try {
-      conn.raw.exec('BEGIN');
-      try {
-        const data = readDef.handler!(ctxFor(''), args);
-        conn.raw.exec('COMMIT');
-        return data;
-      } catch (e) {
-        if (conn.raw.isTransaction) conn.raw.exec('ROLLBACK');
-        throw e;
-      }
+      const data = readDef.handler!(ctxFor(''), args);
+      conn.raw.exec('COMMIT');
+      return data;
+    } catch (e) {
+      if (conn.raw.isTransaction) conn.raw.exec('ROLLBACK');
+      throw e;
     } finally {
       conn.raw.exec('PRAGMA query_only = OFF');
     }
@@ -454,10 +465,15 @@ export async function execute(rt: Runtime, registry: Registry, inv: Invocation):
     const now = rt.deps.clock.now();
     conn.exec('PRAGMA synchronous = NORMAL');
     try {
-      conn.prepare('INSERT INTO access_log(ts, agent_id, agent_name, session, interface, command, args, result_summary, evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
+      conn.exec('BEGIN IMMEDIATE');
+      stmt(conn, 'INSERT INTO access_log(ts, agent_id, agent_name, session, interface, command, args, result_summary, evidence) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)')
         .run(now, actor!.id, actor!.name, globals.session ?? null, inv.interface, inv.command,
           canonicalJson(loggableArgs(inv.args, def, true, false, registry)), canonicalJson(summarize(data)), canonicalJson(evidence));
-      conn.prepare('DELETE FROM access_log WHERE ts < ?').run(new Date(Date.parse(now) - days * DAY_MS).toISOString());
+      stmt(conn, 'DELETE FROM access_log WHERE ts < ?').run(new Date(Date.parse(now) - days * DAY_MS).toISOString());
+      conn.exec('COMMIT');
+    } catch (e) {
+      if (conn.isTransaction) conn.exec('ROLLBACK');
+      throw e;
     } finally {
       conn.exec('PRAGMA synchronous = FULL');
     }

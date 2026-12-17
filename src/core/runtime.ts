@@ -1,9 +1,17 @@
 import { spawn } from 'node:child_process';
-import { realGateway } from '../email/gateway.ts';
+import { createRequire } from 'node:module';
 import { systemClock } from './clock.ts';
 import { randomIds } from './ids.ts';
 import { resolvePaths } from './paths.ts';
-import type { Deps, Runtime } from './types.ts';
+import type { Deps, MailGateway, Runtime } from './types.ts';
+
+let cachedGateway: MailGateway | null = null;
+function loadRealGateway(): MailGateway {
+  if (cachedGateway === null) {
+    cachedGateway = (createRequire(import.meta.url)('../email/gateway.ts') as typeof import('../email/gateway.ts')).realGateway;
+  }
+  return cachedGateway;
+}
 
 /** Opens an http(s) URL in the person's browser. False when there is no browser to open (an unknown platform, or Linux without a display). */
 function browserOpener(env: Record<string, string | undefined>): (url: string) => boolean {
@@ -33,15 +41,21 @@ function detachedSpawner(env: Record<string, string | undefined>): (nodeArgs: st
 }
 
 export function createRuntime(env: Record<string, string | undefined>, overrides: Partial<Deps> = {}): Runtime {
-  const deps: Deps = {
+  const deps = {
     clock: systemClock,
     ids: randomIds,
-    fetch: (...args) => globalThis.fetch(...args),
-    sleep: (ms) => new Promise((done) => setTimeout(done, ms)),
-    mail: realGateway,
+    fetch: (...args: Parameters<typeof globalThis.fetch>) => globalThis.fetch(...args),
+    sleep: (ms: number) => new Promise<void>((done) => setTimeout(done, ms)),
     openUrl: browserOpener(env),
     spawnDetached: detachedSpawner(env),
     ...overrides,
-  };
+  } as Deps;
+  if (!Object.hasOwn(overrides, 'mail') || overrides.mail === undefined) {
+    Object.defineProperty(deps, 'mail', {
+      enumerable: true,
+      configurable: true,
+      get: loadRealGateway,
+    });
+  }
   return { env, paths: resolvePaths(env), deps };
 }

@@ -6,34 +6,91 @@ fail() {
   exit 1
 }
 
-if ! command -v node >/dev/null 2>&1; then
+node_bin=$(command -v node 2>/dev/null)
+if [ -z "$node_bin" ]; then
   fail 'acrm needs Node.js 22.18 or newer, and no `node` was found on PATH.' \
     'Install Node.js 22.18 or newer, or put the folder that holds node on PATH. An app that starts the MCP server without a shell sees only a minimal PATH: register the MCP snippet that acrm setup prints, which names Node by its full path.'
 fi
-version=$(node -e 'process.stdout.write(process.versions.node)' 2>/dev/null)
-case "$version" in
-  ''|*[!0-9.]*) version=unknown ;;
-esac
-major=${version%%.*}
-rest=${version#*.}
-minor=${rest%%.*}
-case "$major$minor" in
-  ''|*[!0-9]*) major=0; minor=0 ;;
-esac
-if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 18 ]; }; then
-  fail "The node on PATH is version $version, older than 22.18, which acrm needs." \
-    'Install Node.js 22.18 or newer and put it first on PATH: `node --version` must print v22.18 or newer. Then run acrm setup again (same arguments) so the MCP snippet names the new Node.'
-fi
 
 self=$0
-while [ -L "$self" ]; do
-  dir=$(cd "$(dirname "$self")" && pwd -P)
-  target=$(readlink "$self")
-  case "$target" in
-    /*) self=$target ;;
-    *) self=$dir/$target ;;
+if [ -L "$self" ]; then
+  while [ -L "$self" ]; do
+    case "$self" in
+      */*) dir=${self%/*}; [ -z "$dir" ] && dir=/ ;;
+      *) dir=. ;;
+    esac
+    dir=$(CDPATH='' cd -- "$dir" && pwd -P)
+    target=$(readlink "$self")
+    case "$target" in
+      /*) self=$target ;;
+      *) self=$dir/$target ;;
+    esac
+  done
+  case "$self" in
+    */*) dir=${self%/*}; [ -z "$dir" ] && dir=/ ;;
+    *) dir=. ;;
   esac
-done
-BIN=$(cd "$(dirname "$self")" && pwd -P)
-APP=$(dirname "$BIN")
+  BIN=$(CDPATH='' cd -- "$dir" && pwd -P)
+else
+  case "$self" in
+    /*) ;;
+    *) self="$PWD/$self" ;;
+  esac
+  BIN=${self%/*}
+  case "$BIN" in
+    *..*|*/.|*/./*) BIN=$(CDPATH='' cd -- "$BIN" && pwd -P) ;;
+  esac
+fi
+APP=${BIN%/*}
+[ -z "$APP" ] && APP=/
+
+cache_dir=
+if [ -n "${XDG_CACHE_HOME:-}" ] && [ -d "$XDG_CACHE_HOME" ]; then
+  cache_dir="$XDG_CACHE_HOME/agent-crm"
+elif [ -n "${HOME:-}" ] && [ -d "$HOME" ]; then
+  cache_dir="$HOME/.cache/agent-crm"
+fi
+
+node_ok=0
+stamp=
+if [ -n "$cache_dir" ]; then
+  stamp="$cache_dir/node-ok"
+  if [ -f "$stamp" ] && [ "$stamp" -nt "$node_bin" ]; then
+    IFS= read -r cached_sig < "$stamp" 2>/dev/null || cached_sig=
+    if [ "$cached_sig" = "$node_bin" ]; then
+      node_ok=1
+    fi
+  fi
+fi
+
+if [ "$node_ok" -eq 0 ]; then
+  version=$(node -e 'process.stdout.write(process.versions.node)' 2>/dev/null)
+  case "$version" in
+    ''|*[!0-9.]*) version=unknown ;;
+  esac
+  major=${version%%.*}
+  rest=${version#*.}
+  minor=${rest%%.*}
+  case "$major$minor" in
+    ''|*[!0-9]*) major=0; minor=0 ;;
+  esac
+  if [ "$major" -lt 22 ] || { [ "$major" -eq 22 ] && [ "$minor" -lt 18 ]; }; then
+    fail "The node on PATH is version $version, older than 22.18, which acrm needs." \
+      'Install Node.js 22.18 or newer and put it first on PATH: `node --version` must print v22.18 or newer. Then run acrm setup again (same arguments) so the MCP snippet names the new Node.'
+  fi
+  if [ -n "$cache_dir" ]; then
+    if mkdir -p "$cache_dir" 2>/dev/null && chmod 700 "$cache_dir" 2>/dev/null; then
+      tmp="$stamp.$$"
+      if printf '%s\n' "$node_bin" > "$tmp" 2>/dev/null; then
+        mv -f "$tmp" "$stamp" 2>/dev/null || rm -f "$tmp" 2>/dev/null
+      fi
+    fi
+  fi
+fi
+
+if [ -z "${NODE_COMPILE_CACHE:-}" ] && [ -n "$cache_dir" ] && [ -d "$cache_dir" ]; then
+  NODE_COMPILE_CACHE="$cache_dir/v8-compile"
+  export NODE_COMPILE_CACHE
+fi
+
 exec node --disable-warning=ExperimentalWarning "$APP/src/cli.ts" "$@"

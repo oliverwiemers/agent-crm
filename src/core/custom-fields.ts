@@ -1,6 +1,7 @@
 // Declared custom fields: a key on people, companies or deals with a type, so every agent writes it the same way. Undeclared keys stay free-form.
 import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
+import { stmt } from './stmt.ts';
 import { cutText } from './validate.ts';
 
 export const FIELD_ENTITIES = ['person', 'company', 'deal'] as const;
@@ -19,8 +20,9 @@ export const keyForm = (key: string): string => key.normalize('NFKC').toLowerCas
 
 export function declaredFields(db: DatabaseSync, entity: string): DeclaredField[] {
   if (!(FIELD_ENTITIES as readonly string[]).includes(entity)) return [];
-  const rows = db.prepare('SELECT id, entity, key, type, choices, description FROM custom_fields WHERE entity = ? ORDER BY key').all(entity) as unknown as
+  const rows = stmt(db, 'SELECT id, entity, key, type, choices, description FROM custom_fields WHERE entity = ? ORDER BY key').all(entity) as unknown as
     { id: string; entity: FieldEntity; key: string; type: FieldType; choices: string | null; description: string | null }[];
+  if (rows.length === 0) return [];
   return rows.map((r) => ({ ...r, choices: r.choices === null ? null : JSON.parse(r.choices) as string[] }));
 }
 

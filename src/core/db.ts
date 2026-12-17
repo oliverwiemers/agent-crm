@@ -1,10 +1,19 @@
 import { closeSync, existsSync, mkdirSync, openSync } from 'node:fs';
+import { createRequire } from 'node:module';
 import { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
-import { ftsMode, MIGRATIONS, runMigrations } from './migrations.ts';
 import type { Migration } from './migrations.ts';
+import { ftsMode, LATEST_SCHEMA_VERSION } from './schema-meta.ts';
 import { shellWord } from './shell.ts';
+import { stmt } from './stmt.ts';
 import type { Runtime } from './types.ts';
+
+type MigrationsModule = typeof import('./migrations.ts');
+let migrationsMod: MigrationsModule | null = null;
+function loadMigrations(): MigrationsModule {
+  if (migrationsMod === null) migrationsMod = createRequire(import.meta.url)('./migrations.ts') as MigrationsModule;
+  return migrationsMod;
+}
 
 export interface Db {
   raw: DatabaseSync;
@@ -35,7 +44,7 @@ export function openDb(rt: Runtime, opts: { create?: boolean; migrations?: Migra
   const db: Db = {
     raw,
     fts: false,
-    schemaVersion: () => (raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version,
+    schemaVersion: () => (stmt(raw, 'PRAGMA user_version').get() as { user_version: number }).user_version,
     beginOp(opId) {
       if (currentOp !== null) throw new AcrmError('internal', `operation ${currentOp} is still active`, 'call endOp before beginning another operation');
       currentOp = opId;
@@ -45,21 +54,21 @@ export function openDb(rt: Runtime, opts: { create?: boolean; migrations?: Migra
   };
   try {
     // Checked before any pragma or migration so a newer database is left untouched.
-    const newest = Math.max(0, ...(opts.migrations ?? MIGRATIONS).map((m) => m.version));
+    const newest = opts.migrations ? Math.max(0, ...opts.migrations.map((m) => m.version)) : LATEST_SCHEMA_VERSION;
     const found = db.schemaVersion();
     if (found > newest) {
       throw new AcrmError('schema_changed', `database is at schema version ${found}, newer than this code (${newest})`, `update the code by hand with: git -C ${shellWord(rt.paths.appDir)} pull --ff-only, then run the command that failed again`);
     }
-    raw.exec(`PRAGMA busy_timeout = ${busyTimeout(rt)}`);
-    raw.exec('PRAGMA journal_mode = WAL');
+    raw.exec(`PRAGMA busy_timeout = ${busyTimeout(rt)}; PRAGMA journal_mode = WAL; PRAGMA foreign_keys = ON; PRAGMA recursive_triggers = ON`);
     raw.exec('PRAGMA synchronous = FULL');
-    raw.exec('PRAGMA foreign_keys = ON');
-    raw.exec('PRAGMA recursive_triggers = ON');
     raw.function('acrm_op', () => {
       if (currentOp === null) throw new Error('acrm: write outside an operation');
       return currentOp;
     });
-    runMigrations(rt, db, opts.migrations ?? MIGRATIONS);
+    if (found < newest) {
+      const mod = loadMigrations();
+      mod.runMigrations(rt, db, opts.migrations ?? mod.MIGRATIONS);
+    }
     db.fts = ftsMode(raw);
   } catch (e) {
     raw.close();

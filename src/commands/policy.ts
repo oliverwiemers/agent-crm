@@ -3,6 +3,7 @@ import { anchorPathProblem } from '../core/anchor-file.ts';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
 import { line } from '../core/hint.ts';
+import { stmt } from '../core/stmt.ts';
 import { cutText, validate } from '../core/validate.ts';
 import type { Schema } from '../core/validate.ts';
 
@@ -50,14 +51,15 @@ function knownKey(key: string): { schema: Schema; default: unknown } {
 /** The stored value of a policy key, or its default when the row is missing, is not JSON, or no longer fits the key's schema. */
 export function getPolicy<T>(db: DatabaseSync, key: string): T {
   const entry = knownKey(key);
-  const row = db.prepare('SELECT value FROM policy WHERE id = ?').get(key) as { value: string } | undefined;
+  const row = stmt(db, 'SELECT value FROM policy WHERE id = ?').get(key) as { value: string } | undefined;
   if (row) {
     try {
       const checked = validate(entry.schema, JSON.parse(row.value));
       if (checked.ok && isSound(key, checked.value)) return checked.value as T;
     } catch { /* an unreadable value falls back to the default */ }
   }
-  return structuredClone(entry.default) as T;
+  const def = entry.default;
+  return (def === null || typeof def !== 'object' ? def : structuredClone(def)) as T;
 }
 
 const MAX_PROBABILITIES = 100;

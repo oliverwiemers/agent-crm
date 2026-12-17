@@ -9,7 +9,7 @@ import { pathToFileURL } from 'node:url';
 import { verifyChain } from '../core/audit.ts';
 import { AcrmError } from '../core/errors.ts';
 import { launcherPath, newerHint } from '../core/launcher.ts';
-import { MIGRATIONS } from '../core/migrations.ts';
+import { LATEST_SCHEMA_VERSION } from '../core/schema-meta.ts';
 import { fileStamp, newFileTarget } from '../core/outpath.ts';
 import { shellWord } from '../core/shell.ts';
 import type { CommandDef } from '../core/registry.ts';
@@ -237,7 +237,7 @@ export function installSkill(rt: Runtime, harnessName: string, agentName: string
 // ---- doctor ----
 
 const MIN_NODE = [22, 18];
-const newestSchema = (): number => Math.max(...MIGRATIONS.map((m) => m.version));
+const newestSchema = (): number => LATEST_SCHEMA_VERSION;
 
 function nodeCheck(): Check {
   const [major = 0, minor = 0] = process.versions.node.split('.').map(Number);

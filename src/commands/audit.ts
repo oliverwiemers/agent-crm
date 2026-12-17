@@ -209,6 +209,7 @@ const verify: CommandDef = {
     }
     const report = verifyChain(ctx.db);
     const target = new DatabaseSync(':memory:');
+    target.exec('PRAGMA journal_mode = OFF; PRAGMA synchronous = OFF');
     let replay: { ok: boolean; differences: string[] };
     try {
       replayInto(ctx.db, target);

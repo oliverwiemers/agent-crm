@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from '../core/errors.ts';
 import type { CommandDef } from '../core/registry.ts';
+import { stmt } from '../core/stmt.ts';
 import type { Schema } from '../core/validate.ts';
 import { cutText } from '../core/validate.ts';
 import { insertRow, updateRow } from './entities.ts';
@@ -12,7 +13,7 @@ export const SEED_TIERS: [string, number][] = [['key', 3], ['weekly', 7], ['mont
 
 /** The tier with this name. A name no tier has is `not_found`. */
 export function tierByName(db: DatabaseSync, name: string): { id: string; name: string; cadence_days: number } {
-  const row = db.prepare('SELECT id, name, cadence_days FROM tiers WHERE name = ?').get(name) as { id: string; name: string; cadence_days: number } | undefined;
+  const row = stmt(db, 'SELECT id, name, cadence_days FROM tiers WHERE name = ?').get(name) as { id: string; name: string; cadence_days: number } | undefined;
   if (!row) throw new AcrmError('not_found', `no tier named "${cutText(name, 100)}"`, 'run `acrm tier list` to see the tiers, or `acrm tier add --name <name> --cadence-days <days>` to create one');
   return { ...row };
 }

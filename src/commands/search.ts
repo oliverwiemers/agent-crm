@@ -4,7 +4,8 @@ import type { CommandDef, HandlerCtx } from '../core/registry.ts';
 import { effectiveStatus } from '../email/status.ts';
 import { dealSpec } from './deals.ts';
 import { pipelineOf } from './pipelines.ts';
-import { presentPerson } from './people.ts';
+import { presentPeople, presentPerson } from './people.ts';
+import { stmt } from '../core/stmt.ts';
 import { ensureLowerFunction, MARKED_TABLES, present, requireRow, tableForId, withExternalNote } from './entities.ts';
 import { DAY_MS } from '../core/clock.ts';
 import { cutText } from '../core/validate.ts';
@@ -83,14 +84,36 @@ const search: CommandDef = {
     where.push(`entity_type IN (${wanted.map(() => '?').join(', ')})`);
     params.push(...wanted.map((t) => t.table));
     const limit: number = args.limit ?? DEFAULT_LIMIT;
-    const total = (ctx.db.prepare(`SELECT COUNT(*) AS n FROM search_index WHERE ${where.join(' AND ')}`).get(...params) as { n: number }).n;
-    const rows = ctx.db.prepare(`SELECT entity_type, entity_id, text FROM search_index WHERE ${where.join(' AND ')} ORDER BY ${indexed.length > 0 ? 'rank, ' : ''}rowid LIMIT ?`)
-      .all(...params, limit) as { entity_type: string; entity_id: string; text: string }[];
+    const whereSql = where.join(' AND ');
+    const fetched = ctx.db.prepare(`SELECT entity_type, entity_id, text FROM search_index WHERE ${whereSql} ORDER BY ${indexed.length > 0 ? 'rank, ' : ''}rowid LIMIT ?`)
+      .all(...params, limit + 1) as { entity_type: string; entity_id: string; text: string }[];
+    const truncated = fetched.length > limit;
+    const rows = truncated ? fetched.slice(0, limit) : fetched;
+    const total = truncated
+      ? (ctx.db.prepare(`SELECT COUNT(*) AS n FROM search_index WHERE ${whereSql}`).get(...params) as { n: number }).n
+      : rows.length;
+    // Batch-fetch title and external per entity table instead of N individual queries.
+    const byTable = new Map<string, string[]>();
+    for (let i = 0; i < rows.length; i++) {
+      const r = rows[i]!;
+      let list = byTable.get(r.entity_type);
+      if (list === undefined) { list = []; byTable.set(r.entity_type, list); }
+      list.push(r.entity_id);
+    }
+    const records = new Map<string, { title: string; external?: number }>();
+    for (const [table, ids] of byTable) {
+      const kind = TYPES.find((t) => t.table === table)!;
+      const marked = MARKED_TABLES.has(kind.table);
+      const placeholders = ids.map(() => '?').join(', ');
+      for (const rec of ctx.db.prepare(`SELECT id, "${kind.title}" AS title${marked ? ', external' : ''} FROM ${kind.table} WHERE id IN (${placeholders})`).all(...ids) as { id: string; title: string; external?: number }[]) {
+        records.set(`${table}\0${rec.id}`, rec);
+      }
+    }
     const items: Row[] = [];
     for (const r of rows) {
       const kind = TYPES.find((t) => t.table === r.entity_type)!;
       const marked = MARKED_TABLES.has(kind.table);
-      const record = ctx.db.prepare(`SELECT "${kind.title}" AS title${marked ? ', external' : ''} FROM ${kind.table} WHERE id = ?`).get(r.entity_id) as { title: string; external?: number } | undefined;
+      const record = records.get(`${r.entity_type}\0${r.entity_id}`);
       if (!record) continue;
       items.push({ type: kind.type, id: r.entity_id, title: clip(record.title, TITLE_CHARS), snippet: snippet(r.text, words), ...(marked ? { external: record.external === 1 } : {}) });
     }
@@ -98,17 +121,19 @@ const search: CommandDef = {
   },
 };
 
-const rowsOf = (ctx: HandlerCtx, sql: string, ...params: SQLInputValue[]): Row[] => ctx.db.prepare(sql).all(...params).map((r) => ({ ...r }));
+const rowsOf = (ctx: HandlerCtx, sql: string, ...params: SQLInputValue[]): Row[] => stmt(ctx.db, sql).all(...params).map((r) => ({ ...r }));
 
 /** A list with a cap: the rows that fit, how many matched in all, and whether some were left out. */
 interface Capped { items: Row[]; total: number; truncated: boolean }
 const capped = (items: Row[], total: number): Capped => ({ items, total, truncated: total > items.length });
 const none: Capped = { items: [], total: 0, truncated: false };
 const one = (row: Row | null): Capped => (row ? capped([row], 1) : none);
-/** Runs `SELECT * FROM <from> ORDER BY <order> LIMIT <cap>` and counts the same rows without the cap. */
+/** Runs `SELECT * FROM <from> ORDER BY <order> LIMIT <cap>` and counts only when rows exceed `cap`. */
 function cappedRows(ctx: HandlerCtx, from: string, order: string, cap: number, ...params: SQLInputValue[]): Capped {
-  const total = (ctx.db.prepare(`SELECT COUNT(*) AS n FROM ${from}`).get(...params) as { n: number }).n;
-  return capped(rowsOf(ctx, `SELECT * FROM ${from} ORDER BY ${order} LIMIT ?`, ...params, cap), total);
+  const fetched = rowsOf(ctx, `SELECT * FROM ${from} ORDER BY ${order} LIMIT ?`, ...params, cap + 1);
+  if (fetched.length <= cap) return capped(fetched, fetched.length);
+  const total = (stmt(ctx.db, `SELECT COUNT(*) AS n FROM ${from}`).get(...params) as { n: number }).n;
+  return capped(fetched.slice(0, cap), total);
 }
 const mapItems = (list: Capped, f: (r: Row) => Row): Capped => ({ ...list, items: list.items.map(f) });
 /** A row as an agent sees it: a person has `tier`, not `tier_id`. */
@@ -143,9 +168,12 @@ const contextCommand: CommandDef = {
     const emails = byLink ? cappedRows(ctx, `emails WHERE ${column} = ?`, 'created_at DESC, id DESC', CONTEXT_EMAILS, id) : none;
     for (const e of emails.items) delete e.body_html;
     const tasks = byLink ? cappedRows(ctx, `tasks WHERE ${column} = ? AND status = 'open'`, 'due_at IS NULL, due_at, created_at, id', MAX_LISTED, id) : none;
+    const presentedPeople = table === 'companies'
+      ? { ...people, items: presentPeople(ctx.db, people.items.map(present)) }
+      : people;
     return withExternalNote({
       record: shownRow(ctx, table, record), company, ...linksFor(ctx.db, table, id, MAX_LISTED), ...(table === 'companies' ? hierarchyFor(ctx.db, id, MAX_LISTED) : {}), ...(table === 'deals' ? { line_items: lineItemsOf(ctx.db, id, MAX_LISTED) } : {}),
-      people: mapItems(people, (r) => shownRow(ctx, 'people', r)), deals: mapItems(deals, present),
+      people: presentedPeople, deals: mapItems(deals, present),
       activities: mapItems(activities, present), emails: mapItems(emails, present), tasks: mapItems(tasks, present),
     });
   },

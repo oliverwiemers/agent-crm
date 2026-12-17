@@ -3,7 +3,7 @@ import { homedir } from 'node:os';
 import { dirname, join } from 'node:path';
 import { AcrmError } from '../core/errors.ts';
 import { ATTEST_FLAG, REASON_FLAG, SETUP_LINE } from '../core/hint.ts';
-import { MIGRATIONS } from '../core/migrations.ts';
+import { LATEST_SCHEMA_VERSION } from '../core/schema-meta.ts';
 import { nearest } from '../core/suggest.ts';
 import { isBatchable, mcpToolFor } from '../core/registry.ts';
 import type { CommandDef } from '../core/registry.ts';
@@ -125,7 +125,7 @@ const version: CommandDef = {
   name: 'version', summary: 'Show the acrm, Node and schema versions', kind: 'meta', role: 'none',
   args: { type: 'object', additionalProperties: false },
   examples: ['acrm version'],
-  meta: () => ({ version: VERSION, node: process.version, schema_version: Math.max(...MIGRATIONS.map((m) => m.version)) }),
+  meta: () => ({ version: VERSION, node: process.version, schema_version: LATEST_SCHEMA_VERSION }),
 };
 
 function usageLine(def: CommandDef): string {

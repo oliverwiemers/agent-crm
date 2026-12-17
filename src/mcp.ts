@@ -15,9 +15,13 @@
  * as the 2026-07-28 revision describes (resultType, ttlMs and cacheScope on the results, serverInfo in _meta); anything else is served
  * as the older initialize-based revisions (2024-11-05 to 2025-11-25) do. `ping` is kept for the older clients and answered for every client.
  */
+import { statSync } from 'node:fs';
 import { StringDecoder } from 'node:string_decoder';
+import { openDb } from './core/db.ts';
+import type { Db } from './core/db.ts';
 import { AcrmError } from './core/errors.ts';
 import { execute, refuse } from './core/pipeline.ts';
+import type { DbSession } from './core/pipeline.ts';
 import { mcpToolFor } from './core/registry.ts';
 import type { McpTool, Registry } from './core/registry.ts';
 import type { Envelope, Globals, Invocation, Runtime } from './core/types.ts';
@@ -196,14 +200,14 @@ function globalsFrom(a: Json): Globals {
 }
 
 /** Runs one tool call through the pipeline, exactly as the CLI would run the same command. */
-async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: Json | undefined, client: ClientInfo | undefined): Promise<Envelope> {
+async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: Json | undefined, client: ClientInfo | undefined, session?: DbSession): Promise<Envelope> {
   const evidence = client === undefined ? undefined : { mcp_client: client };
   const invocation = (command: string, args: Json, globals: Globals): Invocation => ({ command, args, globals, interface: 'mcp', ...(evidence ? { evidence } : {}) });
   const checked = checkArguments(tool, raw);
   // A refusal that never reaches a command is logged like the CLI logs its own (names only), and its envelope carries the op.
-  if (!checked.ok) return refuse(rt, registry, invocation(tool.name, raw ?? {}, globalsFrom(raw ?? {})), checked.error);
+  if (!checked.ok) return refuse(rt, registry, invocation(tool.name, raw ?? {}, globalsFrom(raw ?? {})), checked.error, session);
   const a = checked.value;
-  const run = (command: string, args: Json, globals: Globals): Promise<Envelope> => execute(rt, registry, invocation(command, args, globals));
+  const run = (command: string, args: Json, globals: Globals): Promise<Envelope> => execute(rt, registry, invocation(command, args, globals), session);
 
   if (tool.name === 'acrm_help') {
     const words = typeof a.command === 'string' ? a.command.trim().split(/\s+/) : [];
@@ -219,7 +223,7 @@ async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: Json | 
   // A shell-only command runs through no tool: the refusal is logged and says how a person runs it.
   if (def?.shellOnly !== undefined) {
     return refuse(rt, registry, invocation(command, args, globalsFrom(a)), new AcrmError('usage', `"${command}" is run in a terminal, not over MCP`,
-      `ask the person to run it in a terminal: \`${def.shellOnly}\``));
+      `ask the person to run it in a terminal: \`${def.shellOnly}\``), session);
   }
   // A command runs only through the tool its definition names; the others refuse it, name that tool, and log the refusal.
   if (def !== undefined && mcpToolFor(def) !== tool.name) {
@@ -228,9 +232,44 @@ async function runTool(rt: Runtime, registry: Registry, tool: Tool, raw: Json | 
     const how = right === 'acrm_send_email' ? 'send a drafted email with the acrm_send_email tool (email_id and reason); draft it first with acrm_run, command "email draft"'
       : right === 'acrm_run_sensitive' ? 'run it with the acrm_run_sensitive tool: ask the person, then pass their own words as attest_human'
         : 'run it with the acrm_run tool';
-    return refuse(rt, registry, invocation(command, args, globalsFrom(a)), new AcrmError('usage', `"${command}" ${why} and cannot be run with ${tool.name}`, how));
+    return refuse(rt, registry, invocation(command, args, globalsFrom(a)), new AcrmError('usage', `"${command}" ${why} and cannot be run with ${tool.name}`, how), session);
   }
   return run(command, args, globalsFrom(a));
+}
+
+function createMcpDbSession(rt: Runtime): DbSession & { close(): void } {
+  let cached: { db: Db; dev: number; ino: number; version: number } | null = null;
+  const drop = (): void => {
+    if (cached === null) return;
+    try { cached.db.close(); } catch { /* best effort */ }
+    cached = null;
+  };
+  return {
+    acquire(create: boolean): Db {
+      if (cached !== null) {
+        let same = false;
+        try {
+          const st = statSync(rt.paths.dbPath);
+          same = st.dev === cached.dev && st.ino === cached.ino && cached.db.schemaVersion() === cached.version;
+        } catch { same = false; }
+        if (same) return cached.db;
+        drop();
+      }
+      const db = openDb(rt, { create });
+      try {
+        const st = statSync(rt.paths.dbPath);
+        cached = { db, dev: st.dev, ino: st.ino, version: db.schemaVersion() };
+      } catch { /* if stat fails, do not cache */ }
+      return db;
+    },
+    release(db: Db, failed: boolean): void {
+      if (failed || cached === null || cached.db !== db) {
+        if (cached?.db === db) cached = null;
+        try { db.close(); } catch { /* best effort */ }
+      }
+    },
+    close: drop,
+  };
 }
 
 const withModern = (result: Json, modern: Modern | null, extra: Json = {}): Json =>
@@ -252,6 +291,7 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
   };
   const answer = (id: string | number | null, outcome: Outcome): void => send({ id, ...outcome });
 
+  const dbSession = createMcpDbSession(rt);
   const TOOLS = toolsFor(registry);
   const INSTRUCTIONS = instructionsFor(registry);
   const tools = (modern: Modern | null): Json => withModern({ tools: TOOLS }, modern, modern === null ? {} : { ttlMs: TOOLS_TTL_MS, cacheScope: 'public' });
@@ -270,7 +310,7 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
     if (tool === undefined) return rpcError(INVALID_PARAMS, `Unknown tool: ${cutText(params.name, 100)}`);
     // `arguments` must be an object when present (the schema says so), so anything else is a malformed request, not a tool misfit.
     if (params.arguments !== undefined && !isObject(params.arguments)) return rpcError(INVALID_PARAMS, 'arguments must be an object');
-    const envelope = await runTool(rt, registry, tool, params.arguments, modern === null ? client : modern.clientInfo);
+    const envelope = await runTool(rt, registry, tool, params.arguments, modern === null ? client : modern.clientInfo, dbSession);
     return { result: withModern(toolResult(envelope), modern) };
   };
 
@@ -348,11 +388,15 @@ export async function serveMcp(rt: Runtime, registry: Registry, io: { lines: Asy
   };
 
   try {
-    for await (const line of io.lines) {
-      try { handleLine(line); } catch { answer(handling, rpcError(INTERNAL_ERROR, 'internal error')); }
-    }
-  } catch { /* the input failed; what was accepted still finishes */ }
-  await tail;
+    try {
+      for await (const line of io.lines) {
+        try { handleLine(line); } catch { answer(handling, rpcError(INTERNAL_ERROR, 'internal error')); }
+      }
+    } catch { /* the input failed; what was accepted still finishes */ }
+    await tail;
+  } finally {
+    dbSession.close();
+  }
 }
 
 /**

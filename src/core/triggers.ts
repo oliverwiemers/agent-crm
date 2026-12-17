@@ -1,6 +1,7 @@
 import type { DatabaseSync } from 'node:sqlite';
 import { AcrmError } from './errors.ts';
-import { MIGRATIONS } from './migrations.ts';
+import { KNOWN_TABLES } from './schema-meta.ts';
+import { clearStmtCache, stmt } from './stmt.ts';
 
 export const UNAUDITED_TABLES: readonly string[] = ['audit_op', 'audit_change', 'audit_redaction', 'access_log', 'search_index', 'idempotency', 'meta'];
 
@@ -17,14 +18,25 @@ export const SEARCHABLE: Record<string, string[]> = {
 export const q = (name: string): string => `"${name.replace(/"/g, '""')}"`;
 const lit = (text: string): string => `'${text.replace(/'/g, "''")}'`;
 
-function columnsOf(db: DatabaseSync, table: string): string[] {
-  return (db.prepare(`PRAGMA table_info(${q(table)})`).all() as { name: string }[]).map((c) => c.name);
+const UNAUDITED_SET: ReadonlySet<string> = new Set(UNAUDITED_TABLES);
+
+function columnsOf(db: DatabaseSync, table: string, colCache?: Map<string, string[]>): string[] {
+  const hit = colCache?.get(table);
+  if (hit !== undefined) return hit;
+  const cols = (db.prepare(`PRAGMA table_info(${q(table)})`).all() as { name: string }[]).map((c) => c.name);
+  colCache?.set(table, cols);
+  return cols;
 }
 
 /** Ordinary tables that the audit triggers cover: everything except the unaudited list and FTS shadow tables. */
 export function auditedTables(db: DatabaseSync): string[] {
-  const rows = db.prepare("SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name").all() as { name: string }[];
-  return rows.map((r) => r.name).filter((n) => !UNAUDITED_TABLES.includes(n) && !n.startsWith('search_index_'));
+  const rows = stmt(db, "SELECT name FROM sqlite_master WHERE type = 'table' AND name NOT LIKE 'sqlite_%' AND sql NOT LIKE 'CREATE VIRTUAL%' ORDER BY name").all() as { name: string }[];
+  const out: string[] = [];
+  for (let i = 0; i < rows.length; i++) {
+    const n = rows[i]!.name;
+    if (!UNAUDITED_SET.has(n) && !n.startsWith('search_index_')) out.push(n);
+  }
+  return out;
 }
 
 /** Creates search_index (FTS5 when wanted and available, else a plain table). Returns true when FTS5 was used. */
@@ -102,50 +114,44 @@ function appendOnlySql(db: DatabaseSync, table: string, updateWhen = ''): Trigge
  * column unchanged. The changes of an op not yet sealed (no audit_op row) can also be rewritten, which is how an erasure keeps the person's data
  * out of its own entry. Anything else aborts as before.
  */
-function redactionWhen(db: DatabaseSync, table: 'audit_op' | 'audit_change'): string {
+function redactionWhen(db: DatabaseSync, table: 'audit_op' | 'audit_change', colCache?: Map<string, string[]>): string {
   const listed = (field: string, key: string): string => `EXISTS (SELECT 1 FROM audit_redaction r WHERE ${key} AND r.field = ${lit(field)})`;
   if (table === 'audit_change') {
-    const fixed = columnsOf(db, table).filter((c) => c !== 'before' && c !== 'after').map((c) => `NEW.${q(c)} IS OLD.${q(c)}`).join(' AND ');
+    const fixed = columnsOf(db, table, colCache).filter((c) => c !== 'before' && c !== 'after').map((c) => `NEW.${q(c)} IS OLD.${q(c)}`).join(' AND ');
     const field = (c: string): string => `(NEW.${q(c)} IS OLD.${q(c)} OR ${listed(c, 'r.change_id = OLD.id')})`;
     return `WHEN NOT (${fixed} AND (NOT EXISTS (SELECT 1 FROM audit_op o WHERE o.id = OLD.op_id) OR (${field('before')} AND ${field('after')}))) `;
   }
   const open = ['args', 'result_summary', 'reason', 'attest_human'];
-  const fixed = columnsOf(db, table).filter((c) => !open.includes(c)).map((c) => `NEW.${q(c)} IS OLD.${q(c)}`).join(' AND ');
+  const fixed = columnsOf(db, table, colCache).filter((c) => !open.includes(c)).map((c) => `NEW.${q(c)} IS OLD.${q(c)}`).join(' AND ');
   return `WHEN NOT (${fixed} AND ${open.map((c) => `(NEW.${q(c)} IS OLD.${q(c)} OR ${listed(c, 'r.op_id = OLD.id AND r.change_id IS NULL')})`).join(' AND ')}) `;
 }
 
 /** Drops every trigger named acrm_*. Needed before DDL that removes columns the triggers name. */
 export function dropGeneratedTriggers(db: DatabaseSync): void {
   const existing = db.prepare("SELECT name FROM sqlite_master WHERE type = 'trigger' AND name LIKE 'acrm\\_%' ESCAPE '\\'").all() as { name: string }[];
-  for (const t of existing) db.exec(`DROP TRIGGER ${q(t.name)}`);
-}
-
-/** The tables this version's migrations create. Read at call time: migrations.ts imports this file. */
-function knownTables(): Set<string> {
-  const names = new Set<string>();
-  for (const m of MIGRATIONS) for (const step of m.steps) if (step.kind === 'schema') for (const hit of step.sql.matchAll(/CREATE\s+TABLE\s+"?(\w+)"?/gi)) names.add(hit[1]!);
-  return names;
+  if (existing.length === 0) return;
+  db.exec(existing.map((t) => `DROP TRIGGER ${q(t.name)}`).join(';\n'));
+  clearStmtCache(db);
 }
 
 /** Audited tables acrm cannot or should not generate triggers for: not created by a migration, or without the id column every audit trigger needs. */
-function foreignTables(db: DatabaseSync): string[] {
-  const known = knownTables();
-  return auditedTables(db).filter((t) => !known.has(t) || !columnsOf(db, t).includes('id'));
+function foreignTables(db: DatabaseSync, audited: string[], colCache: Map<string, string[]>): string[] {
+  return audited.filter((t) => !KNOWN_TABLES.has(t) || !columnsOf(db, t, colCache).includes('id'));
 }
 
-function generate(db: DatabaseSync, skip: string[]): Trigger[] {
+function generate(db: DatabaseSync, audited: string[], skip: ReadonlySet<string>, colCache: Map<string, string[]>): Trigger[] {
   const triggers: Trigger[] = [];
-  for (const table of auditedTables(db)) {
-    if (skip.includes(table)) continue;
-    triggers.push(...auditTriggerSql(table, columnsOf(db, table)));
+  for (const table of audited) {
+    if (skip.has(table)) continue;
+    triggers.push(...auditTriggerSql(table, columnsOf(db, table, colCache)));
   }
   for (const [table, wanted] of Object.entries(SEARCHABLE)) {
-    const columns = columnsOf(db, table);
+    const columns = columnsOf(db, table, colCache);
     if (columns.length === 0) continue;
     triggers.push(...searchTriggerSql(table, wanted.filter((c) => columns.includes(c))));
   }
-  const redactable = columnsOf(db, 'audit_redaction').length > 0;
-  triggers.push(...appendOnlySql(db, 'audit_op', redactable ? redactionWhen(db, 'audit_op') : ''), ...appendOnlySql(db, 'audit_change', redactable ? redactionWhen(db, 'audit_change') : ''));
+  const redactable = columnsOf(db, 'audit_redaction', colCache).length > 0;
+  triggers.push(...appendOnlySql(db, 'audit_op', redactable ? redactionWhen(db, 'audit_op', colCache) : ''), ...appendOnlySql(db, 'audit_change', redactable ? redactionWhen(db, 'audit_change', colCache) : ''));
   if (redactable) triggers.push(...appendOnlySql(db, 'audit_redaction'));
   return triggers;
 }
@@ -155,10 +161,28 @@ function generate(db: DatabaseSync, skip: string[]): Trigger[] {
  * `regenerateTriggers` runs exactly this list, and `triggerProblems` compares the database with it.
  */
 export function expectedTriggers(db: DatabaseSync): { name: string; sql: string }[] {
-  for (const table of auditedTables(db)) {
-    if (!columnsOf(db, table).includes('id')) throw new AcrmError('internal', `audited table ${table} has no id column`, 'every audited table needs a TEXT primary key named id; fix the migration that creates it');
+  const audited = auditedTables(db);
+  const colCache = new Map<string, string[]>();
+  for (const table of audited) {
+    if (!columnsOf(db, table, colCache).includes('id')) throw new AcrmError('internal', `audited table ${table} has no id column`, 'every audited table needs a TEXT primary key named id; fix the migration that creates it');
   }
-  return generate(db, []);
+  return generate(db, audited, new Set(), colCache);
+}
+
+const VERIFIED_SNAPSHOTS = new Set<string>();
+const MAX_VERIFIED_SNAPSHOTS = 16;
+const VERIFIED_CONN = new WeakMap<DatabaseSync, { schemaVersion: number; dataVersion: number }>();
+
+interface MasterRow { type: string; name: string; sql: string | null }
+
+/** Length-prefixed, collision-free fingerprint of every table, index and trigger in sqlite_master. */
+function masterSnapshot(rows: MasterRow[]): string {
+  let out = '';
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i]!;
+    out += `${r.type.length}:${r.type}${r.name.length}:${r.name}${r.sql === null ? 'N' : `${r.sql.length}:${r.sql}`}`;
+  }
+  return out;
 }
 
 /**
@@ -167,17 +191,46 @@ export function expectedTriggers(db: DatabaseSync): { name: string; sql: string 
  * (a table no migration of this version creates, or one without an id column); [] when they are the same. Never throws for the shape of the database.
  */
 export function triggerProblems(db: DatabaseSync): string[] {
-  const stored = new Map((db.prepare("SELECT name, sql FROM sqlite_master WHERE type = 'trigger'").all() as { name: string; sql: string }[]).map((r) => [r.name, r.sql]));
-  const foreign = foreignTables(db);
+  const sv = (stmt(db, 'PRAGMA schema_version').get() as { schema_version: number }).schema_version;
+  const dv = (stmt(db, 'PRAGMA data_version').get() as { data_version: number }).data_version;
+  const connHit = VERIFIED_CONN.get(db);
+  if (connHit !== undefined && connHit.schemaVersion === sv && connHit.dataVersion === dv) return [];
+
+  const master = stmt(db, "SELECT type, name, sql FROM sqlite_master WHERE type IN ('table', 'index', 'trigger') ORDER BY type, name").all() as unknown as MasterRow[];
+  const snap = masterSnapshot(master);
+  if (VERIFIED_SNAPSHOTS.has(snap)) {
+    VERIFIED_CONN.set(db, { schemaVersion: sv, dataVersion: dv });
+    return [];
+  }
+
+  const stored = new Map<string, string | null>();
+  const audited: string[] = [];
+  for (let i = 0; i < master.length; i++) {
+    const r = master[i]!;
+    if (r.type === 'trigger') {
+      stored.set(r.name, r.sql);
+    } else if (r.type === 'table' && !r.name.startsWith('sqlite_') && (r.sql === null || !/^CREATE VIRTUAL/i.test(r.sql)) && !UNAUDITED_SET.has(r.name) && !r.name.startsWith('search_index_')) {
+      audited.push(r.name);
+    }
+  }
+  const colCache = new Map<string, string[]>();
+  const foreign = foreignTables(db, audited, colCache);
   const problems = foreign.map((t) => `unexpected table: ${t}`);
   const wanted = new Set<string>();
-  for (const t of generate(db, foreign)) {
+  for (const t of generate(db, audited, new Set(foreign), colCache)) {
     wanted.add(t.name);
     const have = stored.get(t.name);
     if (have === undefined) problems.push(`missing: ${t.name}`);
     else if (have !== t.sql) problems.push(`rewritten: ${t.name}`);
   }
   for (const name of stored.keys()) if (!wanted.has(name)) problems.push(`extra: ${name}`);
+  if (problems.length === 0) {
+    if (VERIFIED_SNAPSHOTS.size >= MAX_VERIFIED_SNAPSHOTS) VERIFIED_SNAPSHOTS.clear();
+    VERIFIED_SNAPSHOTS.add(snap);
+    VERIFIED_CONN.set(db, { schemaVersion: sv, dataVersion: dv });
+    return [];
+  }
+  VERIFIED_CONN.delete(db);
   return problems.sort();
 }
 
@@ -188,5 +241,7 @@ export function triggerProblems(db: DatabaseSync): string[] {
  */
 export function regenerateTriggers(db: DatabaseSync): void {
   dropGeneratedTriggers(db);
-  for (const t of expectedTriggers(db)) db.exec(t.sql);
+  const list = expectedTriggers(db);
+  if (list.length > 0) db.exec(list.map((t) => t.sql).join(';\n'));
+  clearStmtCache(db);
 }

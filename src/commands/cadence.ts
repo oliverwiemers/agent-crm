@@ -44,15 +44,41 @@ export function cadenceDue(ctx: HandlerCtx, opts: { asOf: string; tierId?: strin
   }
   found.sort((a, b) => b.overdue - a.overdue || a.cadence - b.cadence || (a.id < b.id ? -1 : a.id > b.id ? 1 : 0));
 
-  const due = found.slice(0, opts.limit).map((c) => {
-    const last = ctx.db.prepare(`SELECT id, kind, occurred_at, body, external FROM activities WHERE person_id = ? AND occurred_at <= ?
-      ORDER BY occurred_at DESC, id DESC LIMIT 1`).get(c.id, opts.asOf) as { id: string; kind: string; occurred_at: string; body: string; external: number } | undefined;
-    const taskTotal = (ctx.db.prepare("SELECT COUNT(*) AS n FROM tasks WHERE person_id = ? AND status = 'open'").get(c.id) as { n: number }).n;
-    const tasks = ctx.db.prepare("SELECT id, title, due_at, external FROM tasks WHERE person_id = ? AND status = 'open' ORDER BY due_at IS NULL, due_at, created_at, id LIMIT ?")
-      .all(c.id, TASK_CAP).map((r) => ({ ...r, external: r.external === 1 }));
+  const page = found.slice(0, opts.limit);
+  if (page.length === 0) return { due: [], total: found.length, truncated: false };
+
+  // Batch last activity and open tasks for the whole page instead of 3 queries per person.
+  const ids = page.map((c) => c.id);
+  const placeholders = ids.map(() => '?').join(', ');
+
+  const lastByPerson = new Map<string, { id: string; kind: string; occurred_at: string; body: string; external: number }>();
+  for (const r of ctx.db.prepare(`SELECT person_id, id, kind, occurred_at, body, external FROM (
+      SELECT person_id, id, kind, occurred_at, body, external,
+             ROW_NUMBER() OVER (PARTITION BY person_id ORDER BY occurred_at DESC, id DESC) AS rn
+      FROM activities WHERE person_id IN (${placeholders}) AND occurred_at <= ?
+    ) WHERE rn = 1`).all(...ids, opts.asOf) as unknown as { person_id: string; id: string; kind: string; occurred_at: string; body: string; external: number }[]) {
+    lastByPerson.set(r.person_id, r);
+  }
+
+  const tasksByPerson = new Map<string, { items: Row[]; total: number }>();
+  for (const r of ctx.db.prepare(`SELECT person_id, id, title, due_at, external,
+      COUNT(*) OVER (PARTITION BY person_id) AS total,
+      ROW_NUMBER() OVER (PARTITION BY person_id ORDER BY due_at IS NULL, due_at, created_at, id) AS rn
+    FROM tasks WHERE person_id IN (${placeholders}) AND status = 'open'`).all(...ids) as unknown as { person_id: string; id: string; title: string; due_at: string | null; external: number; total: number; rn: number }[]) {
+    let entry = tasksByPerson.get(r.person_id);
+    if (entry === undefined) { entry = { items: [], total: r.total }; tasksByPerson.set(r.person_id, entry); }
+    if (r.rn <= TASK_CAP) entry.items.push({ id: r.id, title: r.title, due_at: r.due_at, external: r.external === 1 });
+  }
+
+  const due = page.map((c) => {
+    const last = lastByPerson.get(c.id);
+    const taskBucket = tasksByPerson.get(c.id);
+    const tasks = taskBucket ? taskBucket.items : [];
+    const taskTotal = taskBucket ? taskBucket.total : 0;
+    const clippedBody = last ? cutText(last.body, BODY_CHARS) : '';
     return {
       person: c.person, tier: c.tier, last_interaction_at: c.lastInteraction,
-      last_activity: last ? { id: last.id, kind: last.kind, occurred_at: last.occurred_at, body: cutText(last.body, BODY_CHARS), body_truncated: cutText(last.body, BODY_CHARS) !== last.body, external: last.external === 1 } : null,
+      last_activity: last ? { id: last.id, kind: last.kind, occurred_at: last.occurred_at, body: clippedBody, body_truncated: clippedBody !== last.body, external: last.external === 1 } : null,
       due_at: new Date(c.dueDay * DAY_MS).toISOString(), overdue_days: c.overdue,
       open_tasks: { items: tasks, total: taskTotal, truncated: taskTotal > tasks.length },
     };
